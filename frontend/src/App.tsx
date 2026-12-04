@@ -318,9 +318,13 @@ function getRecoveryErrorMessage(error?: string, errorCode?: string) {
   if (
     errorCode === 'app_id_required' ||
     errorCode === 'app_id_invalid' ||
+    errorCode === 'app_id_mismatch' ||
     /encrypted package requires appid/i.test(error) ||
     /加密包.*AppID/i.test(error)
   ) {
+    if (errorCode === 'app_id_mismatch') {
+      return 'AppID 与加密包不匹配，或加密包已损坏，请确认 AppID 或重新导出文件。'
+    }
     return '这是加密包，需要填写正确的小程序 AppID。'
   }
 

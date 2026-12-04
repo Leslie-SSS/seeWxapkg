@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
+	"errors"
 	"strings"
 	"testing"
 
@@ -97,14 +98,27 @@ func TestDecryptWxapkgWrongAppIDProducesGarbage(t *testing.T) {
 		"app.json": `{"pages":["pages/home/index"]}`,
 	})
 	encrypted := encryptForTest(t, plain, "wx0123456789abcdef")
-	// A wrong AppID derives a different key: decryption succeeds (AES-CBC has
-	// no authentication) but the output is garbage that must fail the wxapkg
-	// magic check downstream.
-	decrypted, err := decrypt.DecryptWxapkg(encrypted, "wxffffffffffffffff")
-	if err != nil {
-		t.Fatalf("wrong AppID must not error at the decrypt layer: %v", err)
+	// AES-CBC has no authentication, so the decryptor must validate the
+	// resulting wxapkg markers before handing bytes to the unpacker.
+	if _, err := decrypt.DecryptWxapkg(encrypted, "wxffffffffffffffff"); err == nil || !strings.Contains(err.Error(), "decrypted wxapkg structure is invalid") || !errors.Is(err, decrypt.ErrWrongAppID) {
+		t.Fatalf("wrong AppID must be rejected after decryption, got %v", err)
 	}
-	if len(decrypted) < 14 || decrypted[0] == 0xBE {
-		t.Fatalf("wrong AppID must not produce a magic-valid package")
+}
+
+func TestDecryptWxapkgRejectsStructurallyInvalidPlaintext(t *testing.T) {
+	plain := make([]byte, 1024)
+	plain[0] = 0xBE
+	plain[5] = 0
+	plain[6] = 0
+	plain[7] = 0
+	plain[8] = 4
+	plain[9] = 0
+	plain[10] = 0
+	plain[11] = 0
+	plain[12] = 1
+	plain[13] = 0xED
+	encrypted := encryptForTest(t, plain, "wx0123456789abcdef")
+	if _, err := decrypt.DecryptWxapkg(encrypted, "wx0123456789abcdef"); err == nil || !errors.Is(err, decrypt.ErrWrongAppID) {
+		t.Fatalf("structurally invalid plaintext must be rejected, got %v", err)
 	}
 }

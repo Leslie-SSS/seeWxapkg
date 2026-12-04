@@ -5,24 +5,28 @@ import (
 	"crypto/cipher"
 	"crypto/pbkdf2"
 	"crypto/sha1"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"regexp"
 )
 
 const (
-	Salt          = "saltiest"
-	IV            = "the iv: 16 bytes"
-	FileHeader    = "V1MMWX"
-	DefaultXORKey = 0x66
-	Iterations    = 1000
-	KeyLength     = 32
+	Salt              = "saltiest"
+	IV                = "the iv: 16 bytes"
+	FileHeader        = "V1MMWX"
+	DefaultXORKey     = 0x66
+	Iterations        = 1000
+	KeyLength         = 32
+	maxWxapkgFiles    = 100_000
+	maxWxapkgNameSize = 4 * 1024
 )
 
 var (
 	ErrNeedAppID     = errors.New("encrypted package requires appID")
 	ErrBadAppID      = errors.New("invalid appID format")
 	ErrInvalidHeader = errors.New("invalid wxapkg header")
+	ErrWrongAppID    = errors.New("appID does not match encrypted package")
 	appIDPattern     = regexp.MustCompile(`^wx[a-f0-9]{16}$`)
 )
 
@@ -124,6 +128,60 @@ func DecryptWxapkg(data []byte, appID string) ([]byte, error) {
 	for i := 0; i < remainingLen; i++ {
 		result[1023+i] = data[1024+headerLen+i] ^ byte(xorKey)
 	}
+	if err := validateWxapkgStructure(result); err != nil {
+		// AES-CBC does not authenticate the ciphertext. A structurally invalid
+		// plaintext therefore means either a wrong AppID or a damaged package;
+		// keep both cases under the same user-visible classification.
+		return nil, fmt.Errorf("%w: decrypted wxapkg structure is invalid: %v", ErrWrongAppID, err)
+	}
 
 	return result, nil
+}
+
+// validateWxapkgStructure checks enough of the decrypted package to reject
+// random AES-CBC output before it reaches the filesystem unpacker. The full
+// extractor still performs its own validation and remains the final authority.
+func validateWxapkgStructure(data []byte) error {
+	if len(data) < 14 || data[0] != 0xBE || data[13] != 0xED {
+		return ErrInvalidHeader
+	}
+	indexInfoLength := binary.BigEndian.Uint32(data[5:9])
+	bodyInfoLength := binary.BigEndian.Uint32(data[9:13])
+	if indexInfoLength < 4 {
+		return fmt.Errorf("invalid index length: %d", indexInfoLength)
+	}
+	indexEnd := uint64(14) + uint64(indexInfoLength)
+	packageEnd := indexEnd + uint64(bodyInfoLength)
+	if indexEnd > uint64(len(data)) || packageEnd != uint64(len(data)) {
+		return fmt.Errorf("package sections do not match decrypted data length")
+	}
+
+	index := data[14:int(indexEnd)]
+	fileCount := binary.BigEndian.Uint32(index[:4])
+	if fileCount > maxWxapkgFiles || uint64(fileCount)*12 > uint64(len(index)-4) {
+		return fmt.Errorf("invalid file count: %d", fileCount)
+	}
+	cursor := 4
+	for i := uint32(0); i < fileCount; i++ {
+		if cursor+4 > len(index) {
+			return fmt.Errorf("truncated file name length at index %d", i)
+		}
+		nameLen := binary.BigEndian.Uint32(index[cursor : cursor+4])
+		cursor += 4
+		if nameLen == 0 || nameLen > maxWxapkgNameSize || uint64(nameLen)+8 > uint64(len(index)-cursor) {
+			return fmt.Errorf("invalid file name metadata at index %d", i)
+		}
+		cursor += int(nameLen)
+		offset := binary.BigEndian.Uint32(index[cursor : cursor+4])
+		size := binary.BigEndian.Uint32(index[cursor+4 : cursor+8])
+		cursor += 8
+		fileEnd := uint64(offset) + uint64(size)
+		if uint64(offset) < indexEnd || fileEnd > packageEnd {
+			return fmt.Errorf("file data range is outside package at index %d", i)
+		}
+	}
+	if cursor != len(index) {
+		return fmt.Errorf("index contains %d trailing bytes", len(index)-cursor)
+	}
+	return nil
 }

@@ -118,6 +118,25 @@ test('wxapkg index accepts a bounded valid package and writes inside its root', 
   }
 });
 
+test('wxapkg index tolerates byte-identical duplicates but rejects divergent ones', () => {
+  const name = '/__extended__/wx123/plugin.json';
+  const content = '{"pages":[]}';
+  const indexSize = 4 + 2 * (12 + Buffer.byteLength(name));
+  const dataStart = 14 + indexSize;
+
+  const identical = packageBuffer([
+    { name, content },
+    { name, content, offset: dataStart, size: Buffer.byteLength(content) },
+  ]);
+  assert.equal(parsePackage(identical).length, 1);
+
+  const divergent = packageBuffer([
+    { name, content: 'a' },
+    { name, content: 'b', offset: dataStart + 1, size: 1 },
+  ]);
+  assert.throws(() => parsePackage(divergent), /duplicate file name/);
+});
+
 test('wxapkg index rejects traversal, offset overflow, and impossible file counts', () => {
   assert.throws(
     () => parsePackage(packageBuffer([{ name: '../escape.js', content: 'x' }])),
@@ -140,6 +159,33 @@ test('wxapkg header rejects truncated and inconsistent declared sizes', () => {
   assert.throws(() => header(Buffer.alloc(13)), /truncated header/);
   const inconsistent = packageBuffer([{ name: 'safe.js', content: 'x' }], { dataLength: 2 });
   assert.throws(() => header(inconsistent), /declared data length extends beyond package/);
+});
+
+test('wxapkg index enforces total extracted-size boundary', () => {
+  const buildIndex = (count) => {
+    const names = Array.from({ length: count }, (_, index) => `chunk-${index}.js`);
+    const index = Buffer.alloc(4 + names.reduce((total, name) => total + 12 + Buffer.byteLength(name), 0));
+    index.writeUInt32BE(count, 0);
+    let cursor = 4;
+    for (const name of names) {
+      const nameBytes = Buffer.from(name);
+      index.writeUInt32BE(nameBytes.length, cursor);
+      cursor += 4;
+      nameBytes.copy(index, cursor);
+      cursor += nameBytes.length;
+      index.writeUInt32BE(100, cursor);
+      cursor += 4;
+      index.writeUInt32BE(1, cursor);
+      cursor += 4;
+    }
+    return index;
+  };
+
+  assert.doesNotThrow(() => genList(buildIndex(3), 100, 101));
+  assert.throws(
+    () => genList(buildIndex(4), 100, 101),
+    /total extracted size exceeds 3 bytes/
+  );
 });
 
 test('static define extraction never runs module or top-level package code', () => {

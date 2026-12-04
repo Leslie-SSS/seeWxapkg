@@ -25,6 +25,11 @@ func NewFileTaskRepo(baseDir string) (task.Repository, error) {
 	if err := os.Chmod(baseDir, 0700); err != nil {
 		return nil, err
 	}
+	unlock, err := lockTaskStateScrub(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := scrubLegacySensitiveTaskState(baseDir); err != nil {
 		return nil, fmt.Errorf("sanitize legacy task state record (%T)", err)
 	}

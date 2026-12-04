@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -228,6 +229,59 @@ func TestValidateZipEntryPathRejectsCrossPlatformTraversal(t *testing.T) {
 	}
 	if err := ValidateZipEntryPath("src/pages/home/index.js"); err != nil {
 		t.Fatalf("safe ZIP entry rejected: %v", err)
+	}
+}
+
+func TestZipDirSanitizesColonEntryNamesAndAvoidsCollisions(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	for _, path := range []string{
+		filepath.Join(source, "plugin-private:", "navigation_bar.json"),
+		filepath.Join(source, "a:b.json"),
+		filepath.Join(source, "a_b.json"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("payload"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	destination := filepath.Join(root, "result.zip")
+	entries, err := ZipDirWithPrefixEntries(source, destination, "src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"src/plugin-private_/navigation_bar.json": true,
+		"src/a_b.json":                            true,
+		"src/a_b.json_1":                          true,
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("unexpected sanitized entries: %#v", entries)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry, ":") {
+			t.Fatalf("unsafe colon remains in archive entry %q", entry)
+		}
+		if !want[entry] {
+			t.Fatalf("unexpected archive entry %q", entry)
+		}
+	}
+
+	reader, err := zip.OpenReader(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if len(reader.File) != len(entries) {
+		t.Fatalf("archive entry count mismatch: got %d, want %d", len(reader.File), len(entries))
+	}
+	for _, file := range reader.File {
+		if !want[file.Name] {
+			t.Fatalf("unexpected archived name %q", file.Name)
+		}
 	}
 }
 

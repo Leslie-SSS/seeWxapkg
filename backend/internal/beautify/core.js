@@ -7,7 +7,7 @@ const wechatPlugin = require('./plugins/wechat');
 const DEFAULT_MAX_CONTENT_SIZE = parsePositiveInteger(process.env.MAX_CONTENT_SIZE, 512000);
 const DEFAULT_FORMAT_MAX_CONTENT_SIZE = parsePositiveInteger(
   process.env.BEAUTIFY_FORMAT_MAX_FILE_SIZE,
-  4 * 1024 * 1024
+  2 * 1024 * 1024
 );
 const DEFAULT_DEOBFUSCATE_ENABLED = process.env.DEOBFUSCATE_ENABLED === 'true';
 const DEFAULT_JOB_TIMEOUT_MS = parsePositiveInteger(process.env.BEAUTIFY_JOB_TIMEOUT_MS, 4000);

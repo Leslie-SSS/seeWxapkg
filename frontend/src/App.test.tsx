@@ -195,6 +195,16 @@ describe('App connection recovery notice', () => {
 
     expect(screen.getByText('这是加密包，需要填写正确的小程序 AppID。')).toBeInTheDocument()
     expect(screen.getByText(/wx 开头 18 位/)).toBeInTheDocument()
+
+    mockUseUpload.mockReturnValue({
+      ...idleState,
+      stage: 'failed',
+      status: 'failed',
+      errorCode: 'app_id_mismatch',
+      error: '提供的 AppID 与此加密包不匹配，请确认后重试',
+    })
+    rerender(<App />)
+    expect(screen.getByText('AppID 与加密包不匹配，或加密包已损坏，请确认 AppID 或重新导出文件。')).toBeInTheDocument()
   })
 
   it('detects the V1MMWX header of encrypted packages before upload', async () => {

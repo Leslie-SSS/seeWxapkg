@@ -60,7 +60,7 @@ type Config struct {
 }
 
 const (
-	defaultFormatMaxFileSize = 4 * 1024 * 1024
+	defaultFormatMaxFileSize = 2 * 1024 * 1024
 	defaultWorkerMemoryMB    = 384
 )
 

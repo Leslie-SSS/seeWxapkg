@@ -290,6 +290,9 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 		if errors.Is(decryptErr, dec.ErrBadAppID) {
 			return s.markFailed(ctx, t, "app_id_invalid", "AppID 格式错误，应为 wx 开头的 18 位标识", decryptErr)
 		}
+		if inputWasEncrypted && errors.Is(decryptErr, dec.ErrWrongAppID) {
+			return s.markFailed(ctx, t, "app_id_mismatch", "AppID 与加密包不匹配，或加密包已损坏，请确认 AppID 或重新导出后重试", decryptErr)
+		}
 		return s.markFailed(ctx, t, "decrypt_failed", "解密失败", decryptErr)
 	}
 

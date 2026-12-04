@@ -16,14 +16,6 @@ type PackageProfile struct {
 	SuspectedVariant string `json:"suspectedVariant"`
 }
 
-func (p PackageProfile) NeedsAppID() bool {
-	return p.IsEncrypted
-}
-
 func (p PackageProfile) SupportsNativeRecovery() bool {
 	return p.HasAppConfigJSON || p.HasAppServiceJS || p.HasPageFrameHTML || p.HasPageFrameJS || p.HasAppWxssJS
-}
-
-func (p PackageProfile) SupportsFallbackRecovery() bool {
-	return p.IsStandardWxapkg || p.IsWeChat4xLike
 }

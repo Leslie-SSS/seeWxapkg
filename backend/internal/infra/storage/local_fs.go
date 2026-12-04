@@ -266,6 +266,34 @@ func ValidateZipEntryPath(value string) error {
 	return nil
 }
 
+// sanitizeArchiveEntryName rewrites cross-platform-unsafe characters that can
+// legitimately appear in WeChat package paths without weakening traversal
+// checks. Colon is the only rewrite: ZIP readers on Windows treat it as a
+// drive separator, while package runtimes use it as an ordinary namespace
+// separator in plugin-private paths.
+func sanitizeArchiveEntryName(value string) string {
+	if !strings.Contains(value, ":") {
+		return value
+	}
+	return strings.ReplaceAll(value, ":", "_")
+}
+
+// uniqueArchiveEntryName keeps sanitized entries from overwriting each other
+// when two source paths collapse to the same archive name.
+func uniqueArchiveEntryName(name string, used map[string]struct{}) string {
+	if _, exists := used[name]; !exists {
+		used[name] = struct{}{}
+		return name
+	}
+	for suffix := 1; ; suffix++ {
+		candidate := fmt.Sprintf("%s_%d", name, suffix)
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+	}
+}
+
 // SafePackageOutputPath resolves a wxapkg entry below root using POSIX package
 // path semantics on every host OS. A leading slash means package-root relative,
 // as used by legitimate wxapkg files; Windows separators and drive syntax are
@@ -332,6 +360,7 @@ func zipDir(src, dst, archivePrefix string) (entries []string, retErr error) {
 	}()
 
 	writer := zip.NewWriter(file)
+	usedEntries := make(map[string]struct{})
 	walkErr := filepath.Walk(srcAbs, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -351,7 +380,7 @@ func zipDir(src, dst, archivePrefix string) (entries []string, retErr error) {
 		if err != nil {
 			return err
 		}
-		entryPath := filepath.ToSlash(relPath)
+		entryPath := sanitizeArchiveEntryName(filepath.ToSlash(relPath))
 		if err := ValidateZipEntryPath(entryPath); err != nil {
 			return err
 		}
@@ -367,6 +396,7 @@ func zipDir(src, dst, archivePrefix string) (entries []string, retErr error) {
 		if err := ValidateZipEntryPath(header.Name); err != nil {
 			return err
 		}
+		header.Name = uniqueArchiveEntryName(header.Name, usedEntries)
 		header.Method = zip.Deflate
 
 		writerFile, err := writer.CreateHeader(header)

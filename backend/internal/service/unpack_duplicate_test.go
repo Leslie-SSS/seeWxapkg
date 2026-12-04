@@ -143,6 +143,44 @@ func TestUnpackToleratesSharedWeChatRuntimeAlias(t *testing.T) {
 	}
 }
 
+func TestUnpackToleratesBoundedSharedBodyRanges(t *testing.T) {
+	data := buildDuplicatedWxapkg(t,
+		[]string{"app.json", "chunk-0.js", "chunk-1.js", "chunk-2.js", "chunk-3.js"},
+		[][]byte{bytes.Repeat([]byte("a"), 64), bytes.Repeat([]byte("x"), 64), bytes.Repeat([]byte("x"), 64), bytes.Repeat([]byte("x"), 64), bytes.Repeat([]byte("x"), 64)})
+	// Point the four chunk entries at the same body range. This models
+	// packages that index multiple logical runtime files over shared bytes.
+	firstChunkCursor := 18
+	firstNameLength := int(binary.BigEndian.Uint32(data[firstChunkCursor : firstChunkCursor+4]))
+	appOffset := binary.BigEndian.Uint32(data[firstChunkCursor+4+firstNameLength : firstChunkCursor+8+firstNameLength])
+	firstChunkCursor += 4 + firstNameLength + 8
+	firstChunkNameLength := int(binary.BigEndian.Uint32(data[firstChunkCursor : firstChunkCursor+4]))
+	firstOffsetPos := firstChunkCursor + 4 + firstChunkNameLength
+	firstChunkOffset := binary.BigEndian.Uint32(data[firstOffsetPos : firstOffsetPos+4])
+	cursor := 18
+	for i := 0; i < 5; i++ {
+		nameLength := int(binary.BigEndian.Uint32(data[cursor : cursor+4]))
+		offsetPos := cursor + 4 + nameLength
+		if i > 0 {
+			binary.BigEndian.PutUint32(data[offsetPos:offsetPos+4], firstChunkOffset)
+			binary.BigEndian.PutUint32(data[offsetPos+4:offsetPos+8], 64)
+		}
+		cursor = offsetPos + 8
+	}
+	// Keep only one physical copy of the chunk body while retaining four
+	// logical entries that reference it.
+	bodyEnd := int(firstChunkOffset) + 64
+	binary.BigEndian.PutUint32(data[9:13], uint32(bodyEnd-int(appOffset)))
+	data = data[:bodyEnd]
+
+	result, err := UnpackWxapkg(data, t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("bounded shared body ranges must be tolerated: %v", err)
+	}
+	if result.FileCount != 5 {
+		t.Fatalf("expected 5 entries, got %d", result.FileCount)
+	}
+}
+
 func TestUnpackRejectsDivergentDuplicatePaths(t *testing.T) {
 	data := buildDuplicatedWxapkg(t,
 		[]string{"app.json", "dup.json", "dup.json"},

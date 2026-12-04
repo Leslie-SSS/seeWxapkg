@@ -161,6 +161,55 @@ func TestFileTaskRepoScrubsLegacySensitiveFieldsOnStartup(t *testing.T) {
 	}
 }
 
+func TestFileTaskRepoSerializesConcurrentStartupScrubs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not provide the Unix startup scrub lock")
+	}
+
+	baseDir := t.TempDir()
+	id := "11111111-1111-4111-8111-111111111111"
+	statePath := filepath.Join(baseDir, id+".json")
+	if err := os.WriteFile(statePath, []byte(`{"status":"completed"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	taskRoot := filepath.Join(filepath.Dir(baseDir), id)
+	for _, privatePath := range []string{
+		filepath.Join(taskRoot, "input", "input.wxapkg"),
+		filepath.Join(taskRoot, "fallback", "input.wxapkg"),
+		filepath.Join(taskRoot, "result", "raw", "app.js"),
+		filepath.Join(taskRoot, "result", "src", "app.js"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(privatePath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(privatePath, []byte("private"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const repoCount = 8
+	start := make(chan struct{})
+	errors := make(chan error, repoCount)
+	var group sync.WaitGroup
+	group.Add(repoCount)
+	for i := 0; i < repoCount; i++ {
+		go func() {
+			defer group.Done()
+			<-start
+			_, err := NewFileTaskRepo(baseDir)
+			errors <- err
+		}()
+	}
+	close(start)
+	group.Wait()
+	close(errors)
+	for err := range errors {
+		if err != nil {
+			t.Fatalf("concurrent startup scrub failed: %v", err)
+		}
+	}
+}
+
 func TestFileTaskRepoAtomicConcurrentUpdates(t *testing.T) {
 	baseDir := t.TempDir()
 	repoA := newTestFileTaskRepo(t, baseDir)

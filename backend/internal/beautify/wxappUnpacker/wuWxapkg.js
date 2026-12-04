@@ -81,7 +81,9 @@ function genList(buf, dataStart, dataEnd) {
     }
     let fileInfo = [], off = 4;
     let totalExtractedSize = 0;
-    const names = new Set();
+    // Keep in sync with Go's maxExtractionAmplification in internal/service/unpack.go.
+    const maxTotalExtractedSize = Math.min(LIMITS.maxTotalExtractedSize, (dataEnd - dataStart) * 3);
+    const names = new Map();
     for (let i = 0; i < fileCount; i++) {
         let info = {};
         ensureAvailable(buf, off, 4, `file ${i} name length`);
@@ -104,8 +106,6 @@ function genList(buf, dataStart, dataEnd) {
         if (!normalizedName || normalizedName === '.') {
             throw new Error(`Invalid wxapkg index: file ${i} has an empty output path`);
         }
-        if (names.has(normalizedName)) throw new Error(`Invalid wxapkg index: duplicate file name ${info.name}`);
-        names.add(normalizedName);
         off += nameLen;
         ensureAvailable(buf, off, 8, `file ${i} offset and size`);
         info.off = buf.readUInt32BE(off);
@@ -118,9 +118,19 @@ function genList(buf, dataStart, dataEnd) {
         if (info.off < dataStart || info.off > dataEnd || info.size > dataEnd - info.off) {
             throw new Error(`Invalid wxapkg index: file ${i} data range is outside package data`);
         }
+        const existing = names.get(normalizedName);
+        if (existing) {
+            // WeChat plugin packages can index the same plugin.json twice.
+            // Tolerate only byte-identical duplicates; divergent entries would overwrite each other.
+            if (existing.off !== info.off || existing.size !== info.size) {
+                throw new Error(`Invalid wxapkg index: duplicate file name ${info.name}`);
+            }
+            continue;
+        }
+        names.set(normalizedName, info);
         totalExtractedSize += info.size;
-        if (!Number.isSafeInteger(totalExtractedSize) || totalExtractedSize > LIMITS.maxTotalExtractedSize) {
-            throw new Error(`Invalid wxapkg index: total extracted size exceeds ${LIMITS.maxTotalExtractedSize} bytes`);
+        if (!Number.isSafeInteger(totalExtractedSize) || totalExtractedSize > maxTotalExtractedSize) {
+            throw new Error(`Invalid wxapkg index: total extracted size exceeds ${maxTotalExtractedSize} bytes`);
         }
         fileInfo.push(info);
     }

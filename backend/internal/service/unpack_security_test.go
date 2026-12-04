@@ -127,10 +127,10 @@ func TestUnpackRejectsInvalidFileNameMetadataBeforeAllocation(t *testing.T) {
 }
 
 func TestUnpackRejectsDeclaredExtractionAmplification(t *testing.T) {
-	data := testutil.MustBuildWxapkg(map[string]string{"a.js": "a", "b.js": "b"})
+	data := testutil.MustBuildWxapkg(map[string]string{"a.js": "a", "b.js": "b", "c.js": "c"})
 	cursor := 18 // 14-byte header followed by the 4-byte file count.
-	entrySize := uint32(len(data)/2 + 1)
-	for range 2 {
+	entrySize := uint32(len(data)*3/4 + 1)
+	for range 3 {
 		nameLength := int(binary.BigEndian.Uint32(data[cursor : cursor+4]))
 		offsetPos := cursor + 4 + nameLength
 		binary.BigEndian.PutUint32(data[offsetPos:offsetPos+4], 0)
@@ -138,7 +138,34 @@ func TestUnpackRejectsDeclaredExtractionAmplification(t *testing.T) {
 		cursor = offsetPos + 8
 	}
 
-	if _, err := UnpackWxapkg(data, t.TempDir(), false); err == nil || !strings.Contains(err.Error(), "declared extracted data exceeds package size") {
+	if _, err := UnpackWxapkg(data, t.TempDir(), false); err == nil || !strings.Contains(err.Error(), "declared extracted data exceeds safe amplification limit") {
+		t.Fatalf("expected extraction amplification error, got %v", err)
+	}
+}
+
+func wxapkgWithDeclaredExtractedSize(t *testing.T, extractedSize int) []byte {
+	t.Helper()
+
+	bodySize := 8
+	data := testutil.MustBuildWxapkg(map[string]string{"payload.js": strings.Repeat("x", bodySize)})
+	nameLength := int(binary.BigEndian.Uint32(data[18:22]))
+	sizePos := 18 + 4 + nameLength + 4
+	binary.BigEndian.PutUint32(data[sizePos:sizePos+4], uint32(extractedSize))
+	if extra := extractedSize - bodySize; extra > 0 {
+		data = append(data, bytes.Repeat([]byte("x"), extra)...)
+	}
+	return data
+}
+
+func TestUnpackExtractionAmplificationBoundary(t *testing.T) {
+	// The declared body is 8 bytes, so the 3x cap allows exactly 24 extracted bytes.
+	data := wxapkgWithDeclaredExtractedSize(t, 24)
+	if _, err := UnpackWxapkg(data, t.TempDir(), false); err != nil {
+		t.Fatalf("exactly 3x extracted data must be accepted: %v", err)
+	}
+
+	data = wxapkgWithDeclaredExtractedSize(t, 25)
+	if _, err := UnpackWxapkg(data, t.TempDir(), false); err == nil || !strings.Contains(err.Error(), "declared extracted data exceeds safe amplification limit") {
 		t.Fatalf("expected extraction amplification error, got %v", err)
 	}
 }
