@@ -56,7 +56,7 @@ func (b *Broker) Create(taskID string) {
 func (b *Broker) Publish(taskID string, event task.TaskEvent) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	terminal := event.Type == "complete" || event.Type == "partial" || event.Type == "error"
+	terminal := task.IsTerminalEventType(event.Type)
 	s, ok := b.streams[taskID]
 	if !ok {
 		// A standalone worker has no in-process SSE subscribers. Requiring Create

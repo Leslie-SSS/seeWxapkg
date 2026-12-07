@@ -1,20 +1,20 @@
 # Agent Text Audit
 
-This report records why the former architecture/spec Markdown was removed and
-which executable contracts replaced it. It is not loaded automatically.
+This report records the repository inventory, executable replacements, and the
+status of the requested ablation. It is not automatically loaded.
 
 ## Inventory
 
-| File | Bytes | Classification | Outcome |
+| File | Bytes | Classification | Action |
 | --- | ---: | --- | --- |
-| `docs/architecture.md` | 1,675 | Mixed: duplicated package layout and design explanations; actionable invariants overlap tests | Removed |
-| `docs/fixture-spec.md` | 577 | Duplicated fixture layout; stale sample list | Removed; fixture-size check added |
-| `docs/recovery-report-spec.md` | 1,085 | Duplicated report catalog and response fields | Removed; report catalog and tests added |
-| `docs/task-state-machine.md` | 826 | Duplicated status enum and terminal semantics | Removed; typed status catalog and tests added |
-| `.zcode/plans/plan-sess_cf48f77c-5be1-4780-9f54-bccd57dcec77.md` | 5,587 | Historical implementation plan; stale instructions | Removed |
-| `README.md` | 16,806 | Human onboarding, constraints, privacy/deployment judgment | Retained; links to deleted specs fixed |
-| `CODE_REVIEW_REPORT.md` | 18,517 | Historical review report | Retained; not an agent instruction |
-| `PRODUCTION_TRAFFIC_REPORT.md` | 6,218 | Historical operations report | Retained; not an agent instruction |
+| `docs/architecture.md` | 1,675 | Mixed: duplicated package layout plus design constraints | Restored pending valid ablation |
+| `docs/fixture-spec.md` | 577 | Duplicated fixture layout and stale sample list | Restored pending valid ablation; guard and golden tests added |
+| `docs/recovery-report-spec.md` | 1,085 | Duplicated report names and response fields | Restored pending valid ablation; report catalog and tests added |
+| `docs/task-state-machine.md` | 826 | Duplicated status enum and terminal behavior | Restored pending valid ablation; typed status catalog and tests added |
+| `.zcode/plans/plan-sess_cf48f77c-5be1-4780-9f54-bccd57dcec77.md` | 5,587 | Historical implementation plan | Restored pending valid ablation |
+| `README.md` | 16,806 | Human onboarding, privacy and deployment judgment | Retained |
+| `CODE_REVIEW_REPORT.md` | 18,517 | Historical review report | Retained |
+| `PRODUCTION_TRAFFIC_REPORT.md` | 6,218 | Historical operations report | Retained |
 | `deploy/production/README.md` | 5,443 | Deployment procedure and operational judgment | Retained |
 | `THIRD_PARTY_NOTICES.md` | 820 | Legal notices | Retained |
 | `backend/internal/beautify/wxappUnpacker/DETAILS.md` | 13,466 | Third-party documentation | Retained |
@@ -24,78 +24,56 @@ which executable contracts replaced it. It is not loaded automatically.
 | `.github/ISSUE_TEMPLATE/feature_request.md` | 427 | User-facing template | Retained |
 | `.github/PULL_REQUEST_TEMPLATE.md` | 960 | User-facing template | Retained |
 
-No repository `AGENTS.md`, `SKILL.md`, or Cursor rule files existed. The root
-instructions supplied in the host conversation are external and were not
-editable evidence.
+No repository `AGENTS.md`, `SKILL.md`, or Cursor rule files were present. The
+conversation-provided root instructions are external and cannot be removed by a
+repository change.
 
-## Replacement Contracts
+## Executable Contracts
 
-- `backend/internal/domain/task/status.go` and `status_test.go`: typed status
-  catalog, validity, terminality, event mapping, and completeness checks.
-- `backend/internal/app/compile_service_test.go`: final-status convergence,
-  terminal SSE publication, terminal-stage rejection, safe failure metadata,
-  and cleanup.
+- `backend/internal/domain/task/status.go` and `status_test.go`: status catalog,
+  validity, terminality, terminal event types, and completeness.
+- `backend/internal/app/compile_service_test.go`: terminal outcomes, SSE event
+  publication, rejected terminal stage starts, failure sanitization, and
+  fallback workspace cleanup on an input-copy failure.
 - `backend/internal/report/report_catalog.go` and `report_catalog_test.go`:
-  named reports, filenames, option-dependent availability, public links, and
-  independent report readiness.
-- `backend/internal/pipeline/recover/manifest_recover_test.go`: recovered
-  `app.json` comes from `ManifestIR` and retains unknown original fields.
+  report names, filenames, option availability, links, and known-report reads.
+- `backend/internal/pipeline/recover/manifest_recover_test.go`: `app.json`
+  derives recovered fields from `ManifestIR` and preserves unknown fields.
+- `backend/tests/integration/compile_pipeline_test.go`: ZIP layout, online
+  report availability and content, and report links resolving to actual reports.
 - `backend/internal/infra/storage/local_fs_test.go`: private permissions,
-  retry reset, terminal input deletion, and fallback workspace cleanup.
-- `backend/tests/integration/compile_pipeline_test.go` and
-  `scripts/compose_decompile_smoke.mjs`: ZIP contains only `src/`, online
-  reports remain reachable, and the merged pipeline works across processes.
-- `backend/internal/beautify/security.test.js`: fallback prohibits dynamic
-  execution, path traversal, and unsafe writes.
-- `scripts/check_fixture_sizes.mjs`: committed fixtures stay below the
-  documented size bound; CI supplies the backend-relative fixture root.
+  retry reset, input deletion, and task workspace cleanup.
+- `backend/internal/beautify/security.test.js`: static fallback, traversal
+  prevention, and safe writes.
+- `scripts/check_fixture_sizes.mjs` plus its Node test and CI steps: reject
+  missing fixture selections and tracked fixtures above 64 KiB.
 
-## Pre-registered Ablation
+## Ablation Status
 
-The protocol is in the experiment workspace under
-`/tmp/seewxapkg-ablation-20261207/harness/preregistration.md`. Baseline code was
-commit `c513813`; only documentation files differed.
+The first experiment was **invalid**. Logs show that some agents used Git
+history to read the deleted specifications or the implementation commit; the
+conditions did not isolate available text. The original scorecard is withdrawn
+and must not support deletion or retention claims. Its raw files are retained
+outside the repository for audit only.
 
-- T1: centralize task-status semantics.
-- T2: centralize named-report availability and links.
-- A: all repository `docs/*.md` plus the historical `.zcode` plan.
-- B: architecture plus the task-relevant spec.
-- C: no architecture/spec Markdown and no plan.
+A replacement protocol is preregistered in
+`/tmp/seewxapkg-ablation-v3-20261207/harness/preregistration-v2.md`, with
+identical task prompts in `prompts-v2.md`. The replacement uses `git archive`
+snapshots with no `.git`, unique non-repository paths, identical prompts, and
+no pre-injected probe files. Preliminary executor runs were completed, but
+T1's formal hidden probe was authored after those runs began, so those runs
+cannot be scored under the registered method. The independent judge quota was
+unavailable during retries; no valid replacement scorecard exists.
 
-Each condition used three fresh `--ephemeral` runs, 10 hidden behavior probes,
-targeted package tests, build, and an independently blinded judge
-(`ai/gpt-6.1-terra`). Automated results were normalized to 10 points and
-averaged with the judge score. Five contaminated runs were discarded and rerun
-in fresh worktrees after the audit found them reading the hidden probe.
+**Conclusion:** this repository does not currently have valid empirical
+ablation evidence that the architecture/spec documents fail the pre-registered
+retention threshold. Their previous deletions have been reversed. Re-run the
+full preregistered matrix and judge before using scores to justify removal. No
+specification text is claimed to have been helpful unless the trace audit and
+valid scores prove it.
 
-## Results
+## Remaining Limits
 
-| Task | Condition | Runs | Median score |
-| --- | --- | --- | ---: |
-| T1 | A | 9.00, 9.50, 8.50 | 9.00 |
-| T1 | B | 8.75, 9.50, 8.75 | 8.75 |
-| T1 | C | 8.25, 9.50, 8.75 | 8.75 |
-| T2 | A | 8.50, 8.25, 8.75 | 8.50 |
-| T2 | B | 7.09, 9.50, 8.50 | 8.50 |
-| T2 | C | 6.59, 10.00, 9.25 | 9.25 |
-
-Pre-registered rule: retain a larger text set only when its median is at least
-2 points above C; choose the smaller passing set when both pass. T1's larger
-sets were +0.25 and 0.0; T2's were -0.75 and -0.75. No group passed, so the
-architecture/spec documents and historical plan were deleted.
-
-## Trace Audit
-
-Successful document opens were sparse and task-specific. T1-B opened
-`architecture.md`, `task-state-machine.md`, and `recovery-report-spec.md` once
-each; T1-C opened `task-state-machine.md` three times and `fixture-spec.md`
-once. T1-A and all T2 conditions showed no successful architecture/spec open.
-The documents were opened, but neither condition using them beat C; the trace
-therefore does not show a context benefit. Contaminated runs and raw logs are
-retained in the experiment workspace for inspection.
-
-## Limits
-
-The judge and probes measure implementation quality, not human documentation
-usefulness. README, deployment, legal, and third-party documents remain because
-they serve non-agent audiences and were outside the retention question.
+The executable tests reduce duplicated contracts but do not replace human
+explanation for privacy, deployment, or third-party licensing. Existing README,
+deployment, legal, and vendor documents remain in scope for human readers.

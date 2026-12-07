@@ -74,3 +74,16 @@ func TestDeclaredStatusConstantsAreInCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalEventTypeCatalog(t *testing.T) {
+	for _, eventType := range []string{"complete", "partial", "error"} {
+		if !IsTerminalEventType(eventType) {
+			t.Errorf("event type %q should be terminal", eventType)
+		}
+	}
+	for _, eventType := range []string{"progress", "", "unknown"} {
+		if IsTerminalEventType(eventType) {
+			t.Errorf("event type %q should not be terminal", eventType)
+		}
+	}
+}

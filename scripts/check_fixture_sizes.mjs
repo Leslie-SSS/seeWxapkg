@@ -9,6 +9,11 @@ const files = execFileSync("git", ["ls-files", "-z", fixtureRoot], { encoding: "
   .split("\0")
   .filter(Boolean);
 
+if (files.length === 0) {
+  console.error(`no tracked fixtures found under ${fixtureRoot}`);
+  process.exit(1);
+}
+
 const oversized = files
   .map((path) => ({ path, size: statSync(path).size }))
   .filter(({ size }) => size > MAX_FIXTURE_BYTES);

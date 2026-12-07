@@ -28,8 +28,9 @@ type compileResponse struct {
 }
 
 type taskResponse struct {
-	ID        string `json:"id"`
-	Status    string `json:"status"`
+	ID        string            `json:"id"`
+	Status    string            `json:"status"`
+	Reports   map[string]string `json:"reports"`
 	Artifacts *struct {
 		FileCount       int               `json:"fileCount"`
 		Files           []taskArtifactDTO `json:"files"`
@@ -59,6 +60,99 @@ func TestCompilePipelineStandardPackage(t *testing.T) {
 		t.Fatalf("expected completed, got %s", task.Status)
 	}
 	assertArtifactCountsConsistent(t, task)
+}
+
+func TestPublishedReportLinksResolveToWrittenReports(t *testing.T) {
+	env := newTestEnv(t, true)
+	data := testutil.MustBuildWxapkg(map[string]string{
+		"app.json":              `{"pages":["pages/home/index"]}`,
+		"app.js":                `App({})`,
+		"app.wxss":              `page {}`,
+		"pages/home/index.js":   `Page({})`,
+		"pages/home/index.wxml": `<view>home</view>`,
+		"pages/home/index.wxss": `.home {}`,
+		"pages/home/index.json": `{"navigationBarTitleText":"Home"}`,
+	})
+	current := env.compileAndWait(t, data, map[string]string{"decompile": "true"})
+	if current.Status != "completed" {
+		t.Fatalf("expected completed, got %s", current.Status)
+	}
+	for _, key := range []string{"recovery", "manifest", "js", "wxml", "wxss", "zipManifest", "packageProfile", "diagnostics"} {
+		link := current.Reports[key]
+		if link == "" {
+			t.Fatalf("missing published report link %q: %#v", key, current.Reports)
+		}
+		resp := httptest.NewRecorder()
+		env.router.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, link, nil))
+		if resp.Code != http.StatusOK || !json.Valid(resp.Body.Bytes()) {
+			t.Fatalf("published report %s (%s): status=%d body=%s", key, link, resp.Code, resp.Body.String())
+		}
+		var payload map[string]interface{}
+		if key != "diagnostics" {
+			if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode report %s: %v", key, err)
+			}
+		}
+		switch key {
+		case "recovery":
+			if payload["taskId"] != current.ID || payload["status"] != current.Status {
+				t.Fatalf("recovery link returned wrong task report: %#v", payload)
+			}
+		case "manifest":
+			if payload["success"] != true || payload["pageCount"] != float64(1) {
+				t.Fatalf("manifest link returned wrong report: %#v", payload)
+			}
+		case "js", "wxml", "wxss":
+			wantReportPath := "reports/" + key + "-recovery-report.json"
+			if payload["success"] != true || payload["reportPath"] != wantReportPath {
+				t.Fatalf("%s link returned wrong report: %#v", key, payload)
+			}
+		case "zipManifest":
+			files, ok := payload["files"].([]interface{})
+			if !ok || len(files) == 0 || payload["taskId"] != current.ID {
+				t.Fatalf("zip manifest link returned wrong report: %#v", payload)
+			}
+		case "packageProfile":
+			if payload["isStandardWxapkg"] != true || payload["indexFileCount"] != float64(7) {
+				t.Fatalf("package profile link returned wrong report: %#v", payload)
+			}
+		case "diagnostics":
+			var diagnostics []interface{}
+			if err := json.Unmarshal(resp.Body.Bytes(), &diagnostics); err != nil {
+				t.Fatalf("decode diagnostics: %v", err)
+			}
+		}
+	}
+	if _, ok := current.Reports["format"]; ok {
+		t.Fatalf("format report published without beautify: %#v", current.Reports)
+	}
+}
+
+func TestBeautifyRequestPublishesReadableFormatReport(t *testing.T) {
+	env := newTestEnv(t, true)
+	data := testutil.MustBuildWxapkg(map[string]string{
+		"app.json":              `{"pages":["pages/home/index"]}`,
+		"app.js":                `App({})`,
+		"pages/home/index.js":   `Page({})`,
+		"pages/home/index.wxml": `<view>home</view>`,
+	})
+	current := env.compileAndWait(t, data, map[string]string{"decompile": "false", "beautify": "true"})
+	link := current.Reports["format"]
+	if link == "" {
+		t.Fatalf("missing format report link: %#v", current.Reports)
+	}
+	resp := httptest.NewRecorder()
+	env.router.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, link, nil))
+	if resp.Code != http.StatusOK || !json.Valid(resp.Body.Bytes()) {
+		t.Fatalf("format report (%s): status=%d body=%s", link, resp.Code, resp.Body.String())
+	}
+	var formatReport struct {
+		Success bool        `json:"success"`
+		Files   interface{} `json:"files"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &formatReport); err != nil || !formatReport.Success || formatReport.Files == nil {
+		t.Fatalf("format link returned wrong report: err=%v body=%s", err, resp.Body.String())
+	}
 }
 
 func assertArtifactCountsConsistent(t *testing.T, current taskResponse) {

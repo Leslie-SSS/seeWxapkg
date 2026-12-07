@@ -212,7 +212,7 @@ func isTerminalTaskStatus(status task.TaskStatus) bool {
 }
 
 func isTerminalTaskEvent(event task.TaskEvent) bool {
-	return event.Type == "complete" || event.Type == "partial" || event.Type == "error" ||
+	return task.IsTerminalEventType(event.Type) ||
 		isTerminalTaskStatus(task.TaskStatus(event.Status))
 }
 

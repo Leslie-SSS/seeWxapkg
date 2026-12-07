@@ -77,3 +77,12 @@ func (s TaskStatus) EventType() string {
 	}
 	return definition.EventType
 }
+
+func IsTerminalEventType(eventType string) bool {
+	for _, definition := range AllTaskStatuses {
+		if definition.Terminal && definition.EventType == eventType {
+			return true
+		}
+	}
+	return false
+}
