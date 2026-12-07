@@ -251,10 +251,7 @@ WXAPKG_PATH='/absolute/path/to/__APP__.wxapkg'
 
 ## 文档与贡献
 
-- [架构与设计约束](./docs/architecture.md)
-- [任务状态机](./docs/task-state-machine.md)
-- [测试 Fixture 规范](./docs/fixture-spec.md)
-- [反编译报告规范](./docs/recovery-report-spec.md)
+- 状态机、报告目录、Fixture 与恢复约束以对应包内测试为可执行规格。
 - [第三方组件与许可证说明](./THIRD_PARTY_NOTICES.md)
 
 ## 参与贡献

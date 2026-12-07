@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/keepbuild/seewxapkg/internal/config"
+	pkg "github.com/keepbuild/seewxapkg/internal/domain/pkg"
 	"github.com/keepbuild/seewxapkg/internal/domain/task"
 	"github.com/keepbuild/seewxapkg/internal/infra/events"
 	"github.com/keepbuild/seewxapkg/internal/infra/persistence"
@@ -267,6 +268,102 @@ func TestFinalizeFailureKeepsRawCauseInternallyAndPublishesSafeEvent(t *testing.
 	}
 	if _, _, _, err := broker.Subscribe(current.ID); !errors.Is(err, events.ErrStreamNotFound) {
 		t.Fatalf("terminal stream was retained after delivery: %v", err)
+	}
+}
+
+func TestFinalizePublishesCatalogEventTypeForEveryTerminalStatus(t *testing.T) {
+	for _, status := range []task.TaskStatus{task.TaskCompleted, task.TaskPartial, task.TaskFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			repo := persistence.NewMemoryTaskRepo()
+			broker := events.NewBroker()
+			current := &task.Task{ID: "terminal-" + string(status), Status: task.TaskQueued, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+			if err := repo.Create(context.Background(), current); err != nil {
+				t.Fatal(err)
+			}
+			service := NewCompileService(&config.Config{TempDir: t.TempDir(), OutputDir: t.TempDir()}, repo, broker, nil)
+			broker.Create(current.ID)
+			stream, _, cancel, err := broker.Subscribe(current.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+
+			_ = service.finalizeTask(context.Background(), current, status, "", "terminal message", nil)
+			event, ok := <-stream
+			if !ok || event.Type != status.EventType() {
+				t.Fatalf("published event = %#v ok=%v, want type %q", event, ok, status.EventType())
+			}
+		})
+	}
+}
+
+func TestBeginStageRejectsTerminalStatus(t *testing.T) {
+	repo := persistence.NewMemoryTaskRepo()
+	broker := events.NewBroker()
+	current := &task.Task{ID: "terminal-stage", Status: task.TaskQueued, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if err := repo.Create(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+	broker.Create(current.ID)
+	stream, _, cancel, err := broker.Subscribe(current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+
+	service := NewCompileService(&config.Config{TempDir: t.TempDir()}, repo, broker, nil)
+	if service.beginStage(context.Background(), current, task.TaskCompleted, 99, "invalid terminal stage") {
+		t.Fatal("beginStage accepted a terminal status")
+	}
+	if current.Status != task.TaskQueued {
+		t.Fatalf("task status changed to %q", current.Status)
+	}
+	select {
+	case event := <-stream:
+		t.Fatalf("terminal stage published an event: %#v", event)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestFallbackWorkspaceIsRemovedWhenInputCopyFails(t *testing.T) {
+	repo := persistence.NewMemoryTaskRepo()
+	current := &task.Task{
+		ID:               "fallback-cleanup",
+		Status:           task.TaskQueued,
+		RequestedOptions: task.RequestedOptions{Decompile: true},
+		CreatedAt:        time.Now(),
+		UpdatedAt:        time.Now(),
+	}
+	if err := repo.Create(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+	service := NewCompileService(&config.Config{
+		TempDir:                t.TempDir(),
+		NativeRecoverEnabled:   false,
+		FallbackRecoverEnabled: true,
+	}, repo, events.NewBroker(), nil)
+	dirs, err := storage.EnsureTaskDirs(service.cfg.TempDir, current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackDir := filepath.Join(dirs.RootDir, "fallback")
+	if err := os.MkdirAll(filepath.Join(fallbackDir, "input.wxapkg"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	normalized := &pkg.NormalizedPackage{
+		Pages:   []pkg.PageIR{{Path: "pages/home/index"}},
+		Scripts: []pkg.ScriptIR{{Path: "pages/home/index.js", Content: "Page({})", Source: "native"}},
+	}
+	_, _, _, err = service.recoverDecompile(context.Background(), current, normalized, []byte("pkg"), dirs)
+	if err == nil {
+		t.Fatal("expected input-copy failure")
+	}
+	if !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("fallback stopped before the input-copy failure: %v", err)
+	}
+	if _, statErr := os.Stat(fallbackDir); !os.IsNotExist(statErr) {
+		t.Fatalf("fallback workspace was retained after failure: %v", statErr)
 	}
 }
 

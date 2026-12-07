@@ -167,7 +167,7 @@ func (s *CompileService) StartTask(ctx context.Context, cmd StartCompileCommand)
 		return nil, err
 	}
 	s.publish(t, task.TaskEvent{
-		Type:    "progress",
+		Type:    task.TaskQueued.EventType(),
 		Stage:   "queued",
 		Status:  string(task.TaskQueued),
 		Percent: 0,
@@ -604,11 +604,11 @@ func (s *CompileService) recoverDecompile(ctx context.Context, t *task.Task, nor
 		if err := os.MkdirAll(fallbackDir, 0700); err != nil {
 			return nil, false, false, err
 		}
+		defer func() { _ = os.RemoveAll(fallbackDir) }()
 		inputCopy := filepath.Join(fallbackDir, "input.wxapkg")
 		if err := os.WriteFile(inputCopy, decryptedData, 0600); err != nil {
 			return nil, false, false, err
 		}
-		defer func() { _ = os.RemoveAll(fallbackDir) }()
 		absScript, err := process.ResolveExistingPath(
 			filepath.Join("backend", "internal", "beautify", "wxappUnpacker", "wuWxapkg.js"),
 			filepath.Join("internal", "beautify", "wxappUnpacker", "wuWxapkg.js"),
@@ -831,16 +831,8 @@ func (s *CompileService) finalizeTask(ctx context.Context, t *task.Task, status 
 		}
 	}
 
-	eventType := "complete"
-	if status == task.TaskPartial {
-		eventType = "partial"
-	}
-	if status == task.TaskFailed {
-		eventType = "error"
-	}
-
 	event := task.TaskEvent{
-		Type:             eventType,
+		Type:             status.EventType(),
 		Stage:            string(status),
 		Status:           string(status),
 		Percent:          100,
@@ -942,7 +934,13 @@ func removeIfExists(path string) error {
 	return err
 }
 
-func (s *CompileService) beginStage(ctx context.Context, t *task.Task, status task.TaskStatus, percent int, msg string) {
+func (s *CompileService) beginStage(ctx context.Context, t *task.Task, status task.TaskStatus, percent int, msg string) bool {
+	if status.IsTerminal() {
+		// Starting a terminal status as a stage would publish a terminal event
+		// before finalization and close the broker stream prematurely.
+		log.Printf("[Task] refused terminal status as stage start: %s", status)
+		return false
+	}
 	t.Status = status
 	t.Progress = percent
 	t.CurrentStage = string(status)
@@ -961,13 +959,14 @@ func (s *CompileService) beginStage(ctx context.Context, t *task.Task, status ta
 		log.Printf("[Task] persist stage start %s failed (%T)", status, err)
 	}
 	s.publish(t, task.TaskEvent{
-		Type:    "progress",
+		Type:    status.EventType(),
 		Stage:   string(status),
 		Status:  string(status),
 		Percent: percent,
 		Message: msg,
 		TaskID:  t.ID,
 	})
+	return true
 }
 
 func (s *CompileService) finishStage(ctx context.Context, t *task.Task, stage string, success, partial bool, msg string, metrics map[string]interface{}, diagnostics []pkg.Diagnostic) {

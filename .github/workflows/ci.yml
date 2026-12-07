@@ -38,6 +38,8 @@ jobs:
         working-directory: backend/internal/beautify/wxappUnpacker
       - name: Run backend tests
         run: go test -race ./...
+      - name: Check fixture sizes
+        run: FIXTURE_ROOT=tests/fixtures/ node ../scripts/check_fixture_sizes.mjs
       - name: Run static analysis
         run: go vet ./...
       - name: Scan reachable Go vulnerabilities

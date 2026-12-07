@@ -12,17 +12,6 @@ import (
 	"github.com/keepbuild/seewxapkg/internal/report"
 )
 
-var reportFiles = map[string]string{
-	"recovery-report":          "recovery-report.json",
-	"manifest-recovery-report": "manifest-recovery-report.json",
-	"js-recovery-report":       "js-recovery-report.json",
-	"wxml-recovery-report":     "wxml-recovery-report.json",
-	"wxss-recovery-report":     "wxss-recovery-report.json",
-	"format-report":            "format-report.json",
-	"zip-manifest":             "zip-manifest.json",
-	"package-profile":          "package-profile.json",
-}
-
 type TaskQueryService struct {
 	cfg  *config.Config
 	repo task.Repository
@@ -120,7 +109,7 @@ func (s *TaskQueryService) resolveReportPath(taskID string, name string) string 
 	if name == "" {
 		name = "recovery-report"
 	}
-	filename, ok := reportFiles[name]
+	filename, ok := report.AllReports()[name]
 	if !ok {
 		return ""
 	}

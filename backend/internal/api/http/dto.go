@@ -63,17 +63,9 @@ func ToTaskResponseDTO(t *task.Task) TaskResponseDTO {
 	reports := map[string]string{}
 	if t.ArtifactSummary != nil {
 		if t.ArtifactSummary.ReportURL != "" {
-			reports["recovery"] = t.ArtifactSummary.ReportURL
-			reports["manifest"] = t.ArtifactSummary.ReportURL + "?name=manifest-recovery-report"
-			if t.RequestedOptions.Decompile {
-				reports["js"] = t.ArtifactSummary.ReportURL + "?name=js-recovery-report"
-				reports["wxml"] = t.ArtifactSummary.ReportURL + "?name=wxml-recovery-report"
-				reports["wxss"] = t.ArtifactSummary.ReportURL + "?name=wxss-recovery-report"
+			for key, link := range report.AvailableLinks(t.ArtifactSummary.ReportURL, t.RequestedOptions) {
+				reports[key] = link
 			}
-			if t.RequestedOptions.Beautify {
-				reports["format"] = t.ArtifactSummary.ReportURL + "?name=format-report"
-			}
-			reports["zipManifest"] = t.ArtifactSummary.ReportURL + "?name=zip-manifest"
 		}
 		if t.ArtifactSummary.DiagnosticsURL != "" {
 			reports["diagnostics"] = t.ArtifactSummary.DiagnosticsURL
