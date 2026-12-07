@@ -227,7 +227,7 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 	if err != nil {
 		return err
 	}
-	if t.Status == task.TaskCompleted || t.Status == task.TaskPartial || t.Status == task.TaskFailed {
+	if t.Status.IsTerminal() {
 		dirs, dirsErr := storage.EnsureTaskDirs(s.cfg.TempDir, taskID)
 		if dirsErr != nil {
 			return dirsErr

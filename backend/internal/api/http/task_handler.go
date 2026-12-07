@@ -173,16 +173,8 @@ func (h *TaskHandler) StreamTaskEvents(c *gin.Context) {
 }
 
 func taskEventFromTask(t *task.Task) task.TaskEvent {
-	eventType := "progress"
-	if t.Status == task.TaskCompleted {
-		eventType = "complete"
-	} else if t.Status == task.TaskPartial {
-		eventType = "partial"
-	} else if t.Status == task.TaskFailed {
-		eventType = "error"
-	}
 	event := task.TaskEvent{
-		Type:             eventType,
+		Type:             t.Status.EventType(),
 		TaskID:           t.ID,
 		Stage:            t.CurrentStage,
 		Status:           string(t.Status),
@@ -216,7 +208,7 @@ func eventSignature(status string, percent int, message string) string {
 }
 
 func isTerminalTaskStatus(status task.TaskStatus) bool {
-	return status == task.TaskCompleted || status == task.TaskPartial || status == task.TaskFailed
+	return status.IsTerminal()
 }
 
 func isTerminalTaskEvent(event task.TaskEvent) bool {

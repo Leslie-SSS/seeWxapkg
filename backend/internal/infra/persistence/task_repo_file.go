@@ -88,12 +88,7 @@ func isTerminalLegacyTaskState(value interface{}) bool {
 		return false
 	}
 	status, _ := document["status"].(string)
-	switch status {
-	case string(task.TaskCompleted), string(task.TaskPartial), string(task.TaskFailed):
-		return true
-	default:
-		return false
-	}
+	return task.TaskStatus(status).IsTerminal()
 }
 
 func cleanAndSecureTerminalTaskTree(tempRoot, taskID string) error {
