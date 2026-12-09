@@ -30,12 +30,26 @@ func (s *TaskQueryService) GetReport(ctx context.Context, taskID string) (*repor
 	if err != nil {
 		return nil, err
 	}
-	reportPath := s.resolveReportPath(taskID, "recovery-report")
-	if t.ArtifactSummary == nil || reportPath == "" {
-		return report.BuildRecoveryReport(t), nil
+	data, err := s.recoveryReportJSON(t)
+	if err != nil {
+		return nil, err
 	}
+	var result report.RecoveryReport
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
 
-	data, err := os.ReadFile(reportPath)
+func (s *TaskQueryService) recoveryReportJSON(t *task.Task) ([]byte, error) {
+	reportPath := s.resolveReportPath(t.ID, "recovery-report")
+	var data []byte
+	var err error
+	if t.ArtifactSummary == nil || reportPath == "" {
+		data, err = json.Marshal(report.BuildRecoveryReport(t))
+	} else {
+		data, err = os.ReadFile(reportPath)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -43,11 +57,32 @@ func (s *TaskQueryService) GetReport(ctx context.Context, taskID string) (*repor
 	if err != nil {
 		return nil, err
 	}
-	var r report.RecoveryReport
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, err
+	if t.ErrorCode != nil && *t.ErrorCode == "input_cleanup_failed" {
+		var snapshot map[string]json.RawMessage
+		if err := json.Unmarshal(data, &snapshot); err != nil {
+			return nil, err
+		}
+		if snapshot == nil {
+			return nil, os.ErrInvalid
+		}
+		snapshot["status"], _ = json.Marshal(t.Status)
+		snapshot["packaging"], _ = json.Marshal(report.PackagingSnapshot{Status: "unavailable"})
+		if rawArtifacts, ok := snapshot["artifacts"]; ok {
+			var artifacts map[string]json.RawMessage
+			if err := json.Unmarshal(rawArtifacts, &artifacts); err != nil {
+				return nil, err
+			}
+			if artifacts != nil {
+				artifacts["downloadReady"] = json.RawMessage("false")
+				snapshot["artifacts"], err = json.Marshal(artifacts)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		data, err = json.Marshal(snapshot)
 	}
-	return &r, nil
+	return data, err
 }
 
 func (s *TaskQueryService) GetDiagnostics(ctx context.Context, taskID string) ([]pkg.Diagnostic, error) {
@@ -66,6 +101,9 @@ func (s *TaskQueryService) GetNamedReport(ctx context.Context, taskID string, na
 	reportPath := s.resolveReportPath(taskID, name)
 	if t.ArtifactSummary == nil || reportPath == "" {
 		return nil, os.ErrNotExist
+	}
+	if name == "recovery-report" {
+		return s.recoveryReportJSON(t)
 	}
 	data, err := os.ReadFile(reportPath)
 	if err != nil {

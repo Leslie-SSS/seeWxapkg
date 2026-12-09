@@ -1,7 +1,7 @@
 package classifier
 
 import (
-	"os"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
@@ -43,8 +43,8 @@ func DetectPackageProfile(data []byte, extractedDir string) (*pkg.PackageProfile
 }
 
 func detectExtractedVariant(extractedDir string, profile *pkg.PackageProfile) error {
-	return filepath.Walk(extractedDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	return filepath.WalkDir(extractedDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
 			return err
 		}
 

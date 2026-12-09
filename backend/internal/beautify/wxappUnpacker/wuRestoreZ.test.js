@@ -34,6 +34,33 @@ test('WeChat 4.x grouped z-tables (gz$gwx_1 shape) are recovered', async () => {
     assert.deepEqual(z.mul._2, ['foo', 'foo']);
 });
 
+test('grouped z-table recovery preserves every group suffix and table order', async () => {
+    for (let groupCount = 2; groupCount <= 12; groupCount++) {
+        const functions = [];
+        const expected = {};
+        for (let group = 0; group < groupCount; group++) {
+            const suffix = group % 2 === 0 ? `_${group + 1}` : `${group + 10}_${group + 20}`;
+            const entries = Array.from({ length: group % 4 + 1 }, (_, index) => `g${group}-v${index}`);
+            const ops = entries.map(value => `Z([3,${JSON.stringify(value)}]);`).join('\n');
+            functions.push([
+                `function gz$gwx${suffix}(){`,
+                `if( __WXML_GLOBAL__.ops_cached.$gwx${suffix})return __WXML_GLOBAL__.ops_cached.$gwx${suffix}`,
+                `__WXML_GLOBAL__.ops_cached.$gwx${suffix}=[];`,
+                '(function(z){var a=11;function Z(ops){z.push(ops)}',
+                ops,
+                `})(__WXML_GLOBAL__.ops_cached.$gwx${suffix});return __WXML_GLOBAL__.ops_cached.$gwx${suffix}`,
+                '}'
+            ].join('\n'));
+            expected[suffix] = entries;
+        }
+        const recovered = await getZAsync(functions.join('\n'));
+        assert.deepEqual(Object.keys(recovered.mul).sort(), Object.keys(expected).sort(), `group keys ${groupCount}`);
+        for (const suffix of Object.keys(expected)) {
+            assert.deepEqual(recovered.mul[suffix], expected[suffix], `group ${suffix}`);
+        }
+    }
+});
+
 test('classic single z-table still works', async () => {
     const code = [
         '(function(z){var a=11;function Z(ops){z.push(ops)}',

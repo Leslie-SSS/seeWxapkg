@@ -113,3 +113,30 @@ func TestAvailableLinksPreservesPublishedTaskReportShape(t *testing.T) {
 		t.Fatalf("package-profile is published by the DTO, not the link catalog: %#v", deep)
 	}
 }
+
+func TestReportDefinitionsHaveUniqueRoutingMetadata(t *testing.T) {
+	names := make(map[string]struct{}, len(reportDefinitions))
+	filenames := make(map[string]struct{}, len(reportDefinitions))
+	responseKeys := make(map[string]struct{})
+	for _, definition := range reportDefinitions {
+		if _, duplicate := names[definition.Name]; duplicate {
+			t.Fatalf("duplicate name %q", definition.Name)
+		}
+		if _, duplicate := filenames[definition.Filename]; duplicate {
+			t.Fatalf("duplicate filename %q", definition.Filename)
+		}
+		names[definition.Name] = struct{}{}
+		filenames[definition.Filename] = struct{}{}
+		if definition.ResponseKey != "" {
+			if _, duplicate := responseKeys[definition.ResponseKey]; duplicate {
+				t.Fatalf("duplicate response key %q", definition.ResponseKey)
+			}
+			responseKeys[definition.ResponseKey] = struct{}{}
+			if definition.LinkPath != "" {
+				if _, ok := AllReports()[definition.LinkPath]; !ok {
+					t.Fatalf("link path %q for %q is not a known report", definition.LinkPath, definition.Name)
+				}
+			}
+		}
+	}
+}

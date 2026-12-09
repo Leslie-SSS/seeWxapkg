@@ -50,3 +50,43 @@ func TestRecoverManifestWritesOnlyIRBackedAppJSON(t *testing.T) {
 		t.Fatalf("unknown original app.json fields were not preserved: %#v", appJSON["futureOption"])
 	}
 }
+
+func TestRecoveredPageConfigsRejectNonPOSIXPaths(t *testing.T) {
+	sourceDir := t.TempDir()
+	unsafePaths := []string{"../escape.json", `..\escape.json`, `C:\escape.json`, "/absolute.json"}
+	pages := make([]pkg.PageIR, 0, len(unsafePaths))
+	for index, unsafe := range unsafePaths {
+		pages = append(pages, pkg.PageIR{
+			Path:     "pages/safe" + string(rune('a'+index)),
+			JSONPath: unsafe,
+			Config:   map[string]interface{}{"unsafe": unsafe},
+		})
+	}
+	normalized := &pkg.NormalizedPackage{
+		Manifest: pkg.ManifestIR{Pages: []string{"pages/safea"}},
+		Pages:    pages,
+	}
+	if _, err := RecoverManifest(normalized, sourceDir, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	entries := 0
+	err := filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		entries++
+		if filepath.Base(path) != "app.json" {
+			t.Fatalf("unsafe page config was written: %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries != 1 {
+		t.Fatalf("wrote %d source files, want only app.json", entries)
+	}
+}

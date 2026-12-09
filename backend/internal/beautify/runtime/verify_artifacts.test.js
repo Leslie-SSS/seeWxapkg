@@ -4,7 +4,117 @@ const {mkdtempSync, writeFileSync, rmSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
 
-const {parseWXSS} = require('./verify_artifacts.js');
+const {parseJS, parseWXSS, parseWXML, shouldSkipParse, SKIP_PARSE_BYTES, stripWxcsDirectives} = require('./verify_artifacts.js');
+
+test('wxcs stripping removes only declaration-start metadata and preserves literals', () => {
+  const samples = [
+    'content: "wxcs_fileinfo: literal;";',
+    "content: 'wxcs_originclass: literal;';",
+    '/* wxcs_style_padding: comment; */ color: red;',
+    'background: url("wxcs_fileinfo: path;");',
+    '.a { content: "escaped slash \\\\"; wxcs_originclass: .a; color: red; }',
+    'a:wxcs_selector { color: red; }',
+    '@supports (display: wxcs_value) { .a { color: red; } }',
+    '.x { color: red; wxcs_originclass: .mask; padding: 1px; }',
+    '.x { ;wxcs_fileinfo: ./pages/a; color: red; }',
+  ];
+  for (const sample of samples.slice(0, 4)) {
+    assert.equal(stripWxcsDirectives(sample), sample);
+  }
+  const escapedQuoteDirective = stripWxcsDirectives(samples[4]);
+  assert.match(escapedQuoteDirective, /content: "escaped slash \\\\"/);
+  assert.doesNotMatch(escapedQuoteDirective, /wxcs_originclass/);
+  assert.match(stripWxcsDirectives(samples[7]), /color: red;\s*;\s*padding: 1px;/);
+  assert.match(stripWxcsDirectives(samples[8]), /\{\s*;\s*color: red;/);
+});
+
+test('wxcs stripping is idempotent for generated directive placements', () => {
+  for (let index = 0; index < 128; index += 1) {
+    const property = `wxcs_meta_${'x'.repeat((index % 10) + 1)}`;
+    const directive = `${property}: value-${index};`;
+    const css = `.p${index} { color: red; ${directive} margin: ${index}px; }`;
+    const once = stripWxcsDirectives(css);
+    assert.equal(stripWxcsDirectives(once), once);
+    assert.doesNotMatch(once, new RegExp(property));
+    assert.match(once, new RegExp(`margin: ${index}px`));
+  }
+});
+
+test('wxcs stripping preserves generated literals across escaped-quote parity', () => {
+  for (let slashCount = 0; slashCount <= 12; slashCount += 1) {
+    const escapedSlashes = '\\'.repeat(slashCount);
+    const escapedQuote = slashCount % 2 === 1 ? '"' : '';
+    const content = `content: "before${escapedSlashes}${escapedQuote}";`;
+    const css = `.p${slashCount} { ${content} wxcs_fileinfo: ./p${slashCount}; color: red; }`;
+    const stripped = stripWxcsDirectives(css);
+    assert.ok(stripped.includes(content), `string content changed with ${slashCount} preceding slashes`);
+    assert.doesNotMatch(stripped, new RegExp(`wxcs_fileinfo\\s*:`));
+    assert.equal(stripWxcsDirectives(stripped), stripped);
+  }
+
+  for (let slashCount = 0; slashCount <= 12; slashCount += 1) {
+    const escapedSlashes = '\\'.repeat(slashCount);
+    const escapedQuote = slashCount % 2 === 1 ? '"' : '';
+    const css = `.p${slashCount} { content: "value${escapedSlashes}${escapedQuote}"; wxcs_originclass: .p${slashCount}; margin: 0; }`;
+    const stripped = stripWxcsDirectives(css);
+    assert.ok(stripped.includes(`content: "value${escapedSlashes}${escapedQuote}";`));
+    assert.doesNotMatch(stripped, /wxcs_originclass\\s*:/);
+  }
+});
+
+test('parse skip threshold is strict and uses actual file bytes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'parse-size-boundary-'));
+  const file = join(dir, 'input.js');
+  try {
+    for (const size of [0, 1, SKIP_PARSE_BYTES - 1, SKIP_PARSE_BYTES]) {
+      writeFileSync(file, Buffer.alloc(size));
+      assert.equal(shouldSkipParse(file), false, `size ${size} must be parsed`);
+    }
+    for (const size of [SKIP_PARSE_BYTES + 1, SKIP_PARSE_BYTES + 2, SKIP_PARSE_BYTES * 2]) {
+      writeFileSync(file, Buffer.alloc(size));
+      assert.equal(shouldSkipParse(file), true, `size ${size} must be skipped`);
+    }
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('parseJS executes the strict size threshold on generated invalid sources', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'parse-js-threshold-'));
+  const file = join(dir, 'input.js');
+  try {
+    for (const size of [SKIP_PARSE_BYTES - 1, SKIP_PARSE_BYTES]) {
+      writeFileSync(file, `${' '.repeat(size - 1)}!`);
+      assert.throws(() => parseJS(file), undefined, `invalid source at ${size} bytes must reach parser`);
+    }
+    for (const size of [SKIP_PARSE_BYTES + 1, SKIP_PARSE_BYTES * 2]) {
+      writeFileSync(file, `${' '.repeat(size - 1)}!`);
+      assert.doesNotThrow(() => parseJS(file), `oversized source at ${size} bytes must be skipped`);
+    }
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('all parser entry points skip oversized generated malformed files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'parse-entry-threshold-'));
+  const cases = [
+    {name: 'input.js', parse: parseJS, invalid: '!'},
+    {name: 'input.wxss', parse: parseWXSS, invalid: '{'},
+    {name: 'input.wxml', parse: (file) => parseWXML(file, dir), invalid: '<view>'},
+  ];
+  try {
+    for (const item of cases) {
+      const file = join(dir, item.name);
+      writeFileSync(file, `${' '.repeat(SKIP_PARSE_BYTES + 1 - item.invalid.length)}${item.invalid}`);
+      assert.doesNotThrow(() => item.parse(file), `${item.name} above limit must skip parser`);
+      writeFileSync(file, `${' '.repeat(SKIP_PARSE_BYTES - item.invalid.length)}${item.invalid}`);
+      assert.throws(() => item.parse(file), undefined, `${item.name} at limit must reach parser`);
+    }
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
 
 test('4.x wxcs runtime directives are stripped before CSS parsing', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wxcs-'));

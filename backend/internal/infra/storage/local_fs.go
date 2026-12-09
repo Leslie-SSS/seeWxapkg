@@ -4,8 +4,10 @@ import (
 	"archive/zip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"mime/multipart"
 	"os"
@@ -13,9 +15,12 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
+
+var errRetentionDeferred = errors.New("retention cleanup deferred")
 
 type TaskDirs struct {
 	RootDir    string
@@ -256,7 +261,7 @@ func normalizeArchivePrefix(prefix string) (string, error) {
 // particular, backslashes and drive separators are rejected even on Linux so
 // a later Windows extraction cannot reinterpret them as traversal syntax.
 func ValidateZipEntryPath(value string) error {
-	if value == "" || strings.ContainsAny(value, "\\\x00:") || strings.HasPrefix(value, "/") || filepath.VolumeName(value) != "" {
+	if value == "" || !utf8.ValidString(value) || strings.ContainsAny(value, "\\\x00:") || strings.HasPrefix(value, "/") || filepath.VolumeName(value) != "" {
 		return fmt.Errorf("unsafe ZIP entry path %q", value)
 	}
 	cleaned := pathpkg.Clean(value)
@@ -299,7 +304,7 @@ func uniqueArchiveEntryName(name string, used map[string]struct{}) string {
 // as used by legitimate wxapkg files; Windows separators and drive syntax are
 // never accepted.
 func SafePackageOutputPath(root, name string) (string, error) {
-	if name == "" || strings.ContainsAny(name, "\\\x00:") {
+	if name == "" || !utf8.ValidString(name) || strings.ContainsAny(name, "\\\x00:") {
 		return "", fmt.Errorf("invalid file path: %q", name)
 	}
 	trimmed := strings.TrimLeft(name, "/")
@@ -453,10 +458,6 @@ func zipDir(src, dst, archivePrefix string) (entries []string, retErr error) {
 	return entries, nil
 }
 
-func StartRetentionJanitor(ctx context.Context, tempDir, outputDir string, retainHours int) {
-	StartRetentionJanitorWithSamples(ctx, tempDir, outputDir, "", retainHours)
-}
-
 // StartRetentionJanitorWithSamples also sweeps the diagnostic samples dir when
 // sample collection is enabled.
 func StartRetentionJanitorWithSamples(ctx context.Context, tempDir, outputDir, samplesDir string, retainHours int) {
@@ -492,24 +493,24 @@ func cleanupRetentionRoots(tempDir, outputDir string, cutoff time.Duration) {
 		tempPreserved[child] = struct{}{}
 	}
 	if tempClean == outputClean {
-		cleanupArtifactsExcept(tempClean, cutoff, tempPreserved, func(entry os.DirEntry) bool {
+		cleanupArtifactsExcept(tempClean, tempClean, cutoff, tempPreserved, func(entry os.DirEntry) bool {
 			return isTaskArtifactEntry(entry) || isOutputArtifactEntry(entry)
 		})
-		cleanupOldStateFiles(filepath.Join(tempClean, "task-state"), cutoff)
-		cleanupOldQueueRecords(filepath.Join(tempClean, "queue"), cutoff)
+		cleanupOldStateFiles(filepath.Join(tempClean, "task-state"), tempClean, cutoff)
+		cleanupOldQueueRecords(filepath.Join(tempClean, "queue"), tempClean, cutoff)
 		return
 	}
 	outputPreserved := make(map[string]struct{})
 	if child := directChildContaining(outputClean, tempClean); child != "" {
 		outputPreserved[child] = struct{}{}
 	}
-	cleanupArtifactsExcept(tempClean, cutoff, tempPreserved, isTaskArtifactEntry)
-	cleanupArtifactsExcept(outputClean, cutoff, outputPreserved, isOutputArtifactEntry)
-	cleanupOldStateFiles(filepath.Join(tempClean, "task-state"), cutoff)
-	cleanupOldQueueRecords(filepath.Join(tempClean, "queue"), cutoff)
+	cleanupArtifactsExcept(tempClean, tempClean, cutoff, tempPreserved, isTaskArtifactEntry)
+	cleanupArtifactsExcept(outputClean, tempClean, cutoff, outputPreserved, isOutputArtifactEntry)
+	cleanupOldStateFiles(filepath.Join(tempClean, "task-state"), tempClean, cutoff)
+	cleanupOldQueueRecords(filepath.Join(tempClean, "queue"), tempClean, cutoff)
 }
 
-func cleanupOldStateFiles(root string, cutoff time.Duration) {
+func cleanupOldStateFiles(root, lockBase string, cutoff time.Duration) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -534,22 +535,36 @@ func cleanupOldStateFiles(root string, cutoff time.Duration) {
 		if !info.Mode().IsRegular() || info.ModTime().After(expireBefore) {
 			continue
 		}
+		release := func() {}
+		if isTaskState {
+			taskID := strings.TrimSuffix(name, ".json")
+			var lockErr error
+			release, lockErr = TryLockTaskWorkspace(lockBase, taskID)
+			if errors.Is(lockErr, ErrTaskWorkspaceBusy) {
+				continue
+			}
+			if lockErr != nil {
+				failed++
+				continue
+			}
+		}
 		if err := os.Remove(filepath.Join(root, entry.Name())); err != nil && !os.IsNotExist(err) {
 			failed++
 		}
+		release()
 	}
 	if failed > 0 {
 		log.Printf("[Retention] failed to remove %d expired task-state records", failed)
 	}
 }
 
-func cleanupOldQueueRecords(root string, cutoff time.Duration) {
+func cleanupOldQueueRecords(root, lockBase string, cutoff time.Duration) {
 	for _, name := range []string{"pending", "dlq"} {
-		cleanupOldRegularFiles(filepath.Join(root, name), cutoff)
+		cleanupOldRegularFiles(filepath.Join(root, name), lockBase, cutoff)
 	}
 }
 
-func cleanupOldRegularFiles(root string, cutoff time.Duration) {
+func cleanupOldRegularFiles(root, lockBase string, cutoff time.Duration) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -571,16 +586,42 @@ func cleanupOldRegularFiles(root string, cutoff time.Duration) {
 		if !info.Mode().IsRegular() || info.ModTime().After(expireBefore) {
 			continue
 		}
+		release, lockErr := lockExpiredQueueJob(lockBase, filepath.Join(root, entry.Name()))
+		if errors.Is(lockErr, ErrTaskWorkspaceBusy) || errors.Is(lockErr, errRetentionDeferred) {
+			continue
+		}
+		if lockErr != nil {
+			failed++
+			continue
+		}
 		if err := os.Remove(filepath.Join(root, entry.Name())); err != nil && !os.IsNotExist(err) {
 			failed++
 		}
+		release()
 	}
 	if failed > 0 {
 		log.Printf("[Retention] failed to remove %d expired queue records", failed)
 	}
 }
 
-func cleanupArtifactsExcept(root string, cutoff time.Duration, preserved map[string]struct{}, allowed func(os.DirEntry) bool) {
+func lockExpiredQueueJob(lockBase, path string) (func(), error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var job struct {
+		TaskID string `json:"taskId"`
+	}
+	if err := json.Unmarshal(data, &job); err != nil {
+		return nil, errRetentionDeferred
+	}
+	if job.TaskID == "" || job.TaskID == "." || job.TaskID == ".." || filepath.Base(job.TaskID) != job.TaskID {
+		return nil, errRetentionDeferred
+	}
+	return TryLockTaskWorkspace(lockBase, job.TaskID)
+}
+
+func cleanupArtifactsExcept(root, lockBase string, cutoff time.Duration, preserved map[string]struct{}, allowed func(os.DirEntry) bool) {
 	if root == "" {
 		return
 	}
@@ -609,13 +650,35 @@ func cleanupArtifactsExcept(root string, cutoff time.Duration, preserved map[str
 		if info.ModTime().After(expireBefore) {
 			continue
 		}
+		release, lockErr := lockExpiredArtifact(lockBase, entry)
+		if errors.Is(lockErr, ErrTaskWorkspaceBusy) {
+			continue
+		}
+		if lockErr != nil {
+			failed++
+			continue
+		}
 		if err := os.RemoveAll(path); err != nil && !os.IsNotExist(err) {
 			failed++
 		}
+		release()
 	}
 	if failed > 0 {
 		log.Printf("[Retention] failed to remove %d expired artifact entries", failed)
 	}
+}
+
+func lockExpiredArtifact(lockBase string, entry os.DirEntry) (func(), error) {
+	taskID := ""
+	if entry.IsDir() {
+		taskID = entry.Name()
+	} else if strings.HasSuffix(entry.Name(), ".zip") {
+		taskID = strings.TrimSuffix(entry.Name(), ".zip")
+	}
+	if taskID == "" || lockBase == "" || !isCanonicalTaskID(taskID) {
+		return func() {}, nil
+	}
+	return TryLockTaskWorkspace(lockBase, taskID)
 }
 
 func isTaskArtifactEntry(entry os.DirEntry) bool {
@@ -671,8 +734,8 @@ func syncDirectory(path string) error {
 // scaffolds (loader scripts that reference the recovered wxml/wxss by name)
 // from the recovered source tree when the user opted out of keeping them.
 func RemoveGuideHTMLFiles(sourceDir string) error {
-	return filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	return filepath.WalkDir(sourceDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
 			return err
 		}
 		if strings.EqualFold(filepath.Ext(path), ".html") {

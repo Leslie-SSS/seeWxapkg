@@ -66,6 +66,15 @@ func NewCircuitBreaker() *CircuitBreaker {
 
 // NewCircuitBreakerWithConfig creates a new circuit breaker with custom settings
 func NewCircuitBreakerWithConfig(cfg CircuitBreakerConfig) *CircuitBreaker {
+	if cfg.FailureThreshold < 1 {
+		cfg.FailureThreshold = 1
+	}
+	if cfg.SuccessThreshold < 1 {
+		cfg.SuccessThreshold = 1
+	}
+	if cfg.Timeout < 0 {
+		cfg.Timeout = 0
+	}
 	return &CircuitBreaker{
 		state:            StateClosed,
 		failureThreshold: cfg.FailureThreshold,
@@ -140,6 +149,7 @@ func (cb *CircuitBreaker) RecordFailure() {
 		// Any failure in half-open goes back to open
 		cb.state = StateOpen
 		cb.probeInFlight = false
+		cb.successes = 0
 		cb.lastStateChange = time.Now()
 	}
 }

@@ -170,6 +170,20 @@ func TestShutdownServerDrainsHTTPBeforeCancelingWorkers(t *testing.T) {
 	}
 }
 
+func TestShutdownServerReportsWorkerTimeout(t *testing.T) {
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer testServer.Close()
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	if err := shutdownServer(testServer.Config, workerCancel, func() {
+		<-workerCtx.Done()
+		time.Sleep(50 * time.Millisecond)
+	}, 10*time.Millisecond); err == nil || !strings.Contains(err.Error(), "worker shutdown") {
+		t.Fatalf("shutdownServer error=%v, want worker timeout", err)
+	}
+}
+
 func TestCORSMiddlewareAllowsOnlyConfiguredOrigin(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()

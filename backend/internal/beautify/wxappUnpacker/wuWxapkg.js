@@ -148,6 +148,32 @@ function saveFile(dir, buf, list) {
     }
 }
 
+function frameCandidates(dir, exists = fs.existsSync) {
+    const html = path.resolve(dir, "page-frame.html");
+    if (exists(html)) return [html];
+    const sources = [];
+    const frame = path.resolve(dir, "page-frame.js");
+    const wxss = path.resolve(dir, "app-wxss.js");
+    if (exists(frame)) sources.push(frame);
+    if (exists(wxss)) sources.push(wxss);
+    return sources;
+}
+
+function nextFrameCandidate(sources, index, result) {
+    return result && result.empty && index + 1 < sources.length ? sources[index + 1] : null;
+}
+
+function dispatchFrameSources(sources, doFrame, onDone, beforeLoad = () => {}) {
+    const load = (index) => {
+        beforeLoad(sources[index], index);
+        doFrame(sources[index], (result) => {
+            onDone(result);
+            if (nextFrameCandidate(sources, index, result)) load(index + 1);
+        });
+    };
+    load(0);
+}
+
 function packDone(dir, cb, order) {
     console.log("Unpack done.");
     let weappEvent = new wu.CntEvent, needDelete = {};
@@ -202,40 +228,29 @@ function packDone(dir, cb, order) {
             weappEvent.encount();
             wuSs.doWxss(dir, doBack, mainDir, nowDir);
         } else {
-            if (fs.existsSync(path.resolve(dir, "page-frame.html"))) {
-                weappEvent.encount();
-                wuMl.doFrame(path.resolve(dir, "page-frame.html"), doBack, order, mainDir);
+            const frameSources = frameCandidates(dir);
+            if (frameSources.length === 0) {
+                throw Error("page-frame-like file is not found in the package by auto.");
+            }
+            if (path.basename(frameSources[0]) === "app-wxss.js" && !needDelete[path.resolve(dir, "page-frame.js")]) {
+                needDelete[path.resolve(dir, "page-frame.js")] = 8;
+            }
+            dispatchFrameSources(
+                frameSources,
+                (source, done) => wuMl.doFrame(source, done, order, mainDir),
+                doBack,
+                () => weappEvent.encount()
+            );
+            if (path.basename(frameSources[0]) === "page-frame.html") {
                 console.log('deal html ok');
-            } else if (fs.existsSync(path.resolve(dir, "page-frame.js"))) {
+            } else if (path.basename(frameSources[0]) === "page-frame.js") {
                 // WeChat 4.x main packages ship page-frame.js as the renderer
                 // source; app-wxss.js may exist as a stylesheet-only bundle and
-                // must not shadow the renderer registry, so page-frame.js takes
-                // priority over it. Some 4.x builds ship a placeholder
-                // page-frame.js with the real registry in app-wxss.js, so an
-                // empty frame falls back to app-wxss.js.
-                const framePath = path.resolve(dir, "page-frame.js");
-                weappEvent.encount();
-                wuMl.doFrame(framePath, (result) => {
-                    doBack(result);
-                    if (result && result.empty) {
-                        const wxssPath = path.resolve(dir, "app-wxss.js");
-                        if (fs.existsSync(wxssPath)) {
-                            console.log('page-frame.js was a placeholder; falling back to app-wxss.js');
-                            weappEvent.encount();
-                            wuMl.doFrame(wxssPath, doBack, order, mainDir);
-                        }
-                    }
-                }, order, mainDir);
+                // must not shadow the renderer registry. A placeholder
+                // page-frame.js reports `empty`, so only then use app-wxss.js.
                 console.log('deal page-frame.js ok');
-            } else if (fs.existsSync(path.resolve(dir, "app-wxss.js"))) {
-                weappEvent.encount();
-                wuMl.doFrame(path.resolve(dir, "app-wxss.js"), doBack, order, mainDir);
-                if (!needDelete[path.resolve(dir, "page-frame.js")]) {
-                    needDelete[path.resolve(dir, "page-frame.js")] = 8;
-                }
-                console.log('deal wxss.js ok');
             } else {
-                throw Error("page-frame-like file is not found in the package by auto.");
+                console.log('deal wxss.js ok');
             }
             //Force it run at last, becuase lots of error occured in this part
             weappEvent.encount();
@@ -329,7 +344,7 @@ function doFile(name, cb, order) {
     }, {});
 }
 
-module.exports = {LIMITS, doFile, genList, header, saveFile};
+module.exports = {LIMITS, dispatchFrameSources, doFile, frameCandidates, genList, header, nextFrameCandidate, saveFile};
 if (require.main === module) {
     wu.commandExecute(doFile, "Unpack a wxapkg file.\n\n[-o] [-d] [-s=<Main Dir>] <files...>\n\n-d Do not delete transformed unpacked files.\n-o Do not execute any operation after unpack.\n-s=<Main Dir> Regard all packages provided as subPackages and\n              regard <Main Dir> as the directory of sources of the main package.\n<files...> wxapkg files to unpack");
 }

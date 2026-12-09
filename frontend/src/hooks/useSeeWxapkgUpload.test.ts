@@ -600,6 +600,57 @@ describe('useSeeWxapkgUpload connection state', () => {
     )
   })
 
+  it('does not restore stale errors from a failed detail response after terminal success', async () => {
+    let progressListener: ((event: ProgressEvent) => void) | undefined
+    let resolveDetail!: (detail: TaskResponse) => void
+    vi.spyOn(api, 'compile').mockResolvedValue({ success: true, taskId: TASK_A, message: 'ok' })
+    vi.spyOn(api, 'getTask').mockReturnValue(
+      new Promise<TaskResponse>((resolve) => {
+        resolveDetail = resolve
+      })
+    )
+    vi.spyOn(api, 'subscribeProgress').mockImplementation((_taskId, onEvent) => {
+      progressListener = onEvent
+      return vi.fn()
+    })
+
+    const { result } = renderHook(() => useSeeWxapkgUpload())
+    await act(async () => {
+      await result.current.upload(new File(['data'], '__APP__.wxapkg'))
+    })
+    act(() => {
+      progressListener?.({
+        type: 'complete',
+        taskId: TASK_A,
+        stage: 'completed',
+        status: 'completed',
+        percent: 100,
+        message: '任务已成功完成',
+        fileCount: 3,
+        downloadUrl: `/api/download/${TASK_A}`,
+      })
+    })
+    expect(result.current.status).toBe('completed')
+    expect(result.current.error).toBeUndefined()
+
+    await act(async () => {
+      resolveDetail({
+        ...taskDetail(TASK_A, 'failed', 100),
+        errorCode: 'stale_failure',
+        errorMessage: '迟到的错误信息',
+        errorDetail: '迟到的错误详情',
+      })
+      await Promise.resolve()
+    })
+
+    expect(result.current.status).toBe('completed')
+    expect(result.current.error).toBeUndefined()
+    expect(result.current.errorCode).toBeUndefined()
+    expect(result.current.errorDetail).toBeUndefined()
+    expect(result.current.downloadUrl).toBe(`/api/download/${TASK_A}`)
+  })
+
+
   it('shows the terminal message when an error event has no separate error field', async () => {
     let progressListener: ((event: ProgressEvent) => void) | undefined
     const unsubscribe = vi.fn()

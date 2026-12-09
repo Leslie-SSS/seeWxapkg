@@ -1,6 +1,7 @@
 package task
 
 import (
+	"reflect"
 	"time"
 
 	pkg "github.com/keepbuild/seewxapkg/internal/domain/pkg"
@@ -89,22 +90,30 @@ type Task struct {
 	StageAttempts    map[string]int       `json:"-"`
 }
 
+// Clone returns an independent copy of mutable JSON-shaped task state.
+// Dynamic metadata may additionally contain typed maps and slices. Map keys
+// retain identity, and aliasing between distinct slice views is not preserved;
+// arbitrary pointer or struct payloads inside interface values are opaque.
 func (t *Task) Clone() *Task {
 	if t == nil {
 		return nil
 	}
 
 	clone := *t
+	clone.ErrorCode = clonePointer(t.ErrorCode)
+	clone.ErrorMessage = clonePointer(t.ErrorMessage)
+	clone.FailureCause = clonePointer(t.FailureCause)
+	clone.CompletedAt = clonePointer(t.CompletedAt)
 	if t.PackageProfile != nil {
 		profileCopy := *t.PackageProfile
 		clone.PackageProfile = &profileCopy
 	}
 	if t.ArtifactSummary != nil {
 		artifactCopy := *t.ArtifactSummary
-		if len(t.ArtifactSummary.Files) > 0 {
+		if t.ArtifactSummary.Files != nil {
 			artifactCopy.Files = append([]ArtifactFile(nil), t.ArtifactSummary.Files...)
 		}
-		if len(t.ArtifactSummary.SourceBreakdown) > 0 {
+		if t.ArtifactSummary.SourceBreakdown != nil {
 			artifactCopy.SourceBreakdown = cloneIntMap(t.ArtifactSummary.SourceBreakdown)
 		}
 		clone.ArtifactSummary = &artifactCopy
@@ -113,27 +122,42 @@ func (t *Task) Clone() *Task {
 		scoreCopy := *t.RecoveryScore
 		clone.RecoveryScore = &scoreCopy
 	}
-	if len(t.StageResults) > 0 {
-		clone.StageResults = append([]StageResult(nil), t.StageResults...)
+	if t.StageResults != nil {
+		clone.StageResults = make([]StageResult, len(t.StageResults))
+		copy(clone.StageResults, t.StageResults)
 		for i := range clone.StageResults {
-			if len(t.StageResults[i].SourceBreakdown) > 0 {
+			if t.StageResults[i].SourceBreakdown != nil {
 				clone.StageResults[i].SourceBreakdown = cloneIntMap(t.StageResults[i].SourceBreakdown)
+			}
+			if t.StageResults[i].Metrics != nil {
+				clone.StageResults[i].Metrics = cloneAnyMap(t.StageResults[i].Metrics)
+			}
+			if t.StageResults[i].Diagnostics != nil {
+				clone.StageResults[i].Diagnostics = cloneDiagnostics(t.StageResults[i].Diagnostics)
 			}
 		}
 	}
-	if len(t.Diagnostics) > 0 {
-		clone.Diagnostics = append([]pkg.Diagnostic(nil), t.Diagnostics...)
+	if t.Diagnostics != nil {
+		clone.Diagnostics = cloneDiagnostics(t.Diagnostics)
 	}
-	if len(t.StageStartedAt) > 0 {
+	if t.StageStartedAt != nil {
 		clone.StageStartedAt = make(map[string]time.Time, len(t.StageStartedAt))
 		for key, value := range t.StageStartedAt {
 			clone.StageStartedAt[key] = value
 		}
 	}
-	if len(t.StageAttempts) > 0 {
+	if t.StageAttempts != nil {
 		clone.StageAttempts = cloneIntMap(t.StageAttempts)
 	}
 	return &clone
+}
+
+func clonePointer[T any](value *T) *T {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
 }
 
 func cloneIntMap(input map[string]int) map[string]int {
@@ -142,4 +166,79 @@ func cloneIntMap(input map[string]int) map[string]int {
 		output[key] = value
 	}
 	return output
+}
+
+func cloneDiagnostics(input []pkg.Diagnostic) []pkg.Diagnostic {
+	output := make([]pkg.Diagnostic, len(input))
+	copy(output, input)
+	for i := range output {
+		if input[i].Metadata != nil {
+			output[i].Metadata = cloneAnyMap(input[i].Metadata)
+		}
+	}
+	return output
+}
+
+func cloneAnyMap(input map[string]interface{}) map[string]interface{} {
+	return cloneTypedContainer(reflect.ValueOf(input), make(map[cloneVisit]reflect.Value)).Interface().(map[string]interface{})
+}
+
+type cloneVisit struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+	cap int
+}
+
+func cloneTypedContainer(value reflect.Value, seen map[cloneVisit]reflect.Value) reflect.Value {
+	if !value.IsValid() {
+		return value
+	}
+	switch value.Kind() {
+	case reflect.Interface:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		cloned := cloneTypedContainer(value.Elem(), seen)
+		result := reflect.New(value.Type()).Elem()
+		result.Set(cloned)
+		return result
+	case reflect.Slice:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		visit := cloneVisit{typ: value.Type(), ptr: value.Pointer(), len: value.Len(), cap: value.Cap()}
+		if previous, ok := seen[visit]; ok {
+			return previous
+		}
+		result := reflect.MakeSlice(value.Type(), value.Len(), value.Cap())
+		seen[visit] = result
+		for index := 0; index < value.Len(); index++ {
+			result.Index(index).Set(cloneTypedContainer(value.Index(index), seen))
+		}
+		return result
+	case reflect.Array:
+		result := reflect.New(value.Type()).Elem()
+		for index := 0; index < value.Len(); index++ {
+			result.Index(index).Set(cloneTypedContainer(value.Index(index), seen))
+		}
+		return result
+	case reflect.Map:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		visit := cloneVisit{typ: value.Type(), ptr: value.Pointer()}
+		if previous, ok := seen[visit]; ok {
+			return previous
+		}
+		result := reflect.MakeMapWithSize(value.Type(), value.Len())
+		seen[visit] = result
+		iterator := value.MapRange()
+		for iterator.Next() {
+			result.SetMapIndex(iterator.Key(), cloneTypedContainer(iterator.Value(), seen))
+		}
+		return result
+	default:
+		return value
+	}
 }

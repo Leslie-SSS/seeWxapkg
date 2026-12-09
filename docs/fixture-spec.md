@@ -6,7 +6,7 @@
 
 - `expected/profile.json`: 断言包画像
 - `expected/manifest.json`: 断言规范化 manifest 的关键字段
-- `expected/assertions.json`: 断言最终状态或额外检查
+- `expected/assertions.json`: 断言最终状态
 
 当前样本：
 

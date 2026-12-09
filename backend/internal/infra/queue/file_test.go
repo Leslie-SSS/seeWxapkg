@@ -45,6 +45,48 @@ func TestFileQueueProcessesEnqueuedTask(t *testing.T) {
 	}
 }
 
+func TestFileQueueMovesInvalidJobToDLQWithoutBlockingValidJobs(t *testing.T) {
+	q := newTestFileQueue(t)
+	invalidPath := filepath.Join(q.queueDir, "00000000000000000001-invalid.job")
+	if err := os.WriteFile(invalidPath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(context.Background(), "valid-task"); err != nil {
+		t.Fatal(err)
+	}
+	_, job, ok := q.claimNextJob("worker")
+	if !ok || job.TaskID != "valid-task" {
+		t.Fatalf("valid job was blocked by invalid job: job=%#v ok=%v", job, ok)
+	}
+	entries, err := os.ReadDir(q.dlqDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".invalid") {
+		t.Fatalf("invalid job not isolated in DLQ: %v", entries)
+	}
+	if _, err := os.Stat(invalidPath); !os.IsNotExist(err) {
+		t.Fatalf("invalid job remained claimable: %v", err)
+	}
+}
+
+func TestFileQueueWaitObservesWorkerShutdown(t *testing.T) {
+	q := newTestFileQueue(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	q.StartWorkers(ctx, 1, func(context.Context, string) error { return nil })
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		q.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("file queue Wait did not observe shutdown")
+	}
+}
+
 func TestFileQueueRetriesAndSendsToDLQ(t *testing.T) {
 	q := newTestFileQueue(t)
 	q.pollInterval = 50 * time.Millisecond

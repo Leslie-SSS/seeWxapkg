@@ -1,10 +1,14 @@
 package process
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResolveExistingPathSearchesParentDirectories(t *testing.T) {
@@ -70,5 +74,70 @@ func TestBoundedTailBufferHandlesSingleOversizedWrite(t *testing.T) {
 	_, _ = buffer.Write([]byte("abcdefgh"))
 	if got := buffer.String(); !strings.HasSuffix(got, "efgh") {
 		t.Fatalf("expected final four bytes, got %q", got)
+	}
+}
+
+func TestRunInDirCapturesOutputWorkingDirectoryAndFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture is Unix-only")
+	}
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	workDir := t.TempDir()
+	script := filepath.Join(t.TempDir(), "probe.sh")
+	if err := os.WriteFile(script, []byte(`pwd; echo err >&2; exit 0`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &NodeRunner{Binary: shell, Timeout: time.Second, OutputLimitBytes: 128}
+	stdout, stderr, err := runner.RunInDir(context.Background(), workDir, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDir, err := filepath.EvalSymlinks(strings.TrimSpace(stdout))
+	if err != nil || gotDir != wantDir {
+		t.Fatalf("cwd=%q want=%q err=%v", stdout, wantDir, err)
+	}
+	if !strings.Contains(stderr, "err") {
+		t.Fatalf("stderr=%q", stderr)
+	}
+
+	if err := os.WriteFile(script, []byte(`echo stdout-failure; exit 7`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err = runner.RunInDir(context.Background(), workDir, script)
+	if err == nil || !strings.Contains(stdout, "stdout-failure") || !strings.Contains(stderr, "stdout-failure") {
+		t.Fatalf("failure capture stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+}
+
+func TestRunInDirTimesOutAndTruncatesTail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture is Unix-only")
+	}
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	script := filepath.Join(t.TempDir(), "probe.sh")
+	if err := os.WriteFile(script, []byte(`sleep 0.2; echo late`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = (&NodeRunner{Binary: shell, Timeout: 20 * time.Millisecond}).RunInDir(context.Background(), t.TempDir(), script)
+	if err == nil {
+		t.Fatal("timed-out process returned nil error")
+	}
+
+	if err := os.WriteFile(script, []byte(`printf 0123456789`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err := (&NodeRunner{Binary: shell, Timeout: time.Second, OutputLimitBytes: 4}).Run(context.Background(), script)
+	if err != nil || !strings.Contains(stdout, "output truncated") || !strings.HasSuffix(stdout, "6789") {
+		t.Fatalf("bounded output=%q err=%v", stdout, err)
 	}
 }

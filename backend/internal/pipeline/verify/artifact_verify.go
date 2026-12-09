@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -196,11 +197,11 @@ var (
 
 func inspectWXMLQuality(sourceDir string) (*wxmlQualityResult, error) {
 	result := &wxmlQualityResult{IssueFiles: make(map[string]struct{})}
-	err := filepath.Walk(sourceDir, func(filePath string, info os.FileInfo, walkErr error) error {
+	err := filepath.WalkDir(sourceDir, func(filePath string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if info.IsDir() || !strings.EqualFold(filepath.Ext(filePath), ".wxml") {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(filePath), ".wxml") {
 			return nil
 		}
 		content, err := os.ReadFile(filePath)

@@ -73,11 +73,11 @@ func UnpackWxapkg(data []byte, outputDir string, beautify bool) (*UnpackResult, 
 	result := &UnpackResult{
 		Files: make([]model.FileEntry, 0),
 	}
-
-	// 创建输出目录
-	if err := os.MkdirAll(outputDir, 0700); err != nil {
-		return nil, fmt.Errorf("create output dir: %w", err)
+	outputDir, err := filepath.Abs(outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve output dir: %w", err)
 	}
+	outputDir = filepath.Clean(outputDir)
 
 	// Java: ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
 	// Java: byte firstMark = buffer.get();
@@ -193,7 +193,13 @@ func UnpackWxapkg(data []byte, outputDir string, beautify bool) (*UnpackResult, 
 		if err := validateFileBounds(files[i], len(data)); err != nil {
 			return nil, err
 		}
-		target, err := safeOutputPath(outputDir, files[i].Name)
+		fileStart := uint64(files[i].Offset)
+		fileEnd := fileStart + uint64(files[i].Size)
+		if fileStart < indexEnd || fileEnd > packageEnd {
+			return nil, fmt.Errorf("file range outside declared wxapkg body: %s (offset=%d, size=%d)",
+				files[i].Name, files[i].Offset, files[i].Size)
+		}
+		target, err := storage.SafePackageOutputPath(outputDir, files[i].Name)
 		if err != nil {
 			return nil, err
 		}
@@ -220,6 +226,28 @@ func UnpackWxapkg(data []byte, outputDir string, beautify bool) (*UnpackResult, 
 		seenTargets[target] = int(i)
 	}
 
+	if err := os.MkdirAll(outputDir, 0700); err != nil {
+		return nil, fmt.Errorf("create output dir: %w", err)
+	}
+	outputInfo, err := os.Lstat(outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("inspect output dir: %w", err)
+	}
+	if outputInfo.Mode()&os.ModeSymlink != 0 || !outputInfo.IsDir() {
+		return nil, fmt.Errorf("output dir must be a real directory")
+	}
+	outputRoot, err := os.OpenRoot(outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("open output dir: %w", err)
+	}
+	defer outputRoot.Close()
+	openedOutputInfo, err := outputRoot.Stat(".")
+	if err != nil {
+		return nil, fmt.Errorf("stat opened output dir: %w", err)
+	}
+	if !os.SameFile(outputInfo, openedOutputInfo) {
+		return nil, fmt.Errorf("output dir changed while opening")
+	}
 	// Use a fixed worker pool so an attacker-controlled file count cannot create
 	// an unbounded number of goroutines.
 	var wg sync.WaitGroup
@@ -235,7 +263,7 @@ func UnpackWxapkg(data []byte, outputDir string, beautify bool) (*UnpackResult, 
 		go func() {
 			defer wg.Done()
 			for f := range jobs {
-				if err := extractFile(data, f, outputDir, beautify); err != nil {
+				if err := extractFile(data, f, outputRoot, beautify); err != nil {
 					mu.Lock()
 					if extractErr == nil {
 						extractErr = err
@@ -268,33 +296,58 @@ func UnpackWxapkg(data []byte, outputDir string, beautify bool) (*UnpackResult, 
 }
 
 // extractFile 提取单个文件
-func extractFile(data []byte, file model.FileEntry, outputDir string, beautify bool) error {
+func extractFile(data []byte, file model.FileEntry, outputRoot *os.Root, beautify bool) error {
 	if err := validateFileBounds(file, len(data)); err != nil {
 		return err
 	}
 	start := int(file.Offset)
 	end := start + int(file.Size)
 
-	// 读取文件内容
-	content := make([]byte, int(file.Size))
-	copy(content, data[start:end])
+	content := data[start:end]
 
 	// 美化代码
 	if beautify {
 		content = beautifyContent(content, file.Name)
 	}
 
-	// 创建完整路径
-	fullPath, err := safeOutputPath(outputDir, file.Name)
+	fullPath, err := storage.SafePackageOutputPath(outputRoot.Name(), file.Name)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0700); err != nil {
-		return fmt.Errorf("create directory: %w", err)
+	relativePath, err := filepath.Rel(outputRoot.Name(), fullPath)
+	if err != nil {
+		return fmt.Errorf("resolve output path: %w", err)
+	}
+	directory := filepath.Dir(relativePath)
+	current := "."
+	for _, component := range strings.Split(directory, string(filepath.Separator)) {
+		if component == "" || component == "." {
+			continue
+		}
+		current = filepath.Join(current, component)
+		info, err := outputRoot.Lstat(current)
+		if os.IsNotExist(err) {
+			if err := outputRoot.Mkdir(current, 0700); err != nil && !os.IsExist(err) {
+				return fmt.Errorf("create directory: %w", err)
+			}
+			info, err = outputRoot.Lstat(current)
+		}
+		if err != nil {
+			return fmt.Errorf("inspect output directory: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("output path contains non-directory or symlink: %s", current)
+		}
+	}
+	if info, err := outputRoot.Lstat(relativePath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("output target is not a regular file: %s", relativePath)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect output target: %w", err)
 	}
 
-	// 写入文件
-	if err := os.WriteFile(fullPath, content, 0600); err != nil {
+	if err := outputRoot.WriteFile(relativePath, content, 0600); err != nil {
 		return fmt.Errorf("write file: %w", err)
 	}
 
@@ -316,11 +369,12 @@ func sameFileData(data []byte, a, b model.FileEntry) bool {
 	if a.Size != b.Size {
 		return false
 	}
-	return bytes.Equal(data[a.Offset:a.Offset+a.Size], data[b.Offset:b.Offset+b.Size])
-}
-
-func safeOutputPath(outputDir, name string) (string, error) {
-	return storage.SafePackageOutputPath(outputDir, name)
+	aStart, bStart := uint64(a.Offset), uint64(b.Offset)
+	aEnd, bEnd := aStart+uint64(a.Size), bStart+uint64(b.Size)
+	if aEnd > uint64(len(data)) || bEnd > uint64(len(data)) {
+		return false
+	}
+	return bytes.Equal(data[int(aStart):int(aEnd)], data[int(bStart):int(bEnd)])
 }
 
 // beautifyContent 美化内容

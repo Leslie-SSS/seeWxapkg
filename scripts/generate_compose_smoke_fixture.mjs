@@ -3,9 +3,9 @@
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, extname, resolve } from "node:path";
+import { encodeWxapkgFixture } from "./lib/wxapkg_fixture_encoder.mjs";
 
 const HEADER_LENGTH = 14;
-const UINT32_MAX = 0xffff_ffff;
 
 const FIXTURE_FILES = [
   ["app.js", "App({onLaunch(){}});\n"],
@@ -26,10 +26,6 @@ function assert(condition, message) {
   }
 }
 
-function assertUint32(value, label) {
-  assert(Number.isSafeInteger(value) && value >= 0 && value <= UINT32_MAX, `${label} exceeds uint32`);
-}
-
 function normalizeEntries(files) {
   const entries = files.map(([name, content]) => {
     assert(typeof name === "string" && name.length > 0, "fixture entry name must be non-empty");
@@ -47,42 +43,8 @@ function normalizeEntries(files) {
 
 function buildWxapkg(files) {
   const entries = normalizeEntries(files);
-  const indexLength = entries.reduce((size, entry) => size + 12 + entry.nameBytes.length, 4);
-  const bodyLength = entries.reduce((size, entry) => size + entry.content.length, 0);
-  assertUint32(indexLength, "index length");
-  assertUint32(bodyLength, "body length");
-
-  const index = Buffer.alloc(indexLength);
-  index.writeUInt32BE(entries.length, 0);
-  let indexCursor = 4;
-  let bodyOffset = HEADER_LENGTH + indexLength;
-
-  for (const entry of entries) {
-    assertUint32(entry.nameBytes.length, `name length for ${entry.name}`);
-    assertUint32(entry.content.length, `content length for ${entry.name}`);
-    assertUint32(bodyOffset, `body offset for ${entry.name}`);
-    index.writeUInt32BE(entry.nameBytes.length, indexCursor);
-    indexCursor += 4;
-    entry.nameBytes.copy(index, indexCursor);
-    indexCursor += entry.nameBytes.length;
-    index.writeUInt32BE(bodyOffset, indexCursor);
-    indexCursor += 4;
-    index.writeUInt32BE(entry.content.length, indexCursor);
-    indexCursor += 4;
-    bodyOffset += entry.content.length;
-  }
-
-  assert(indexCursor === index.length, "fixture index length mismatch");
-  assertUint32(bodyOffset, "package length");
-
-  const header = Buffer.alloc(HEADER_LENGTH);
-  header[0] = 0xbe;
-  header.writeUInt32BE(0, 1);
-  header.writeUInt32BE(index.length, 5);
-  header.writeUInt32BE(bodyLength, 9);
-  header[13] = 0xed;
-
-  const data = Buffer.concat([header, index, ...entries.map(({ content }) => content)]);
+  const data = encodeWxapkgFixture(files);
+  assert(data.length <= 0xffff_ffff, "package length exceeds uint32");
   verifyWxapkg(data, entries);
   return data;
 }

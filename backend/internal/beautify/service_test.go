@@ -182,38 +182,40 @@ func TestServiceRestartsDeadSidecar(t *testing.T) {
 		t.Fatalf("expected healthy service")
 	}
 
-	// Simulate a sidecar crash (e.g. an OOM kill) by killing the Node process.
-	svc.processMu.Lock()
-	sidecar := svc.cmd
-	svc.processMu.Unlock()
-	if sidecar == nil || sidecar.Process == nil {
-		t.Fatalf("sidecar process not tracked")
-	}
-	if err := sidecar.Process.Kill(); err != nil {
-		t.Fatalf("kill sidecar: %v", err)
-	}
-	_, _ = sidecar.Process.Wait()
-
-	// Wait until the probe actually observes the dead sidecar.
-	deadline := time.Now().Add(5 * time.Second)
-	for svc.checkHealth() {
-		if time.Now().After(deadline) {
-			t.Fatalf("sidecar still responding after kill")
+	for cycle := 0; cycle < 3; cycle++ {
+		// Simulate a sidecar crash (e.g. an OOM kill) by killing the Node process.
+		svc.processMu.Lock()
+		sidecar := svc.cmd
+		svc.processMu.Unlock()
+		if sidecar == nil || sidecar.Process == nil {
+			t.Fatalf("cycle %d: sidecar process not tracked", cycle)
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		if err := sidecar.Process.Kill(); err != nil {
+			t.Fatalf("cycle %d: kill sidecar: %v", cycle, err)
+		}
+		_, _ = sidecar.Process.Wait()
 
-	svc.checkAndRecover()
+		// Wait until the probe actually observes the dead sidecar.
+		deadline := time.Now().Add(5 * time.Second)
+		for svc.checkHealth() {
+			if time.Now().After(deadline) {
+				t.Fatalf("cycle %d: sidecar still responding after kill", cycle)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 
-	if !svc.IsHealthy() {
-		t.Fatalf("expected sidecar to be restarted and healthy")
-	}
+		svc.checkAndRecover()
 
-	// The restarted sidecar must actually serve a beautify request.
-	input := []byte(`Page({data:{list:[]},onLoad:function(e){var t=this;console.log(e)}})`)
-	output := string(svc.Beautify(input, "index.js"))
-	if !strings.Contains(output, "onLoad: function (e)") {
-		t.Fatalf("expected formatted output after restart, got:\n%s", output)
+		if !svc.IsHealthy() {
+			t.Fatalf("cycle %d: expected sidecar to be restarted and healthy", cycle)
+		}
+
+		// Every restarted sidecar must actually serve a beautify request.
+		input := []byte(`Page({data:{list:[]},onLoad:function(e){var t=this;console.log(e)}})`)
+		output := string(svc.Beautify(input, "index.js"))
+		if !strings.Contains(output, "onLoad: function (e)") {
+			t.Fatalf("cycle %d: expected formatted output after restart, got:\n%s", cycle, output)
+		}
 	}
 }
 

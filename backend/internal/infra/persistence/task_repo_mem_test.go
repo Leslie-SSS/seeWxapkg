@@ -9,6 +9,28 @@ import (
 	"github.com/keepbuild/seewxapkg/internal/domain/task"
 )
 
+func TestMemoryTaskRepoTerminalStateIsMonotonicExceptExplicitRetry(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryTaskRepo()
+	current := &task.Task{ID: "memory-terminal", Status: task.TaskCompleted, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if err := repo.Create(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	regression := current.Clone()
+	regression.Status = task.TaskPackaging
+	if err := repo.Update(ctx, regression); !errors.Is(err, task.ErrTerminalStatusRegression) {
+		t.Fatalf("terminal update error=%v, want regression rejection", err)
+	}
+	if updated, err := repo.UpdateIfVersion(ctx, current.Version(), regression); updated || !errors.Is(err, task.ErrTerminalStatusRegression) {
+		t.Fatalf("terminal CAS updated=%v err=%v, want regression rejection", updated, err)
+	}
+	retry := current.Clone()
+	retry.Status = task.TaskQueued
+	if updated, err := repo.Retry(ctx, current.Version(), retry); err != nil || !updated {
+		t.Fatalf("explicit retry updated=%v err=%v", updated, err)
+	}
+}
+
 func TestMemoryTaskRepoDeletesExpiredMetadata(t *testing.T) {
 	repo := NewMemoryTaskRepo().(*memoryTaskRepo)
 	now := time.Now()

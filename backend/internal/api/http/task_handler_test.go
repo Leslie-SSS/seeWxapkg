@@ -2,9 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/keepbuild/seewxapkg/internal/app"
 	"github.com/keepbuild/seewxapkg/internal/config"
+	pkg "github.com/keepbuild/seewxapkg/internal/domain/pkg"
 	"github.com/keepbuild/seewxapkg/internal/domain/task"
 	"github.com/keepbuild/seewxapkg/internal/infra/events"
 	"github.com/keepbuild/seewxapkg/internal/infra/persistence"
@@ -62,15 +66,75 @@ func TestGetTaskKeepsActiveStream(t *testing.T) {
 	broker.CloseAndRemove(taskID)
 }
 
+func TestReportDiagnosticsAndArtifactHandlersValidateAndReturnPayloads(t *testing.T) {
+	repo := persistence.NewMemoryTaskRepo()
+	taskID := "44444444-4444-4444-8444-444444444444"
+	current := &task.Task{
+		ID:          taskID,
+		Status:      task.TaskPartial,
+		Diagnostics: []pkg.Diagnostic{{Code: "warning", Message: "safe diagnostic"}},
+		ArtifactSummary: &task.ArtifactSummary{
+			FileCount: 1,
+			Files:     []task.ArtifactFile{{Path: "src/app.js", Kind: "js", Source: "native"}},
+		},
+	}
+	if err := repo.Create(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+	tempDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tempDir, taskID, "result", "reports"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, taskID, "result", "reports", "recovery-report.json"), []byte(`{"taskId":"`+taskID+`","status":"partial","packaging":{"status":"pending"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	service := app.NewTaskQueryService(&config.Config{TempDir: tempDir}, repo)
+	broker := events.NewBroker()
+	handler := NewTaskHandler(service, broker)
+	router := gin.New()
+	router.GET("/tasks/:taskId/report", handler.GetTaskReport)
+	router.GET("/tasks/:taskId/diagnostics", handler.GetTaskDiagnostics)
+	router.GET("/tasks/:taskId/artifacts", handler.GetTaskArtifacts)
+
+	for _, route := range []string{"report", "diagnostics", "artifacts"} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/tasks/invalid/"+route, nil))
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid task ID %s status=%d body=%s", route, response.Code, response.Body.String())
+		}
+	}
+
+	reportResponse := httptest.NewRecorder()
+	router.ServeHTTP(reportResponse, httptest.NewRequest(http.MethodGet, "/tasks/"+taskID+"/report", nil))
+	if reportResponse.Code != http.StatusOK || !json.Valid(reportResponse.Body.Bytes()) {
+		t.Fatalf("report status=%d body=%s", reportResponse.Code, reportResponse.Body.String())
+	}
+	diagnosticResponse := httptest.NewRecorder()
+	router.ServeHTTP(diagnosticResponse, httptest.NewRequest(http.MethodGet, "/tasks/"+taskID+"/diagnostics", nil))
+	var diagnostics []pkg.Diagnostic
+	if diagnosticResponse.Code != http.StatusOK || json.Unmarshal(diagnosticResponse.Body.Bytes(), &diagnostics) != nil || len(diagnostics) != 1 {
+		t.Fatalf("diagnostics status=%d body=%s", diagnosticResponse.Code, diagnosticResponse.Body.String())
+	}
+	artifactResponse := httptest.NewRecorder()
+	router.ServeHTTP(artifactResponse, httptest.NewRequest(http.MethodGet, "/tasks/"+taskID+"/artifacts", nil))
+	var artifacts task.ArtifactSummary
+	if artifactResponse.Code != http.StatusOK || json.Unmarshal(artifactResponse.Body.Bytes(), &artifacts) != nil || artifacts.FileCount != 1 {
+		t.Fatalf("artifacts status=%d body=%s", artifactResponse.Code, artifactResponse.Body.String())
+	}
+}
+
 func TestStreamTaskEventsPollsFileWorkerTerminalStateAndRemovesStream(t *testing.T) {
 	innerRepo := persistence.NewMemoryTaskRepo()
 	taskID := "33333333-3333-4333-8333-333333333333"
+	now := time.Now()
 	current := &task.Task{
 		ID:             taskID,
 		Status:         task.TaskQueued,
 		Progress:       0,
 		CurrentStage:   "queued",
 		CurrentMessage: "任务已创建，等待处理",
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	if err := innerRepo.Create(context.Background(), current); err != nil {
 		t.Fatal(err)

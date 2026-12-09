@@ -5,8 +5,7 @@
 // deleted when app-wxss.js is present.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-const HEADER_LENGTH = 14;
-const UINT32_MAX = 0xffff_ffff;
+import { encodeWxapkgFixture } from "./lib/wxapkg_fixture_encoder.mjs";
 const PAGE_FRAME_JS = [
     "(function(z){var a=11;function Z(ops){z.push(ops)}",
     "Z([3,'index']);",
@@ -39,37 +38,8 @@ const FILES = [
     ["app-wxss.js", "(function(z){var a=11;function Z(ops){z.push(ops)}Z([3,'style']);})(z);__WXML_GLOBAL__.ops_set.$gwx=z;var _C=[];\n"],
     ["pages/index/index.js", "Page({data:{}});\n"],
 ];
-function assertUint32(value, label) {
-    if (!Number.isSafeInteger(value) || value < 0 || value > UINT32_MAX) throw new Error(`${label} exceeds uint32`);
-}
-const entries = FILES.map(([name, content]) => ({ name, nameBytes: Buffer.from(name, "utf8"), content: Buffer.from(content, "utf8") }));
-entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-const indexLength = entries.reduce((size, e) => size + 12 + e.nameBytes.length, 4);
-const bodyLength = entries.reduce((size, e) => size + e.content.length, 0);
-assertUint32(indexLength, "index length");
-assertUint32(bodyLength, "body length");
-const index = Buffer.alloc(indexLength);
-index.writeUInt32BE(entries.length, 0);
-let indexCursor = 4;
-let bodyOffset = HEADER_LENGTH + indexLength;
-for (const e of entries) {
-    index.writeUInt32BE(e.nameBytes.length, indexCursor);
-    indexCursor += 4;
-    e.nameBytes.copy(index, indexCursor);
-    indexCursor += e.nameBytes.length;
-    index.writeUInt32BE(bodyOffset, indexCursor);
-    indexCursor += 4;
-    index.writeUInt32BE(e.content.length, indexCursor);
-    indexCursor += 4;
-    bodyOffset += e.content.length;
-}
-const header = Buffer.alloc(HEADER_LENGTH);
-header[0] = 0xbe;
-header.writeUInt32BE(0, 1);
-header.writeUInt32BE(indexLength, 5);
-header.writeUInt32BE(bodyLength, 9);
-header[13] = 0xed;
+const archive = encodeWxapkgFixture(FILES);
 const out = resolve(process.argv[2] || "/tmp/both-fixture.wxapkg");
 mkdirSync(dirname(out), { recursive: true });
-writeFileSync(out, Buffer.concat([header, index, ...entries.map((e) => e.content)]), { mode: 0o600 });
-console.log(`generated ${out} (${HEADER_LENGTH + indexLength + bodyLength} bytes)`);
+writeFileSync(out, archive, { mode: 0o600 });
+console.log(`generated ${out} (${archive.length} bytes)`);

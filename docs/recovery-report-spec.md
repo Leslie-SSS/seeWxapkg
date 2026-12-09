@@ -25,6 +25,9 @@
 来源标记：
 
 - `native`
-- `native-generated`
+- `generated`
+- `inferred`
 - `fallback`
 - `manifest`
+- `runtime`
+- `other`（未知来源经公开化清洗后的回退值）

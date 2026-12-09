@@ -87,3 +87,25 @@ func TestTerminalEventTypeCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusCatalogHasUniqueNamesAndTerminalEvents(t *testing.T) {
+	statuses := make(map[TaskStatus]struct{}, len(AllTaskStatuses))
+	eventTypes := make(map[string]struct{})
+	terminalCount := 0
+	for _, definition := range AllTaskStatuses {
+		if _, exists := statuses[definition.Status]; exists {
+			t.Fatalf("duplicate status definition: %q", definition.Status)
+		}
+		statuses[definition.Status] = struct{}{}
+		if definition.Terminal {
+			terminalCount++
+			if _, exists := eventTypes[definition.EventType]; exists {
+				t.Fatalf("duplicate terminal event type: %q", definition.EventType)
+			}
+			eventTypes[definition.EventType] = struct{}{}
+		}
+	}
+	if terminalCount != 3 {
+		t.Fatalf("terminal status count = %d, want 3", terminalCount)
+	}
+}

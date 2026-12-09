@@ -2,20 +2,26 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/google/uuid"
 	"github.com/keepbuild/seewxapkg/internal/domain/task"
+	"github.com/keepbuild/seewxapkg/internal/infra/storage"
 )
+
+func taskLockPath(taskPath string) string {
+	digest := sha256.Sum256([]byte(filepath.Base(taskPath)))
+	return filepath.Join(filepath.Dir(taskPath), fmt.Sprintf(".task-lock-%02x", digest[0]&63))
+}
 
 type fileTaskRepo struct {
 	baseDir string
-	mu      sync.Mutex
 }
 
 func NewFileTaskRepo(baseDir string) (task.Repository, error) {
@@ -48,34 +54,63 @@ func scrubLegacySensitiveTaskState(baseDir string) error {
 		if entry.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("symbolic-link task state is not allowed")
 		}
-		path := filepath.Join(baseDir, entry.Name())
-		data, err := os.ReadFile(path)
+		if err := scrubLegacyTaskFile(baseDir, entry.Name()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func scrubLegacyTaskFile(baseDir, name string) error {
+	id := strings.TrimSuffix(name, ".json")
+	parsed, parseErr := uuid.Parse(id)
+	canonical := parseErr == nil && parsed.String() == id
+	workspaceBusy := false
+	if canonical {
+		release, err := storage.TryLockTaskWorkspace(filepath.Dir(baseDir), id)
+		if errors.Is(err, storage.ErrTaskWorkspaceBusy) {
+			workspaceBusy = true
+		} else if err != nil {
+			return err
+		} else {
+			defer release()
+		}
+	}
+	path := filepath.Join(baseDir, name)
+	unlock, err := lockTaskFile(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var document interface{}
+	if err := json.Unmarshal(data, &document); err != nil {
+		return err
+	}
+	if removeLegacySensitiveFields(document) {
+		cleaned, err := json.MarshalIndent(document, "", "  ")
 		if err != nil {
 			return err
 		}
-		var document interface{}
-		if err := json.Unmarshal(data, &document); err != nil {
+		if err := writeFileAtomic(path, cleaned, 0600); err != nil {
 			return err
 		}
-		if removeLegacySensitiveFields(document) {
-			cleaned, err := json.MarshalIndent(document, "", "  ")
-			if err != nil {
-				return err
-			}
-			if err := writeFileAtomic(path, cleaned, 0600); err != nil {
-				return err
-			}
-		} else {
-			if err := os.Chmod(path, 0600); err != nil {
-				return err
-			}
+	} else if err := os.Chmod(path, 0600); err != nil {
+		if os.IsNotExist(err) {
+			return nil
 		}
-		if isTerminalLegacyTaskState(document) {
-			id := strings.TrimSuffix(entry.Name(), ".json")
-			if parsed, err := uuid.Parse(id); err == nil && parsed.String() == id {
-				if err := cleanAndSecureTerminalTaskTree(filepath.Dir(baseDir), id); err != nil {
-					return err
-				}
+		return err
+	}
+	if isTerminalLegacyTaskState(document) {
+		if canonical && !workspaceBusy {
+			if err := cleanAndSecureTerminalTaskTree(filepath.Dir(baseDir), id); err != nil {
+				return err
 			}
 		}
 	}
@@ -199,6 +234,131 @@ func (r *fileTaskRepo) Update(ctx context.Context, t *task.Task) error {
 	return r.write(ctx, t)
 }
 
+func (r *fileTaskRepo) UpdateIfVersion(ctx context.Context, expected task.TaskVersion, next *task.Task) (bool, error) {
+	if next == nil {
+		return false, fmt.Errorf("task is nil")
+	}
+	if !expected.Valid {
+		return false, nil
+	}
+	return r.withCurrent(ctx, next.ID, func(current *task.Task, path string) (bool, error) {
+		if current.Status.IsTerminal() && next.Status != current.Status {
+			return false, task.ErrTerminalStatusRegression
+		}
+		if current.Version() != expected {
+			return false, nil
+		}
+		if err := task.AdvanceUpdatedAt(current, next); err != nil {
+			return false, err
+		}
+		if err := r.writeLocked(next, path); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+func (r *fileTaskRepo) Retry(ctx context.Context, expected task.TaskVersion, next *task.Task) (bool, error) {
+	if next == nil {
+		return false, fmt.Errorf("task is nil")
+	}
+	if !expected.Valid {
+		return false, nil
+	}
+	return r.withCurrent(ctx, next.ID, func(current *task.Task, path string) (bool, error) {
+		if current.Version() != expected || current.Status == task.TaskQueued || next.Status != task.TaskQueued {
+			return false, nil
+		}
+		if err := task.AdvanceUpdatedAt(current, next); err != nil {
+			return false, err
+		}
+		data, err := json.MarshalIndent(next, "", "  ")
+		if err != nil {
+			return false, err
+		}
+		if err := writeFileAtomic(path, data, 0600); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+func (r *fileTaskRepo) withCurrent(ctx context.Context, taskID string, fn func(*task.Task, string) (bool, error)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	path, err := r.taskPath(taskID)
+	if err != nil {
+		return false, err
+	}
+	unlock, err := lockTaskFileContext(ctx, path)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	current, err := readTaskFile(path)
+	if err != nil {
+		return false, err
+	}
+	return fn(current, path)
+}
+
+func (r *fileTaskRepo) UpdateTerminalIfVersion(ctx context.Context, expected task.TaskVersion, next *task.Task) (bool, error) {
+	if next == nil {
+		return false, fmt.Errorf("task is nil")
+	}
+	if !expected.Valid || !expected.Status.IsTerminal() || !next.Status.IsTerminal() {
+		return false, nil
+	}
+	return r.withCurrent(ctx, next.ID, func(current *task.Task, path string) (bool, error) {
+		if current.Version() != expected {
+			return false, nil
+		}
+		if !allowedTerminalCorrection(current.Status, next.Status) {
+			return false, nil
+		}
+		if err := task.AdvanceUpdatedAt(current, next); err != nil {
+			return false, err
+		}
+		data, err := json.MarshalIndent(next, "", "  ")
+		if err != nil {
+			return false, err
+		}
+		if err := writeFileAtomic(path, data, 0600); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+func (r *fileTaskRepo) UpdateWithVersion(ctx context.Context, taskID string, expected task.TaskVersion, mutate func(*task.Task) error) (bool, error) {
+	if !expected.Valid || mutate == nil {
+		return false, nil
+	}
+	return r.withCurrent(ctx, taskID, func(current *task.Task, path string) (bool, error) {
+		if current.Version() != expected {
+			return false, nil
+		}
+		candidate := current.Clone()
+		if err := mutate(candidate); err != nil {
+			return false, err
+		}
+		if current.Status.IsTerminal() && candidate.Status != current.Status {
+			return false, task.ErrTerminalStatusRegression
+		}
+		if err := task.AdvanceUpdatedAt(current, candidate); err != nil {
+			return false, err
+		}
+		if err := r.writeLocked(candidate, path); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
 func (r *fileTaskRepo) Get(ctx context.Context, id string) (*task.Task, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -207,6 +367,18 @@ func (r *fileTaskRepo) Get(ctx context.Context, id string) (*task.Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := lockTaskFileContext(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return readTaskFile(path)
+}
+
+func readTaskFile(path string) (*task.Task, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -214,12 +386,10 @@ func (r *fileTaskRepo) Get(ctx context.Context, id string) (*task.Task, error) {
 		}
 		return nil, err
 	}
-
 	var current task.Task
 	if err := json.Unmarshal(data, &current); err != nil {
 		return nil, err
 	}
-
 	return current.Clone(), nil
 }
 
@@ -230,11 +400,32 @@ func (r *fileTaskRepo) write(ctx context.Context, t *task.Task) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	path, err := r.taskPath(t.ID)
 	if err != nil {
+		return err
+	}
+	unlock, err := lockTaskFileContext(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.writeLocked(t, path)
+}
+
+func (r *fileTaskRepo) writeLocked(t *task.Task, path string) error {
+	current, err := readTaskFile(path)
+	if err == nil && current.Status.IsTerminal() && t.Status != current.Status {
+		return task.ErrTerminalStatusRegression
+	}
+	if err == nil {
+		if err := task.AdvanceUpdatedAt(current, t); err != nil {
+			return err
+		}
+	}
+	if err != nil && !errors.Is(err, ErrTaskNotFound) {
 		return err
 	}
 	data, err := json.MarshalIndent(t, "", "  ")

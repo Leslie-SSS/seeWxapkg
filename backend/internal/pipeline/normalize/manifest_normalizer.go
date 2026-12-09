@@ -2,7 +2,6 @@ package normalize
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -130,6 +129,10 @@ func mergeFromPageJSON(raw *RawArtifactSet, m *pkg.ManifestIR) []pkg.Diagnostic 
 	}
 
 	var diagnostics []pkg.Diagnostic
+	seenPages := make(map[string]struct{}, len(m.Pages)+len(raw.PageJSON))
+	for _, page := range m.Pages {
+		seenPages[page] = struct{}{}
+	}
 	pageJSONPaths := make([]string, 0, len(raw.PageJSON))
 	for rel := range raw.PageJSON {
 		pageJSONPaths = append(pageJSONPaths, rel)
@@ -142,8 +145,7 @@ func mergeFromPageJSON(raw *RawArtifactSet, m *pkg.ManifestIR) []pkg.Diagnostic 
 			continue
 		}
 
-		if !slices.Contains(m.Pages, pagePath) && shouldAppendManifestPage(m, pagePath, content) {
-			m.Pages = append(m.Pages, pagePath)
+		if appendManifestPage(m, seenPages, pagePath, content) {
 			if _, exists := m.Sources["pages"]; !exists {
 				m.Sources["pages"] = "page-json-inferred"
 				m.Confidence["pages"] = "inferred"
@@ -155,6 +157,15 @@ func mergeFromPageJSON(raw *RawArtifactSet, m *pkg.ManifestIR) []pkg.Diagnostic 
 		}
 	}
 	return diagnostics
+}
+
+func appendManifestPage(manifest *pkg.ManifestIR, seen map[string]struct{}, pagePath string, content map[string]interface{}) bool {
+	if _, exists := seen[pagePath]; exists || !shouldAppendManifestPage(manifest, pagePath, content) {
+		return false
+	}
+	seen[pagePath] = struct{}{}
+	manifest.Pages = append(manifest.Pages, pagePath)
+	return true
 }
 
 func mergeFromDirectoryScan(raw *RawArtifactSet, m *pkg.ManifestIR) []pkg.Diagnostic {
@@ -407,11 +418,7 @@ func toSubPackages(input interface{}) []pkg.SubPackageIR {
 	return result
 }
 
-func loadJSONFile(path string) (map[string]interface{}, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+func parseJSONFileContent(data []byte) (map[string]interface{}, error) {
 	out := make(map[string]interface{})
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, err

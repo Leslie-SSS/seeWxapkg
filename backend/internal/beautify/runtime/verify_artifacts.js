@@ -67,7 +67,7 @@ function parseWXSS(file) {
   // every 4.x stylesheet fails the parser and the whole task is marked
   // critically broken. The leading `;?` handles both `wxcs_x: v;` and the
   // `;wxcs_x: v;` shapes the compiler emits.
-  const sanitized = content.replace(/;?\s*wxcs_[a-z_]+:[^;\n]*;/g, ';');
+  const sanitized = stripWxcsDirectives(content);
   csstree.parse(sanitized, {
     positions: false,
     parseValue: true,
@@ -79,6 +79,154 @@ function parseWXSS(file) {
       throw error;
     },
   });
+}
+
+function stripWxcsDirectives(content) {
+  let output = '';
+  let cursor = 0;
+  let quote = '';
+  let comment = false;
+  let declarationStart = false;
+  let blockDepth = 0;
+  let parenDepth = 0;
+
+  while (cursor < content.length) {
+    if (comment) {
+      const end = content.indexOf('*/', cursor);
+      if (end < 0) return output + content.slice(cursor);
+      output += content.slice(cursor, end + 2);
+      cursor = end + 2;
+      comment = false;
+      continue;
+    }
+    const character = content[cursor];
+    if (quote) {
+      output += character;
+      if (character === quote && !isEscapedQuote(content, cursor)) quote = '';
+      cursor += 1;
+      continue;
+    }
+    if (content.startsWith('/*', cursor)) {
+      output += '/*';
+      cursor += 2;
+      comment = true;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      output += character;
+      quote = character;
+      cursor += 1;
+      declarationStart = false;
+      continue;
+    }
+    if (character === '(') {
+      parenDepth += 1;
+      output += character;
+      cursor += 1;
+      continue;
+    }
+    if (character === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+      output += character;
+      cursor += 1;
+      continue;
+    }
+    if (parenDepth === 0 && character === '{') {
+      blockDepth += 1;
+      output += character;
+      cursor += 1;
+      declarationStart = true;
+      continue;
+    }
+    if (parenDepth === 0 && character === ';') {
+      output += character;
+      cursor += 1;
+      declarationStart = blockDepth > 0;
+      continue;
+    }
+    if (parenDepth === 0 && character === '}') {
+      if (blockDepth > 0) blockDepth -= 1;
+      output += character;
+      cursor += 1;
+      declarationStart = blockDepth > 0;
+      continue;
+    }
+    if (declarationStart && /\s/.test(character)) {
+      output += character;
+      cursor += 1;
+      continue;
+    }
+    if (declarationStart && blockDepth > 0 && parenDepth === 0) {
+      const directive = content.slice(cursor).match(/^wxcs_[a-z_]+\s*:/i);
+      const end = directive ? findDeclarationEnd(content, cursor + directive[0].length) : -1;
+      if (end >= 0) {
+        cursor = end + 1;
+        if (!output.endsWith(';')) output += ';';
+        declarationStart = true;
+        continue;
+      }
+    }
+    output += character;
+    cursor += 1;
+    declarationStart = false;
+  }
+  return output;
+}
+
+function findDeclarationEnd(content, cursor) {
+  let quote = '';
+  let comment = false;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let index = cursor; index < content.length; index += 1) {
+    if (comment) {
+      if (content.startsWith('*/', index)) {
+        comment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (content[index] === quote && !isEscapedQuote(content, index)) quote = '';
+      continue;
+    }
+    if (content.startsWith('/*', index)) {
+      comment = true;
+      index += 1;
+      continue;
+    }
+    if (content[index] === '"' || content[index] === "'") {
+      quote = content[index];
+      continue;
+    }
+    if (content[index] === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (content[index] === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+      continue;
+    }
+    if (content[index] === '[') {
+      bracketDepth += 1;
+      continue;
+    }
+    if (content[index] === ']' && bracketDepth > 0) {
+      bracketDepth -= 1;
+      continue;
+    }
+    if (parenDepth === 0 && bracketDepth === 0 && content[index] === ';') return index;
+    if (parenDepth === 0 && bracketDepth === 0 && (content[index] === '}' || content[index] === '{')) return -1;
+  }
+  return -1;
+}
+
+function isEscapedQuote(content, index) {
+  let backslashes = 0;
+  for (let cursor = index - 1; cursor >= 0 && content[cursor] === '\\'; cursor -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
 }
 
 function scanWxmlTags(content) {
@@ -289,5 +437,5 @@ function main() {
 if (require.main === module) {
     main();
 } else {
-    module.exports = {parseWXSS};
+    module.exports = {parseJS, parseWXSS, parseWXML, shouldSkipParse, SKIP_PARSE_BYTES, stripWxcsDirectives};
 }

@@ -24,6 +24,8 @@ jobs:
       - name: Install fallback runtime deps
         run: npm ci
         working-directory: backend/internal/beautify/wxappUnpacker
+      - name: Verify Go modules are tidy
+        run: go mod tidy -diff
       - name: Run formatter tests
         run: npm test
         working-directory: backend/internal/beautify
@@ -37,13 +39,34 @@ jobs:
         run: npm audit --omit=dev
         working-directory: backend/internal/beautify/wxappUnpacker
       - name: Run backend tests
-        run: go test -race ./...
+        run: go test -race -shuffle=on ./...
       - name: Check fixture sizes
         run: FIXTURE_ROOT=tests/fixtures/ node ../scripts/check_fixture_sizes.mjs
       - name: Test fixture size guard
         run: node ../scripts/check_fixture_sizes.test.mjs
+      - name: Test WXAPKG fixture encoder
+        run: node ../scripts/lib/wxapkg_fixture_encoder.test.mjs
+      - name: Check Go formatting
+        run: test -z "$(gofmt -l .)"
       - name: Run static analysis
         run: go vet ./...
+      - name: Run staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: Scan untested dead code
+        run: |
+          go install golang.org/x/tools/cmd/deadcode@v0.53.0
+          set +e
+          output="$("$(go env GOPATH)/bin/deadcode" -test ./... 2>&1)"
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            printf '%s\n' "$output"
+            exit "$status"
+          fi
+          if [ -n "$output" ]; then
+            printf '%s\n' "$output"
+            exit 1
+          fi
       - name: Scan reachable Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
 
@@ -131,6 +154,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test deployment storage contract
+        run: node scripts/check_deployment_storage.test.mjs
       - name: Validate production compose
         env:
           BACKEND_IMAGE: example.invalid/seewxapkg-backend:ci

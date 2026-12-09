@@ -1,0 +1,64 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const test = require('node:test');
+
+const {dispatchFrameSources, frameCandidates, nextFrameCandidate} = require('./wuWxapkg.js');
+
+const names = ['page-frame.html', 'page-frame.js', 'app-wxss.js'];
+
+test('frame source selection is exhaustive over renderer file combinations', () => {
+    for (let mask = 0; mask < 1 << names.length; mask++) {
+        const present = new Set(names.filter((_, index) => mask & (1 << index)));
+        const sources = frameCandidates('/pkg', (candidate) => present.has(path.basename(candidate)));
+        if (present.has('page-frame.html')) {
+            assert.deepEqual(sources, ['/pkg/page-frame.html']);
+        } else {
+            const expected = names.filter((name) => name !== 'page-frame.html' && present.has(name))
+                .map((name) => '/pkg/' + name);
+            assert.deepEqual(sources, expected);
+        }
+    }
+});
+
+test('fallback occurs only for an empty source with a remaining candidate', () => {
+    for (let mask = 0; mask < 1 << names.length; mask++) {
+        const present = new Set(names.filter((_, index) => mask & (1 << index)));
+        const sources = frameCandidates('/pkg', (candidate) => present.has(path.basename(candidate)));
+        for (let index = 0; index < sources.length; index++) {
+            assert.equal(nextFrameCandidate(sources, index, null), null);
+            assert.equal(nextFrameCandidate(sources, index, {empty: false}), null);
+            assert.equal(nextFrameCandidate(sources, index, {}), null);
+            const expected = index + 1 < sources.length ? sources[index + 1] : null;
+            assert.equal(nextFrameCandidate(sources, index, {empty: true}), expected);
+        }
+    }
+});
+
+test('frame dispatcher preserves production order and completion accounting', () => {
+    for (let mask = 0; mask < 1 << names.length; mask++) {
+        const present = new Set(names.filter((_, index) => mask & (1 << index)));
+        const sources = frameCandidates('/pkg', (candidate) => present.has(path.basename(candidate)));
+        if (sources.length === 0) continue;
+        for (const empty of [false, true]) {
+            const started = [];
+            const completed = [];
+            let beforeLoad = 0;
+            dispatchFrameSources(
+                sources,
+                (source, done) => {
+                    started.push(path.basename(source));
+                    done({empty: empty && started.length === 1});
+                },
+                () => completed.push(started.length),
+                () => beforeLoad++
+            );
+            const expected = [path.basename(sources[0])];
+            if (path.basename(sources[0]) === 'page-frame.js' && empty && sources.length > 1) {
+                expected.push(path.basename(sources[1]));
+            }
+            assert.deepEqual(started, expected);
+            assert.deepEqual(completed, expected.map((_, index) => index + 1));
+            assert.equal(beforeLoad, expected.length);
+        }
+    }
+});

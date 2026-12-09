@@ -795,6 +795,21 @@ function stripLeadingBraceStatement(code) {
     return code;
 }
 
+function cutRequireBootstrap(code, searchFrom) {
+    if (searchFrom === -1) return stripLeadingBraceStatement(code);
+    const crlf = code.indexOf('()\r\n', searchFrom);
+    const lf = code.indexOf('()\n', searchFrom);
+    let endOfRequire = -1;
+    if (crlf !== -1 && (lf === -1 || crlf < lf)) {
+        endOfRequire = crlf;
+    } else {
+        endOfRequire = lf;
+    }
+    if (endOfRequire === -1) return stripLeadingBraceStatement(code);
+    const newline = code.indexOf('\n', endOfRequire);
+    return code.slice(newline + 1);
+}
+
 function doFrame(name, cb, order, mainDir) {
     let moreInfo = order.includes("m");
     let wxsList = {};
@@ -828,24 +843,9 @@ function doFrame(name, cb, order, mainDir) {
             const searchFrom = beforeIdx !== -1
                 ? json.length + 1
                 : (nnmIdx !== -1 ? nnmIdx + json.length + 1 : -1);
-            let endOfRequire = -1;
-            if (searchFrom !== -1) {
-                // String.prototype.search ignores a fromIndex argument; use
-                // indexOf so the search really starts after the nnm map.
-                const crlf = code.indexOf('()\r\n', searchFrom);
-                const lf = code.indexOf('()\n', searchFrom);
-                if (crlf !== -1 && (lf === -1 || crlf < lf)) {
-                    endOfRequire = crlf;
-                } else {
-                    endOfRequire = lf;
-                }
-            }
-            if (endOfRequire !== -1) {
-                const newline = code.indexOf('\n', endOfRequire);
-                code = code.slice(newline + 1);
-            } else {
-                code = stripLeadingBraceStatement(code);
-            }
+            // String.prototype.search ignores a fromIndex argument; the helper
+            // uses indexOf so the search really starts after the nnm map.
+            code = cutRequireBootstrap(code, searchFrom);
             let rD = {}, rE = {}, rF = {}, requireInfo = {}, x = {};
             try {
                 const extracted = extractWxmlRegistries(code, collectTopLevelFunctions(oriCode));
@@ -933,6 +933,7 @@ module.exports = {
         flushWxmlRecoveryDiagnostics,
         isEventAttribute,
         sourceFunction,
+        cutRequireBootstrap,
         stripLeadingBraceStatement,
         collectTopLevelFunctions
     }

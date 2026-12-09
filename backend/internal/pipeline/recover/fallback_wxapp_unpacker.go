@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,7 +156,26 @@ func MergeFallbackArtifacts(targetDir, fallbackDir string) error {
 // overwrites an existing file: an empty native WXSS is valid evidence too.
 func MergeFallbackArtifactsWithPolicy(targetDir, fallbackDir string) (*FallbackMergeResult, error) {
 	result := &FallbackMergeResult{}
-	err := filepath.Walk(fallbackDir, func(path string, info os.FileInfo, err error) error {
+	targetRoot, err := os.OpenRoot(targetDir)
+	if err != nil {
+		return nil, err
+	}
+	defer targetRoot.Close()
+	rootInfo, err := os.Lstat(targetDir)
+	if err != nil {
+		return nil, err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return nil, os.ErrPermission
+	}
+	openedRootInfo, err := targetRoot.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(rootInfo, openedRootInfo) {
+		return nil, os.ErrPermission
+	}
+	err = filepath.Walk(fallbackDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return err
 		}
@@ -178,8 +199,7 @@ func MergeFallbackArtifactsWithPolicy(targetDir, fallbackDir string) (*FallbackM
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(targetDir, rel)
-		existing, existingErr := os.ReadFile(target)
+		existing, existingErr := targetRoot.ReadFile(rel)
 		switch {
 		case existingErr == nil && bytes.Equal(existing, data):
 			result.Identical++
@@ -194,16 +214,29 @@ func MergeFallbackArtifactsWithPolicy(targetDir, fallbackDir string) (*FallbackM
 		case existingErr != nil && !os.IsNotExist(existingErr):
 			return existingErr
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-			return err
-		}
-		if err := os.WriteFile(target, data, 0600); err != nil {
+		if err := writeFileUnderRoot(targetRoot, rel, data); err != nil {
 			return err
 		}
 		result.Added++
 		return nil
 	})
 	return result, err
+}
+
+func writeFileUnderRoot(root *os.Root, relativePath string, data []byte) error {
+	if err := root.MkdirAll(filepath.Dir(relativePath), 0700); err != nil {
+		return err
+	}
+	file, err := root.OpenFile(relativePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	written, writeErr := file.Write(data)
+	if writeErr == nil && written != len(data) {
+		writeErr = io.ErrShortWrite
+	}
+	closeErr := file.Close()
+	return errors.Join(writeErr, closeErr)
 }
 
 func collectRecoveredFiles(rootDir, source string) []RecoveredFile {

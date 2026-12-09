@@ -3,13 +3,19 @@ package storage
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestTaskStorageUsesPrivatePermissions(t *testing.T) {
@@ -60,6 +66,49 @@ func TestTaskStorageUsesPrivatePermissions(t *testing.T) {
 	}
 	if _, err := os.Stat(AppIDSecretPath(dirs)); !os.IsNotExist(err) {
 		t.Fatalf("AppID secret was not deleted: %v", err)
+	}
+}
+
+func TestSaveUploadedFilePersistsExactPrivateBytes(t *testing.T) {
+	dirs, err := EnsureTaskDirs(t.TempDir(), "upload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte{0xBE, 0x00, 0xFF, 'w', 'x'}
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "fixture.wxapkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	if err := request.ParseMultipartForm(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	path, err := SaveUploadedFile(dirs, request.MultipartForm.File["file"][0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(saved, payload) {
+		t.Fatalf("saved bytes=%v err=%v", saved, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatalf("saved file mode=%o, want 600", info.Mode().Perm())
+	}
+	if _, err := SaveUploadedFile(dirs, &multipart.FileHeader{}); err == nil {
+		t.Fatal("invalid file header was accepted")
 	}
 }
 
@@ -232,6 +281,16 @@ func TestValidateZipEntryPathRejectsCrossPlatformTraversal(t *testing.T) {
 	}
 }
 
+func TestPathValidatorsRejectInvalidUTF8(t *testing.T) {
+	invalid := string([]byte{0xff}) + ".js"
+	if _, err := SafePackageOutputPath(t.TempDir(), invalid); err == nil {
+		t.Fatal("SafePackageOutputPath accepted invalid UTF-8")
+	}
+	if err := ValidateZipEntryPath(invalid); err == nil {
+		t.Fatal("ValidateZipEntryPath accepted invalid UTF-8")
+	}
+}
+
 func TestZipDirSanitizesColonEntryNamesAndAvoidsCollisions(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
@@ -255,8 +314,8 @@ func TestZipDirSanitizesColonEntryNamesAndAvoidsCollisions(t *testing.T) {
 	}
 	want := map[string]bool{
 		"src/plugin-private_/navigation_bar.json": true,
-		"src/a_b.json":                            true,
-		"src/a_b.json_1":                          true,
+		"src/a_b.json":   true,
+		"src/a_b.json_1": true,
 	}
 	if len(entries) != len(want) {
 		t.Fatalf("unexpected sanitized entries: %#v", entries)
@@ -487,6 +546,102 @@ func TestRetentionCleanupPreservesStateDirectoryAndExpiresOldRecords(t *testing.
 	}
 }
 
+func TestRetentionCleanupSkipsActiveTaskWorkspace(t *testing.T) {
+	tempDir := filepath.Join(t.TempDir(), "temp")
+	outputDir := filepath.Join(t.TempDir(), "output")
+	taskID := "33333333-3333-4333-8333-333333333333"
+	taskDir := filepath.Join(tempDir, taskID)
+	archive := filepath.Join(outputDir, taskID+".zip")
+	stateFile := filepath.Join(tempDir, "task-state", taskID+".json")
+	queueFile := filepath.Join(tempDir, "queue", "pending", "old-"+taskID+".working")
+	if err := os.MkdirAll(taskDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outputDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(stateFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(queueFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archive, []byte("zip"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateFile, []byte(`{"status":"partial"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(queueFile, []byte(`{"taskId":"`+taskID+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, path := range []string{taskDir, archive, stateFile, queueFile} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release, err := LockTaskWorkspace(context.Background(), tempDir, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupRetentionRoots(tempDir, outputDir, 24*time.Hour)
+	for _, path := range []string{taskDir, archive, stateFile, queueFile} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("active task path was removed: %s: %v", path, err)
+		}
+	}
+	release()
+	cleanupRetentionRoots(tempDir, outputDir, 24*time.Hour)
+	for _, path := range []string{taskDir, archive, stateFile, queueFile} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unlocked expired task path was not removed: %s: %v", path, err)
+		}
+	}
+}
+
+func TestRetentionCleanupProtectsNonCanonicalAndMalformedQueueJobs(t *testing.T) {
+	tempDir := filepath.Join(t.TempDir(), "temp")
+	outputDir := filepath.Join(t.TempDir(), "output")
+	taskID := "legacy-task"
+	queueDir := filepath.Join(tempDir, "queue", "pending")
+	if err := os.MkdirAll(queueDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	activeJob := filepath.Join(queueDir, "legacy.job")
+	malformedJob := filepath.Join(queueDir, "malformed.job")
+	if err := os.WriteFile(activeJob, []byte(`{"taskId":"legacy-task"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(malformedJob, []byte("not-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, path := range []string{activeJob, malformedJob} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release, err := LockTaskWorkspace(context.Background(), tempDir, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupRetentionRoots(tempDir, outputDir, 24*time.Hour)
+	for _, path := range []string{activeJob, malformedJob} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("queue job was removed while ownership was uncertain: %s: %v", path, err)
+		}
+	}
+	release()
+	cleanupRetentionRoots(tempDir, outputDir, 24*time.Hour)
+	if _, err := os.Stat(activeJob); !os.IsNotExist(err) {
+		t.Fatalf("unlocked non-canonical job was not removed: %v", err)
+	}
+	if _, err := os.Stat(malformedJob); err != nil {
+		t.Fatalf("malformed job must be deferred rather than deleted: %v", err)
+	}
+}
+
 func TestSaveDiagnosticSampleWritesPrivateFiles(t *testing.T) {
 	root := t.TempDir()
 	samplesDir := filepath.Join(root, "samples")
@@ -572,6 +727,74 @@ func TestRemoveGuideHTMLFilesDeletesHtmlOnly(t *testing.T) {
 	for _, keep := range []string{"pages/a/index.wxml", "pages/a/index.js", "sub/x.wxml"} {
 		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(keep))); err != nil {
 			t.Fatalf("non-html file removed: %s (%v)", keep, err)
+		}
+	}
+}
+
+func TestRetentionJanitorRemovesExpiredArtifactsAndSamplesOnly(t *testing.T) {
+	tempDir := t.TempDir()
+	outputDir := t.TempDir()
+	samplesDir := t.TempDir()
+	taskID := uuid.NewString()
+	freshID := uuid.NewString()
+	old := time.Now().Add(-2 * time.Hour)
+
+	for _, path := range []string{
+		filepath.Join(tempDir, taskID),
+		filepath.Join(tempDir, "queue", "old"),
+		filepath.Join(tempDir, "task-state"),
+		filepath.Join(samplesDir, taskID),
+	} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldZip := filepath.Join(outputDir, taskID+".zip")
+	if err := os.WriteFile(oldZip, []byte("zip"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(tempDir, "task-state", taskID+".json")
+	if err := os.WriteFile(stateFile, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	freshSample := filepath.Join(samplesDir, freshID)
+	if err := os.MkdirAll(freshSample, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		filepath.Join(tempDir, taskID),
+		filepath.Join(tempDir, "queue", "old"),
+		filepath.Join(tempDir, "task-state"),
+		stateFile,
+		oldZip,
+		filepath.Join(samplesDir, taskID),
+	} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	StartRetentionJanitorWithSamples(ctx, tempDir, outputDir, samplesDir, 1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, taskErr := os.Stat(filepath.Join(tempDir, taskID))
+		_, zipErr := os.Stat(oldZip)
+		_, sampleErr := os.Stat(filepath.Join(samplesDir, taskID))
+		if os.IsNotExist(taskErr) && os.IsNotExist(zipErr) && os.IsNotExist(sampleErr) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, removed := range []string{filepath.Join(tempDir, taskID), oldZip, filepath.Join(samplesDir, taskID), stateFile} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expired artifact was not removed: %s (%v)", removed, err)
+		}
+	}
+	for _, kept := range []string{filepath.Join(tempDir, "queue", "old"), filepath.Join(tempDir, "task-state"), freshSample} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("preserved path removed: %s (%v)", kept, err)
 		}
 	}
 }

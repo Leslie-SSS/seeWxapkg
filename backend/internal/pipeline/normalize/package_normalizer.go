@@ -11,11 +11,22 @@ import (
 	pkg "github.com/keepbuild/seewxapkg/internal/domain/pkg"
 )
 
+type rawFileIndex map[string]struct{}
+
+func makeRawFileIndex(files []string) rawFileIndex {
+	index := make(rawFileIndex, len(files))
+	for _, file := range files {
+		index[file] = struct{}{}
+	}
+	return index
+}
+
 func NormalizePackage(extractedDir string, profile *pkg.PackageProfile) (*pkg.NormalizedPackage, error) {
 	raw, err := collectRawArtifacts(extractedDir)
 	if err != nil {
 		return nil, err
 	}
+	fileIndex := makeRawFileIndex(raw.Files)
 
 	manifest, diagnostics, err := NormalizeManifest(raw)
 	if err != nil {
@@ -29,7 +40,7 @@ func NormalizePackage(extractedDir string, profile *pkg.PackageProfile) (*pkg.No
 	}
 
 	for _, page := range manifest.Pages {
-		normalized.Pages = append(normalized.Pages, buildPageIR(raw, page))
+		normalized.Pages = append(normalized.Pages, buildPageIR(raw, fileIndex, page))
 	}
 
 	for _, file := range raw.Files {
@@ -64,7 +75,7 @@ func NormalizePackage(extractedDir string, profile *pkg.PackageProfile) (*pkg.No
 		}
 	}
 
-	normalized.Components = inferComponents(raw, *manifest)
+	normalized.Components = inferComponents(raw, fileIndex, *manifest)
 
 	return normalized, nil
 }
@@ -77,8 +88,8 @@ func collectRawArtifacts(extractedDir string) (*RawArtifactSet, error) {
 		FileContents: map[string]string{},
 	}
 
-	if err := filepath.Walk(extractedDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	if err := filepath.WalkDir(extractedDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
 			return err
 		}
 
@@ -88,8 +99,10 @@ func collectRawArtifacts(extractedDir string) (*RawArtifactSet, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		raw.Files = append(raw.Files, rel)
+		var content []byte
 		if isNormalizedTextArtifact(rel) {
-			content, readErr := os.ReadFile(path)
+			var readErr error
+			content, readErr = os.ReadFile(path)
 			if readErr != nil {
 				return fmt.Errorf("read text artifact %s: %w", rel, readErr)
 			}
@@ -101,14 +114,14 @@ func collectRawArtifacts(extractedDir string) (*RawArtifactSet, error) {
 		switch rel {
 		case "app.json":
 			raw.AppJSONPath = path
-			appJSON, err := loadJSONFile(path)
+			appJSON, err := parseJSONFileContent(content)
 			if err != nil {
 				return fmt.Errorf("parse authoritative app.json: %w", err)
 			}
 			raw.AppJSON = appJSON
 		case "app-config.json":
 			raw.AppConfigPath = path
-			appConfig, err := loadJSONFile(path)
+			appConfig, err := parseJSONFileContent(content)
 			if err == nil {
 				raw.AppConfig = appConfig
 			}
@@ -128,7 +141,7 @@ func collectRawArtifacts(extractedDir string) (*RawArtifactSet, error) {
 			}
 		default:
 			if strings.HasSuffix(rel, ".json") {
-				pageJSON, err := loadJSONFile(path)
+				pageJSON, err := parseJSONFileContent(content)
 				if err == nil {
 					raw.PageJSON[rel] = pageJSON
 				}
@@ -152,7 +165,7 @@ func isNormalizedTextArtifact(path string) bool {
 	}
 }
 
-func buildPageIR(raw *RawArtifactSet, page string) pkg.PageIR {
+func buildPageIR(raw *RawArtifactSet, fileIndex rawFileIndex, page string) pkg.PageIR {
 	pageIR := pkg.PageIR{Path: page}
 	if config, ok := raw.PageJSON[page+".json"]; ok {
 		pageIR.Config = cloneMapDeep(config)
@@ -167,7 +180,7 @@ func buildPageIR(raw *RawArtifactSet, page string) pkg.PageIR {
 	}
 	for _, ext := range []string{".json", ".js", ".wxss", ".wxml"} {
 		path := page + ext
-		if !slices.Contains(raw.Files, path) {
+		if _, exists := fileIndex[path]; !exists {
 			continue
 		}
 		switch ext {
@@ -184,13 +197,13 @@ func buildPageIR(raw *RawArtifactSet, page string) pkg.PageIR {
 	if runtimeChunk, ok := raw.LazyChunkMap[page]; ok && runtimeChunk != "" {
 		pageIR.RuntimeChunk = runtimeChunk
 	}
-	if htmlPath := page + ".html"; slices.Contains(raw.Files, htmlPath) {
+	if htmlPath := page + ".html"; rawHasFile(raw.Files, fileIndex, htmlPath) {
 		pageIR.RuntimeHTML = htmlPath
 	}
 	return pageIR
 }
 
-func inferComponents(raw *RawArtifactSet, manifest pkg.ManifestIR) []pkg.ComponentIR {
+func inferComponents(raw *RawArtifactSet, fileIndex rawFileIndex, manifest pkg.ManifestIR) []pkg.ComponentIR {
 	componentPaths := make([]string, 0, len(manifest.UsingComponents))
 	for _, componentPath := range manifest.UsingComponents {
 		if resolved := resolveComponentPath("", componentPath); resolved != "" {
@@ -223,11 +236,19 @@ func inferComponents(raw *RawArtifactSet, manifest pkg.ManifestIR) []pkg.Compone
 			continue
 		}
 		seen[clean] = struct{}{}
-		if slices.Contains(raw.Files, clean+".wxml") || slices.Contains(raw.Files, clean+".js") {
+		if rawHasFile(raw.Files, fileIndex, clean+".wxml") || rawHasFile(raw.Files, fileIndex, clean+".js") {
 			components = append(components, pkg.ComponentIR{Path: clean})
 		}
 	}
 	return components
+}
+
+func rawHasFile(files []string, index rawFileIndex, path string) bool {
+	if index != nil {
+		_, exists := index[path]
+		return exists
+	}
+	return slices.Contains(files, path)
 }
 
 func resolveComponentPath(pagePath, reference string) string {

@@ -1,8 +1,10 @@
 package normalize
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -25,5 +27,26 @@ func TestCollectRawArtifactsDoesNotLoadBinaryAssets(t *testing.T) {
 	}
 	if _, loaded := raw.FileContents["app.json"]; !loaded {
 		t.Fatal("text artifact should be loaded")
+	}
+}
+
+func TestParseJSONFileContentMatchesJSONUnmarshal(t *testing.T) {
+	cases := [][]byte{
+		[]byte(`{"pages":["pages/home"],"window":{"title":"home"}}`),
+		[]byte(`{}`),
+		[]byte(`{"value":null,"number":1.25}`),
+		[]byte(`{"trailing":true} {}`),
+		[]byte(`[]`),
+	}
+	for _, input := range cases {
+		want := make(map[string]interface{})
+		wantErr := json.Unmarshal(input, &want)
+		got, gotErr := parseJSONFileContent(input)
+		if (gotErr != nil) != (wantErr != nil) {
+			t.Fatalf("input %q: parse error = %v, want %v", input, gotErr, wantErr)
+		}
+		if gotErr == nil && !reflect.DeepEqual(got, want) {
+			t.Fatalf("input %q: parsed = %#v, want %#v", input, got, want)
+		}
 	}
 }

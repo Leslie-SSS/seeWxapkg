@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"mime/multipart"
 	"os"
@@ -38,11 +39,12 @@ type StartCompileCommand struct {
 }
 
 type CompileService struct {
-	cfg        *config.Config
-	repo       task.Repository
-	broker     *events.Broker
-	queue      queue.JobQueue
-	nodeRunner *process.NodeRunner
+	cfg         *config.Config
+	repo        task.Repository
+	broker      *events.Broker
+	queue       queue.JobQueue
+	nodeRunner  *process.NodeRunner
+	removeInput func(storage.TaskDirs) error
 }
 
 func NewCompileService(cfg *config.Config, repo task.Repository, broker *events.Broker, jobQueue queue.JobQueue) *CompileService {
@@ -56,6 +58,7 @@ func NewCompileService(cfg *config.Config, repo task.Repository, broker *events.
 			Timeout:  time.Duration(cfg.NodeExecTimeoutSeconds) * time.Second,
 			MemoryMB: cfg.NodeExecMemoryMB,
 		},
+		removeInput: storage.DeleteTaskInput,
 	}
 }
 
@@ -191,6 +194,11 @@ func (s *CompileService) StartTask(ctx context.Context, cmd StartCompileCommand)
 }
 
 func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr error) {
+	unlock, err := storage.LockTaskWorkspace(ctx, s.cfg.TempDir, taskID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	var t *task.Task
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -222,7 +230,6 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 		}
 	}()
 
-	var err error
 	t, err = s.repo.Get(ctx, taskID)
 	if err != nil {
 		return err
@@ -239,16 +246,21 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 	if err != nil {
 		return s.markFailed(ctx, t, "task_dirs_failed", "创建任务目录失败", err)
 	}
+	if err := storage.ResetTaskWorkspace(dirs); err != nil {
+		return s.markFailed(ctx, t, "retry_workspace_failed", "清理上次未完成的处理结果失败", err)
+	}
+	if err := removeIfExists(filepath.Join(s.cfg.OutputDir, t.ID+".zip")); err != nil {
+		return s.markFailed(ctx, t, "retry_archive_failed", "清理上次未完成的下载文件失败", err)
+	}
 	if t.Status != task.TaskQueued {
-		if err := storage.ResetTaskWorkspace(dirs); err != nil {
-			return s.markFailed(ctx, t, "retry_workspace_failed", "清理上次未完成的处理结果失败", err)
-		}
-		if err := removeIfExists(filepath.Join(s.cfg.OutputDir, t.ID+".zip")); err != nil {
-			return s.markFailed(ctx, t, "retry_archive_failed", "清理上次未完成的下载文件失败", err)
-		}
+		retryFrom := t.Version()
 		resetTaskForRetry(t)
-		if err := s.repo.Update(ctx, t); err != nil {
+		updated, err := s.repo.Retry(ctx, retryFrom, t)
+		if err != nil {
 			return err
+		}
+		if !updated {
+			return fmt.Errorf("task %s changed before retry could be claimed", taskID)
 		}
 	}
 
@@ -263,15 +275,23 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 		return s.markFailed(ctx, t, "classify_failed", "包类型识别失败", err)
 	}
 	inputWasEncrypted := profile.IsEncrypted
+	profileSnapshot := t.Clone()
 	t.PackageProfile = profile
-	if err := s.repo.Update(ctx, t); err != nil {
-		return err
+	if err := s.persistTaskVersion(ctx, t, profileSnapshot.Version()); err != nil {
+		*t = *profileSnapshot
+		if errors.Is(err, errStageClaim) {
+			return err
+		}
+		return s.markFailed(ctx, t, "profile_persist_failed", "保存包类型识别结果失败", err)
 	}
 	appID, err := storage.ReadAppIDSecret(dirs)
 	if err != nil {
 		return s.markFailed(ctx, t, "app_id_read_failed", "读取解密凭据失败", err)
 	}
 	decryptedData, decryptErr := s.decrypt(ctx, t, data, appID)
+	if errors.Is(decryptErr, errStageClaim) {
+		return decryptErr
+	}
 	// With sample collection enabled, keep the package (decrypted bytes when
 	// available) and the one-shot AppID for offline analysis before the
 	// credential is destroyed. Best-effort: a storage failure must not change
@@ -343,7 +363,9 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 	artifactFiles = append(artifactFiles, decompileArtifacts...)
 
 	if t.RequestedOptions.Beautify {
-		s.beginStage(ctx, t, task.TaskFormatting, 84, "正在执行语义安全的最终格式化...")
+		if err := s.beginFormattingStage(ctx, t); err != nil {
+			return err
+		}
 		formatResult, err := legacyservice.FormatSourceTree(dirs.SourceDir)
 		if err != nil {
 			return s.markFailed(ctx, t, "format_failed", "最终格式化阶段失败", err)
@@ -377,14 +399,16 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 			}
 			formatDiagnostics = append(formatDiagnostics, pkg.Warn("format.files.warning", warningText, "formatting", fileResult.Path))
 		}
-		s.finishStage(ctx, t, string(task.TaskFormatting), formatResult.Success, formatResult.Partial, "最终格式化阶段完成", map[string]interface{}{
+		if err := s.finishStage(ctx, t, string(task.TaskFormatting), formatResult.Success, formatResult.Partial, "最终格式化阶段完成", map[string]interface{}{
 			"engine":    "safe-format",
 			"formatted": formatResult.Formatted,
 			"unchanged": formatResult.Unchanged,
 			"skipped":   formatResult.Skipped,
 			"failed":    formatResult.Failed,
 			"report":    "format-report.json",
-		}, formatDiagnostics)
+		}, formatDiagnostics); err != nil {
+			return err
+		}
 		decompilePartial = decompilePartial || formatResult.Partial
 	}
 
@@ -423,8 +447,20 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 	return s.finalizeTask(ctx, t, status, code, message, nil)
 }
 
+func (s *CompileService) beginFormattingStage(ctx context.Context, t *task.Task) error {
+	if err := s.beginStage(ctx, t, task.TaskFormatting, 84, "正在执行语义安全的最终格式化..."); err != nil {
+		if errors.Is(err, errStageClaim) {
+			return err
+		}
+		return s.markFailed(ctx, t, "format_stage_claim_failed", "启动格式化阶段失败", err)
+	}
+	return nil
+}
+
 func (s *CompileService) classify(ctx context.Context, t *task.Task, data []byte, extractedDir string) (*pkg.PackageProfile, error) {
-	s.beginStage(ctx, t, task.TaskClassifying, 5, "正在识别包类型与版本特征...")
+	if err := s.beginStage(ctx, t, task.TaskClassifying, 5, "正在识别包类型与版本特征..."); err != nil {
+		return nil, err
+	}
 	profile, err := classifier.DetectPackageProfile(data, extractedDir)
 	if err != nil {
 		return nil, err
@@ -433,17 +469,21 @@ func (s *CompileService) classify(ctx context.Context, t *task.Task, data []byte
 	stageDiagnostics := []pkg.Diagnostic{
 		pkg.Info("classifier.variant", "已识别包变体: "+profile.SuspectedVariant, "classifying", extractedDir),
 	}
-	s.finishStage(ctx, t, string(task.TaskClassifying), true, false, "包类型识别完成", map[string]interface{}{
+	if err := s.finishStage(ctx, t, string(task.TaskClassifying), true, false, "包类型识别完成", map[string]interface{}{
 		"variant":          profile.SuspectedVariant,
 		"isEncrypted":      profile.IsEncrypted,
 		"indexFileCount":   profile.IndexFileCount,
 		"supportsRecovery": profile.SupportsNativeRecovery(),
-	}, stageDiagnostics)
+	}, stageDiagnostics); err != nil {
+		return nil, err
+	}
 	return profile, nil
 }
 
 func (s *CompileService) decrypt(ctx context.Context, t *task.Task, data []byte, appID string) ([]byte, error) {
-	s.beginStage(ctx, t, task.TaskDecrypting, 15, "正在解密或校验 wxapkg 数据...")
+	if err := s.beginStage(ctx, t, task.TaskDecrypting, 15, "正在解密或校验 wxapkg 数据..."); err != nil {
+		return nil, err
+	}
 	decrypted, err := dec.DecryptWxapkg(data, appID)
 	if err != nil {
 		return nil, err
@@ -454,14 +494,18 @@ func (s *CompileService) decrypt(ctx context.Context, t *task.Task, data []byte,
 	if mode == dec.EncryptionEncrypted {
 		message = "解密完成"
 	}
-	s.finishStage(ctx, t, string(task.TaskDecrypting), true, false, message, map[string]interface{}{
+	if err := s.finishStage(ctx, t, string(task.TaskDecrypting), true, false, message, map[string]interface{}{
 		"mode": string(mode),
-	}, nil)
+	}, nil); err != nil {
+		return nil, err
+	}
 	return decrypted, nil
 }
 
 func (s *CompileService) unpack(ctx context.Context, t *task.Task, data []byte, outputDir string) (*legacyservice.UnpackResult, error) {
-	s.beginStage(ctx, t, task.TaskUnpacking, 32, "正在解包 wxapkg...")
+	if err := s.beginStage(ctx, t, task.TaskUnpacking, 32, "正在解包 wxapkg..."); err != nil {
+		return nil, err
+	}
 	// Extraction must remain byte-for-byte faithful. Formatting is a final,
 	// explicitly reported stage after all recovery engines have completed.
 	result, err := legacyservice.UnpackWxapkg(data, outputDir, false)
@@ -469,39 +513,49 @@ func (s *CompileService) unpack(ctx context.Context, t *task.Task, data []byte, 
 		return nil, err
 	}
 
-	s.finishStage(ctx, t, string(task.TaskUnpacking), true, false, "基础解包完成", map[string]interface{}{
+	if err := s.finishStage(ctx, t, string(task.TaskUnpacking), true, false, "基础解包完成", map[string]interface{}{
 		"fileCount": result.FileCount,
-	}, nil)
+	}, nil); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
 func (s *CompileService) normalize(ctx context.Context, t *task.Task, extractedDir string, profile *pkg.PackageProfile) (*pkg.NormalizedPackage, error) {
-	s.beginStage(ctx, t, task.TaskNormalizing, 48, "正在将包结构统一转换为中间表示...")
+	if err := s.beginStage(ctx, t, task.TaskNormalizing, 48, "正在将包结构统一转换为中间表示..."); err != nil {
+		return nil, err
+	}
 	normalized, err := normalize.NormalizePackage(extractedDir, profile)
 	if err != nil {
 		return nil, err
 	}
 
-	s.finishStage(ctx, t, string(task.TaskNormalizing), true, false, "结构规范化完成", map[string]interface{}{
+	if err := s.finishStage(ctx, t, string(task.TaskNormalizing), true, false, "结构规范化完成", map[string]interface{}{
 		"pages":       len(normalized.Manifest.Pages),
 		"scripts":     len(normalized.Scripts),
 		"styles":      len(normalized.Styles),
 		"templates":   len(normalized.Templates),
 		"diagnostics": len(normalized.Diagnostics),
-	}, normalized.Diagnostics)
+	}, normalized.Diagnostics); err != nil {
+		return nil, err
+	}
 	return normalized, nil
 }
 
 func (s *CompileService) recoverManifest(ctx context.Context, t *task.Task, normalized *pkg.NormalizedPackage, sourceDir, reportsDir string) (*recovery.ManifestRecoveryResult, error) {
-	s.beginStage(ctx, t, task.TaskRecoveringManifest, 58, "正在恢复规范化 manifest...")
+	if err := s.beginStage(ctx, t, task.TaskRecoveringManifest, 58, "正在恢复规范化 manifest..."); err != nil {
+		return nil, err
+	}
 	result, err := recovery.RecoverManifest(normalized, sourceDir, reportsDir)
 	if err != nil {
 		return nil, err
 	}
-	s.finishStage(ctx, t, string(task.TaskRecoveringManifest), result.Success, false, "manifest 恢复完成", map[string]interface{}{
+	if err := s.finishStage(ctx, t, string(task.TaskRecoveringManifest), result.Success, false, "manifest 恢复完成", map[string]interface{}{
 		"pageCount": result.PageCount,
 		"sources":   result.Sources,
-	}, result.Diagnostics)
+	}, result.Diagnostics); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -516,90 +570,114 @@ func (s *CompileService) recoverDecompile(ctx context.Context, t *task.Task, nor
 	needsFallback := false
 	usedInferredOutput := false
 
-	s.beginStage(ctx, t, task.TaskRecoveringJS, 66, "正在执行深度恢复引擎...")
+	if err := s.beginStage(ctx, t, task.TaskRecoveringJS, 66, "正在执行深度恢复引擎..."); err != nil {
+		return nil, false, false, err
+	}
 	if s.cfg.NativeRecoverEnabled {
 		jsResult, err := recovery.RecoverJS(normalized, dirs.SourceDir, dirs.ReportsDir)
 		if err != nil {
 			return nil, false, false, err
 		}
 		artifactFiles = append(artifactFiles, toArtifactFiles(jsResult.Files)...)
-		s.finishStage(ctx, t, string(task.TaskRecoveringJS), jsResult.Success, jsResult.Partial, chooseRecoveryMessage("JS", jsResult.Success), map[string]interface{}{
+		if err := s.finishStage(ctx, t, string(task.TaskRecoveringJS), jsResult.Success, jsResult.Partial, chooseRecoveryMessage("JS", jsResult.Success), map[string]interface{}{
 			"recovered":       jsResult.Recovered,
 			"generated":       jsResult.Generated,
 			"native":          jsResult.Native,
 			"report":          filepath.Base(jsResult.ReportPath),
 			"engine":          "native",
 			"sourceBreakdown": countRecoveredSources(jsResult.Files),
-		}, jsResult.Diagnostics)
+		}, jsResult.Diagnostics); err != nil {
+			return nil, false, false, err
+		}
 		needsFallback = needsFallback || jsResult.Partial || !jsResult.Success
 		usedInferredOutput = usedInferredOutput || jsResult.Generated > 0
 	} else {
 		needsFallback = true
-		s.finishStage(ctx, t, string(task.TaskRecoveringJS), false, true, "原生 JS 恢复已禁用", nil, []pkg.Diagnostic{
+		if err := s.finishStage(ctx, t, string(task.TaskRecoveringJS), false, true, "原生 JS 恢复已禁用", nil, []pkg.Diagnostic{
 			pkg.Warn("recover.js.disabled", "原生 JS 恢复被配置禁用", "recovering_js", dirs.SourceDir),
-		})
+		}); err != nil {
+			return nil, false, false, err
+		}
 	}
 
-	s.beginStage(ctx, t, task.TaskRecoveringWXML, 72, "正在校准 WXML 恢复结果...")
+	if err := s.beginStage(ctx, t, task.TaskRecoveringWXML, 72, "正在校准 WXML 恢复结果..."); err != nil {
+		return nil, false, false, err
+	}
 	if s.cfg.NativeRecoverEnabled {
 		wxmlResult, err := recovery.RecoverWXML(normalized, dirs.SourceDir, dirs.ReportsDir)
 		if err != nil {
 			return nil, false, false, err
 		}
 		artifactFiles = append(artifactFiles, toArtifactFiles(wxmlResult.Files)...)
-		s.finishStage(ctx, t, string(task.TaskRecoveringWXML), wxmlResult.Success, wxmlResult.Partial, chooseRecoveryMessage("WXML", wxmlResult.Success), map[string]interface{}{
+		if err := s.finishStage(ctx, t, string(task.TaskRecoveringWXML), wxmlResult.Success, wxmlResult.Partial, chooseRecoveryMessage("WXML", wxmlResult.Success), map[string]interface{}{
 			"recovered":       wxmlResult.Recovered,
 			"generated":       wxmlResult.Generated,
 			"native":          wxmlResult.Native,
 			"report":          filepath.Base(wxmlResult.ReportPath),
 			"engine":          "native",
 			"sourceBreakdown": countRecoveredSources(wxmlResult.Files),
-		}, wxmlResult.Diagnostics)
+		}, wxmlResult.Diagnostics); err != nil {
+			return nil, false, false, err
+		}
 		needsFallback = needsFallback || wxmlResult.Partial || !wxmlResult.Success
 		usedInferredOutput = usedInferredOutput || wxmlResult.Generated > 0
 	} else {
 		needsFallback = true
-		s.finishStage(ctx, t, string(task.TaskRecoveringWXML), false, true, "原生 WXML 恢复已禁用", nil, []pkg.Diagnostic{
+		if err := s.finishStage(ctx, t, string(task.TaskRecoveringWXML), false, true, "原生 WXML 恢复已禁用", nil, []pkg.Diagnostic{
 			pkg.Warn("recover.wxml.disabled", "原生 WXML 恢复被配置禁用", "recovering_wxml", dirs.SourceDir),
-		})
+		}); err != nil {
+			return nil, false, false, err
+		}
 	}
 
-	s.beginStage(ctx, t, task.TaskRecoveringWXSS, 78, "正在校准 WXSS 恢复结果...")
+	if err := s.beginStage(ctx, t, task.TaskRecoveringWXSS, 78, "正在校准 WXSS 恢复结果..."); err != nil {
+		return nil, false, false, err
+	}
 	if s.cfg.NativeRecoverEnabled {
 		wxssResult, err := recovery.RecoverWXSS(normalized, dirs.SourceDir, dirs.ReportsDir)
 		if err != nil {
 			return nil, false, false, err
 		}
 		artifactFiles = append(artifactFiles, toArtifactFiles(wxssResult.Files)...)
-		s.finishStage(ctx, t, string(task.TaskRecoveringWXSS), wxssResult.Success, wxssResult.Partial, chooseRecoveryMessage("WXSS", wxssResult.Success), map[string]interface{}{
+		if err := s.finishStage(ctx, t, string(task.TaskRecoveringWXSS), wxssResult.Success, wxssResult.Partial, chooseRecoveryMessage("WXSS", wxssResult.Success), map[string]interface{}{
 			"recovered":       wxssResult.Recovered,
 			"generated":       wxssResult.Generated,
 			"native":          wxssResult.Native,
 			"report":          filepath.Base(wxssResult.ReportPath),
 			"engine":          "native",
 			"sourceBreakdown": countRecoveredSources(wxssResult.Files),
-		}, wxssResult.Diagnostics)
+		}, wxssResult.Diagnostics); err != nil {
+			return nil, false, false, err
+		}
 		needsFallback = needsFallback || wxssResult.Partial || !wxssResult.Success
 		usedInferredOutput = usedInferredOutput || wxssResult.Generated > 0
 	} else {
 		needsFallback = true
-		s.finishStage(ctx, t, string(task.TaskRecoveringWXSS), false, true, "原生 WXSS 恢复已禁用", nil, []pkg.Diagnostic{
+		if err := s.finishStage(ctx, t, string(task.TaskRecoveringWXSS), false, true, "原生 WXSS 恢复已禁用", nil, []pkg.Diagnostic{
 			pkg.Warn("recover.wxss.disabled", "原生 WXSS 恢复被配置禁用", "recovering_wxss", dirs.SourceDir),
-		})
+		}); err != nil {
+			return nil, false, false, err
+		}
 	}
 
 	if needsFallback && normalized.Profile.IsSubPackage {
 		decompilePartial = true
-		s.beginStage(ctx, t, task.TaskFallbackRecovering, 82, "检测到独立分包，正在保留可验证的基础产物...")
+		if err := s.beginStage(ctx, t, task.TaskFallbackRecovering, 82, "检测到独立分包，正在保留可验证的基础产物..."); err != nil {
+			return nil, false, false, err
+		}
 		diagnostics := []pkg.Diagnostic{
 			pkg.Warn("recover.fallback.subpackage_requires_main", "独立分包缺少主包运行时，已跳过不可靠的 fallback；请与主包一并恢复", "fallback_recovering", dirs.SourceDir),
 		}
-		s.finishStage(ctx, t, string(task.TaskFallbackRecovering), false, true, "独立分包无法在缺少主包时可靠拆分", map[string]interface{}{
+		if err := s.finishStage(ctx, t, string(task.TaskFallbackRecovering), false, true, "独立分包无法在缺少主包时可靠拆分", map[string]interface{}{
 			"used":   false,
 			"engine": "subpackage-guard",
-		}, diagnostics)
+		}, diagnostics); err != nil {
+			return nil, false, false, err
+		}
 	} else if needsFallback && s.cfg.FallbackRecoverEnabled {
-		s.beginStage(ctx, t, task.TaskFallbackRecovering, 82, "主轨恢复不完整，正在执行 fallback 引擎...")
+		if err := s.beginStage(ctx, t, task.TaskFallbackRecovering, 82, "主轨恢复不完整，正在执行 fallback 引擎..."); err != nil {
+			return nil, false, false, err
+		}
 		fallbackDir := filepath.Join(dirs.RootDir, "fallback")
 		if err := os.MkdirAll(fallbackDir, 0700); err != nil {
 			return nil, false, false, err
@@ -632,14 +710,16 @@ func (s *CompileService) recoverDecompile(ctx context.Context, t *task.Task, nor
 			}
 			artifactFiles = append(artifactFiles, toArtifactFiles(fallbackResult.Files)...)
 		}
-		s.finishStage(ctx, t, string(task.TaskFallbackRecovering), fallbackResult.Success && !fallbackResult.Partial, fallbackResult.Partial || !fallbackResult.Success, "fallback 恢复阶段结束", map[string]interface{}{
+		if err := s.finishStage(ctx, t, string(task.TaskFallbackRecovering), fallbackResult.Success && !fallbackResult.Partial, fallbackResult.Partial || !fallbackResult.Success, "fallback 恢复阶段结束", map[string]interface{}{
 			"used":            fallbackResult.Success,
 			"fallback":        "wxappUnpacker",
 			"engine":          "fallback",
 			"status":          fallbackResult.Status,
 			"partial":         fallbackResult.Partial,
 			"sourceBreakdown": countRecoveredSources(fallbackResult.Files),
-		}, fallbackResult.Diagnostics)
+		}, fallbackResult.Diagnostics); err != nil {
+			return nil, false, false, err
+		}
 		if err := os.RemoveAll(fallbackDir); err != nil {
 			return nil, false, false, fmt.Errorf("remove fallback workspace: %w", err)
 		}
@@ -654,7 +734,9 @@ func (s *CompileService) recoverDecompile(ctx context.Context, t *task.Task, nor
 }
 
 func (s *CompileService) verify(ctx context.Context, t *task.Task, normalized *pkg.NormalizedPackage, sourceDir string) (*verify.ManifestVerifyResult, *verify.ArtifactVerifyResult, error) {
-	s.beginStage(ctx, t, task.TaskVerifying, 86, "正在验证恢复结果完整性...")
+	if err := s.beginStage(ctx, t, task.TaskVerifying, 86, "正在验证恢复结果完整性..."); err != nil {
+		return nil, nil, err
+	}
 	if !s.cfg.VerificationEnabled {
 		manifestResult := &verify.ManifestVerifyResult{
 			Success:   true,
@@ -674,9 +756,11 @@ func (s *CompileService) verify(ctx context.Context, t *task.Task, normalized *p
 		}
 		diagnostics := append([]pkg.Diagnostic(nil), manifestResult.Diagnostics...)
 		diagnostics = append(diagnostics, artifactResult.Diagnostics...)
-		s.finishStage(ctx, t, string(task.TaskVerifying), false, true, "验证阶段已跳过", map[string]interface{}{
+		if err := s.finishStage(ctx, t, string(task.TaskVerifying), false, true, "验证阶段已跳过", map[string]interface{}{
 			"engine": "disabled",
-		}, diagnostics)
+		}, diagnostics); err != nil {
+			return nil, nil, err
+		}
 		return manifestResult, artifactResult, nil
 	}
 	manifestResult, err := verify.VerifyManifest(normalized, sourceDir)
@@ -691,7 +775,7 @@ func (s *CompileService) verify(ctx context.Context, t *task.Task, normalized *p
 	diagnostics := append([]pkg.Diagnostic(nil), manifestResult.Diagnostics...)
 	diagnostics = append(diagnostics, artifactResult.Diagnostics...)
 	verificationPassed := manifestResult.Success && artifactResult.Success
-	s.finishStage(ctx, t, string(task.TaskVerifying), verificationPassed, !verificationPassed, "恢复结果验证完成", map[string]interface{}{
+	if err := s.finishStage(ctx, t, string(task.TaskVerifying), verificationPassed, !verificationPassed, "恢复结果验证完成", map[string]interface{}{
 		"missingPages":                len(manifestResult.MissingPages),
 		"invalidTabBarPages":          len(manifestResult.InvalidTabBarPages),
 		"pageTriplets":                artifactResult.PageTriplets,
@@ -709,12 +793,16 @@ func (s *CompileService) verify(ctx context.Context, t *task.Task, normalized *p
 		"wxmlDynamicEventBindings":    artifactResult.WXMLDynamicEventBindings,
 		"artifactPassed":              artifactResult.Success,
 		"engine":                      "static-verifier",
-	}, diagnostics)
+	}, diagnostics); err != nil {
+		return nil, nil, err
+	}
 	return manifestResult, artifactResult, nil
 }
 
 func (s *CompileService) packageResult(ctx context.Context, t *task.Task, dirs storage.TaskDirs) error {
-	s.beginStage(ctx, t, task.TaskPackaging, 94, "正在打包恢复结果...")
+	if err := s.beginStage(ctx, t, task.TaskPackaging, 94, "正在打包恢复结果..."); err != nil {
+		return err
+	}
 	zipPath := filepath.Join(s.cfg.OutputDir, t.ID+".zip")
 	archiveEntries, err := storage.ZipDirWithPrefixEntries(dirs.SourceDir, zipPath, "src")
 	if err != nil {
@@ -732,14 +820,13 @@ func (s *CompileService) packageResult(ctx context.Context, t *task.Task, dirs s
 		return err
 	}
 
-	s.finishStage(ctx, t, string(task.TaskPackaging), true, false, "结果已打包", map[string]interface{}{
+	return s.finishStage(ctx, t, string(task.TaskPackaging), true, false, "结果已打包", map[string]interface{}{
 		"archiveFile":   filepath.Base(zipPath),
 		"archiveSize":   archiveInfo.Size(),
 		"downloadReady": true,
 		"zipManifest":   "report?name=zip-manifest",
 		"archiveRoot":   "src/",
 	}, nil)
-	return nil
 }
 
 func (s *CompileService) buildArtifactSummary(t *task.Task, dirs storage.TaskDirs, reportPath, diagnosticsPath string, artifactFiles []task.ArtifactFile) *task.ArtifactSummary {
@@ -760,6 +847,9 @@ func (s *CompileService) buildArtifactSummary(t *task.Task, dirs storage.TaskDir
 }
 
 func (s *CompileService) markFailed(ctx context.Context, t *task.Task, code, msg string, cause error) error {
+	if errors.Is(cause, errStageClaim) {
+		return cause
+	}
 	return s.finalizeTask(ctx, t, task.TaskFailed, code, msg, cause)
 }
 
@@ -792,43 +882,55 @@ func (s *CompileService) discardDiagnosticSample(t *task.Task) {
 }
 
 func (s *CompileService) finalizeTask(ctx context.Context, t *task.Task, status task.TaskStatus, code, msg string, cause error) error {
+	expectedVersion := t.Version()
+	claimCtx, cancelClaim := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelClaim()
 	msg = report.SanitizeText(msg)
-	now := time.Now()
-	dirs, dirsErr := storage.EnsureTaskDirs(s.cfg.TempDir, t.ID)
-	if dirsErr == nil {
-		dirsErr = storage.DeleteAppIDSecret(dirs)
-	}
-	if dirsErr != nil {
-		status = task.TaskFailed
-		code = "app_id_cleanup_failed"
-		msg = "清理解密凭据失败，任务已安全终止"
-		cause = errors.Join(cause, dirsErr)
-	}
-	applyTerminalState(t, status, code, msg, cause, now)
-	if status == task.TaskCompleted {
-		// Sample collection is for failed/partial inputs only.
-		s.discardDiagnosticSample(t)
-	}
-	if err := s.syncTaskReports(t); err != nil {
-		return err
-	}
-	if err := s.repo.Update(ctx, t); err != nil {
-		return err
-	}
-	if dirsErr == nil {
-		if inputCleanupErr := storage.DeleteTaskInput(dirs); inputCleanupErr != nil {
-			status = task.TaskFailed
-			code = "input_cleanup_failed"
-			msg = "清理原始上传文件失败，任务已安全终止"
-			cause = errors.Join(cause, inputCleanupErr)
-			applyTerminalState(t, status, code, msg, cause, time.Now())
-			if err := s.syncTaskReports(t); err != nil {
-				return err
-			}
-			if err := s.repo.Update(ctx, t); err != nil {
-				return err
-			}
+	terminalStatus, terminalCode, terminalMessage, terminalCause := status, code, msg, cause
+	prepared := t.Clone()
+	var candidate *task.Task
+	updated, err := s.repo.UpdateWithVersion(claimCtx, t.ID, expectedVersion, func(current *task.Task) error {
+		candidate = current
+		*candidate = *prepared.Clone()
+		applyTerminalState(candidate, terminalStatus, terminalCode, terminalMessage, terminalCause, time.Now())
+		if err := s.syncTaskReports(candidate); err != nil {
+			return err
 		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !updated {
+		return fmt.Errorf("task %s changed before terminal finalization", t.ID)
+	}
+	*t = *candidate
+	status, code, msg, cause = terminalStatus, terminalCode, terminalMessage, terminalCause
+	dirs, cleanupErr := storage.EnsureTaskDirs(s.cfg.TempDir, t.ID)
+	if cleanupErr == nil {
+		cleanupErr = s.removeInput(dirs)
+	}
+	if cleanupErr != nil {
+		status = task.TaskFailed
+		code = "input_cleanup_failed"
+		msg = "清理原始上传文件失败，任务已安全终止"
+		cause = errors.Join(cause, cleanupErr)
+		failed := t.Clone()
+		applyTerminalState(failed, status, code, msg, cause, time.Now())
+		updated, err := s.repo.UpdateTerminalIfVersion(claimCtx, t.Version(), failed)
+		if err != nil {
+			return errors.Join(fmt.Errorf("clean task input after finalization: %w", cleanupErr), err)
+		}
+		if !updated {
+			return fmt.Errorf("task %s changed before cleanup failure could be recorded: %w", t.ID, cleanupErr)
+		}
+		*t = *failed
+		if err := s.syncTaskReports(t); err != nil {
+			log.Printf("[Task] update cleanup failure reports failed (%T)", err)
+		}
+	}
+	if status == task.TaskCompleted {
+		s.discardDiagnosticSample(t)
 	}
 
 	event := task.TaskEvent{
@@ -934,30 +1036,42 @@ func removeIfExists(path string) error {
 	return err
 }
 
-func (s *CompileService) beginStage(ctx context.Context, t *task.Task, status task.TaskStatus, percent int, msg string) bool {
-	if status.IsTerminal() {
+var errStageClaim = errors.New("task stage claim failed")
+
+func (s *CompileService) beginStage(ctx context.Context, t *task.Task, status task.TaskStatus, percent int, msg string) error {
+	if t.Status.IsTerminal() || status.IsTerminal() {
 		// Starting a terminal status as a stage would publish a terminal event
-		// before finalization and close the broker stream prematurely.
-		log.Printf("[Task] refused terminal status as stage start: %s", status)
-		return false
+		// before finalization, or regress an already-finalized task and publish
+		// progress after the terminal event.
+		log.Printf("[Task] refused stage transition from %s to %s", t.Status, status)
+		return errStageClaim
 	}
-	t.Status = status
-	t.Progress = percent
-	t.CurrentStage = string(status)
-	t.CurrentMessage = msg
+	previousVersion := t.Version()
+	candidate := t.Clone()
+	candidate.Status = status
+	candidate.Progress = percent
+	candidate.CurrentStage = string(status)
+	candidate.CurrentMessage = msg
 	startedAt := time.Now()
-	if t.StageStartedAt == nil {
-		t.StageStartedAt = make(map[string]time.Time)
+	if candidate.StageStartedAt == nil {
+		candidate.StageStartedAt = make(map[string]time.Time)
 	}
-	if t.StageAttempts == nil {
-		t.StageAttempts = make(map[string]int)
+	if candidate.StageAttempts == nil {
+		candidate.StageAttempts = make(map[string]int)
 	}
-	t.StageStartedAt[string(status)] = startedAt
-	t.StageAttempts[string(status)]++
-	t.UpdatedAt = startedAt
-	if err := s.repo.Update(ctx, t); err != nil {
-		log.Printf("[Task] persist stage start %s failed (%T)", status, err)
+	candidate.StageStartedAt[string(status)] = startedAt
+	candidate.StageAttempts[string(status)]++
+	candidate.UpdatedAt = startedAt
+	updated, err := s.repo.UpdateIfVersion(ctx, previousVersion, candidate)
+	if err != nil {
+		log.Printf("[Task] failed to persist stage transition %s -> %s (%T)", previousVersion.Status, status, err)
+		return err
 	}
+	if !updated {
+		log.Printf("[Task] refused stale stage transition %s -> %s", previousVersion.Status, status)
+		return errStageClaim
+	}
+	*t = *candidate
 	s.publish(t, task.TaskEvent{
 		Type:    status.EventType(),
 		Stage:   string(status),
@@ -966,10 +1080,11 @@ func (s *CompileService) beginStage(ctx context.Context, t *task.Task, status ta
 		Message: msg,
 		TaskID:  t.ID,
 	})
-	return true
+	return nil
 }
 
-func (s *CompileService) finishStage(ctx context.Context, t *task.Task, stage string, success, partial bool, msg string, metrics map[string]interface{}, diagnostics []pkg.Diagnostic) {
+func (s *CompileService) finishStage(ctx context.Context, t *task.Task, stage string, success, partial bool, msg string, metrics map[string]interface{}, diagnostics []pkg.Diagnostic) error {
+	stageSnapshot := t.Clone()
 	startedAt := time.Now()
 	if t.StageStartedAt != nil {
 		if ts, ok := t.StageStartedAt[stage]; ok && !ts.IsZero() {
@@ -998,9 +1113,26 @@ func (s *CompileService) finishStage(ctx context.Context, t *task.Task, stage st
 	})
 	t.Diagnostics = append(t.Diagnostics, diagnostics...)
 	t.UpdatedAt = finishedAt
-	if err := s.repo.Update(ctx, t); err != nil {
+	if err := s.persistTaskVersion(ctx, t, stageSnapshot.Version()); err != nil {
 		log.Printf("[Task] persist stage result %s failed (%T)", stage, err)
+		if errors.Is(err, errStageClaim) {
+			return err
+		}
+		*t = *stageSnapshot
+		return err
 	}
+	return nil
+}
+
+func (s *CompileService) persistTaskVersion(ctx context.Context, candidate *task.Task, expected task.TaskVersion) error {
+	updated, err := s.repo.UpdateIfVersion(ctx, expected, candidate)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		return errStageClaim
+	}
+	return nil
 }
 
 func (s *CompileService) publish(t *task.Task, event task.TaskEvent) {
@@ -1019,8 +1151,8 @@ func collectArtifactFiles(sourceDir string, known []task.ArtifactFile) []task.Ar
 		}
 	}
 	var files []task.ArtifactFile
-	_ = filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	_ = filepath.WalkDir(sourceDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
 			return nil
 		}
 		rel, err := filepath.Rel(sourceDir, path)
@@ -1044,8 +1176,8 @@ func collectArtifactFiles(sourceDir string, known []task.ArtifactFile) []task.Ar
 
 func hasExtFiles(root, ext string) bool {
 	found := false
-	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
 			return nil
 		}
 		if strings.EqualFold(filepath.Ext(path), ext) {
@@ -1233,14 +1365,17 @@ func (s *CompileService) refreshArtifactSummary(t *task.Task) {
 }
 
 func (s *CompileService) syncTaskReports(t *task.Task) error {
-	dirs, err := storage.EnsureTaskDirs(s.cfg.TempDir, t.ID)
-	if err != nil {
+	if t == nil || t.ID == "" {
+		return fmt.Errorf("task is nil or has no id")
+	}
+	reportsDir := filepath.Join(s.cfg.TempDir, t.ID, "result", "reports")
+	if err := os.MkdirAll(reportsDir, 0700); err != nil {
 		return err
 	}
-	reportPath := filepath.Join(dirs.ReportsDir, "recovery-report.json")
-	diagnosticsPath := filepath.Join(dirs.ReportsDir, "diagnostics.json")
-	packageProfilePath := filepath.Join(dirs.ReportsDir, "package-profile.json")
-	artifactsPath := filepath.Join(dirs.ReportsDir, "artifacts.json")
+	reportPath := filepath.Join(reportsDir, "recovery-report.json")
+	diagnosticsPath := filepath.Join(reportsDir, "diagnostics.json")
+	packageProfilePath := filepath.Join(reportsDir, "package-profile.json")
+	artifactsPath := filepath.Join(reportsDir, "artifacts.json")
 
 	if t.PackageProfile != nil {
 		if s.cfg.ReportEnabled {

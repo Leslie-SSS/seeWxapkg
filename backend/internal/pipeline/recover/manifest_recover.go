@@ -122,8 +122,11 @@ func writeRecoveredPageConfigs(pages []pkg.PageIR, sourceDir string) error {
 		if rel == "" {
 			rel = page.Path + ".json"
 		}
-		target, ok := safeOutputPath(sourceDir, rel)
-		if !ok {
+		if rel == "" || filepath.IsAbs(rel) {
+			continue
+		}
+		target, err := storage.SafePackageOutputPath(sourceDir, rel)
+		if err != nil {
 			continue
 		}
 		if _, err := os.Stat(target); err == nil {
@@ -140,18 +143,6 @@ func writeRecoveredPageConfigs(pages []pkg.PageIR, sourceDir string) error {
 		}
 	}
 	return nil
-}
-
-func safeOutputPath(root, rel string) (string, bool) {
-	if rel == "" || filepath.IsAbs(rel) {
-		return "", false
-	}
-	target := filepath.Join(root, filepath.FromSlash(rel))
-	relative, err := filepath.Rel(root, target)
-	if err != nil || relative == ".." || len(relative) >= 3 && relative[:3] == ".."+string(filepath.Separator) {
-		return "", false
-	}
-	return target, true
 }
 
 func cloneJSONObject(input map[string]interface{}) map[string]interface{} {

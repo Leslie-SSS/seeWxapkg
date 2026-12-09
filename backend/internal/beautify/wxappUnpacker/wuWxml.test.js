@@ -1,9 +1,9 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const {parseScript, staticEvaluate} = require('./wuStatic.js');
+const {parseScript, staticEvaluate, walk} = require('./wuStatic.js');
 const {_internals} = require('./wuWxml.js');
 
-const {collectTopLevelFunctions, evaluateRegistryNode, extractWxmlRegistries, stripLeadingBraceStatement} = _internals;
+const {collectTopLevelFunctions, cutRequireBootstrap, evaluateRegistryNode, extractWxmlRegistries, stripLeadingBraceStatement} = _internals;
 
 // A WeChat 4.x-style page-frame bundle: wxs modules are bare top-level
 // function declarations (np_%d) referenced by name from the nnm require-map
@@ -103,6 +103,50 @@ test('non-assignment expression statements between registry entries are tolerate
     assert.ok(registries.e_['pages/index/index.wxml'].f, 'registry must survive interleaved calls');
 });
 
+test('generated non-assignment statements preserve registry output without execution', () => {
+    const expressions = [
+        'bootstrapCall()',
+        'void 0',
+        '1 + 2',
+        'globalThis.__wxmlStatementProbe++',
+        '(() => { globalThis.__wxmlStatementProbe += 10 })()',
+        '"renderer bootstrap"',
+        'new Date()'
+    ];
+    const baseline = [
+        'var d_={};',
+        'd_["pages/a/index"]="pages/a/index.wxml";',
+        'var e_={};',
+        'e_["pages/a/index"]={f:function(e,t,n){var a=_v();return a;}};',
+        'var f_={};',
+        'f_["pages/a/index.wxs"]={value:1};'
+    ].join('\n');
+    const signature = (source) => {
+        const {registries} = extractWxmlRegistries(source);
+        return {
+            d: registries.d_,
+            e: Object.keys(registries.e_).sort(),
+            f: Object.keys(registries.f_).sort()
+        };
+    };
+    const expected = signature(baseline);
+    globalThis.__wxmlStatementProbe = 0;
+    try {
+        for (let seed = 0; seed < 32; seed += 1) {
+            const generated = Array.from({length: seed % (expressions.length + 1)}, (_, index) =>
+                expressions[(seed + index * 3) % expressions.length]);
+            const position = seed % (baseline.split('\n').length - 1) + 1;
+            const statements = baseline.split('\n');
+            statements.splice(position, 0, ...generated);
+            const output = signature(statements.join('\n'));
+            assert.deepEqual(output, expected, `seed=${seed}`);
+        }
+    } finally {
+        assert.equal(globalThis.__wxmlStatementProbe, 0, 'registry extraction executed an interleaved expression');
+        delete globalThis.__wxmlStatementProbe;
+    }
+});
+
 test('the IIFE cut searches only after the nnm map', () => {
     // The nnm require-map value contains a `()\n` inside a function literal;
     // the IIFE invocation search must start after the map, never inside it.
@@ -131,10 +175,67 @@ test('the IIFE cut searches only after the nnm map', () => {
     assert.ok(registries.e_['pages/index/index.wxml'].f, 'registry must survive the guarded cut');
 });
 
+test('generated require-bootstrap cuts preserve registries across line endings and decoys', () => {
+    for (const newline of ['\n', '\r\n']) {
+        for (let decoyCount = 0; decoyCount < 8; decoyCount += 1) {
+            const decoys = Array.from({length: decoyCount}, (_, index) => `function decoy${index}(){return f${index}()${newline}}`).join('');
+            const code = [
+                `var nv_require=function(){var nnm={"p_utils/msg.wxs":function(){${decoys}return f()${newline}}};var path="";return function(p){return nnm[p]}}()`,
+                'var d_={};',
+                'd_["pages/index/index.wxml"]={};',
+                'var e_={};',
+                'e_["pages/index/index.wxml"]={f:function(e,t,n){var a=_v();return a;}};',
+            ].join(newline);
+            const mapEnd = code.indexOf('};') + 2;
+            const searchFrom = mapEnd;
+            const sliced = cutRequireBootstrap(code, searchFrom);
+            assert.match(sliced, /var d_=/, `newline=${JSON.stringify(newline)} decoys=${decoyCount}`);
+            assert.doesNotMatch(sliced, /var nv_require=/);
+            const {registries} = extractWxmlRegistries(sliced);
+            assert.ok(registries.e_['pages/index/index.wxml'].f, `registry missing for decoys=${decoyCount}`);
+        }
+    }
+});
+
+test('missing require marker strips only the leading brace statement', () => {
+    const input = '{"metadata":{"decoy":"};"}};\nvar d_={};\nd_["a"]="a.wxml";';
+    const output = cutRequireBootstrap(input, -1);
+    assert.ok(output.startsWith('var d_='));
+    assert.ok(output.includes('d_["a"]'));
+});
+
 test('stripLeadingBraceStatement tolerates strings and comments', () => {
     const code = '{"a": "};", "b": 1 /* } */};\nvar d_={"x":"x.wxml"};';
     const stripped = stripLeadingBraceStatement(code);
     assert.ok(stripped.startsWith('var d_'), 'brace counting must respect strings and comments');
+});
+
+test('generated leading object data blocks strip exactly one balanced statement', () => {
+    for (let depth = 1; depth <= 8; depth += 1) {
+        for (let suffix of ['', ';', ';;']) {
+            const nested = Array.from({length: depth}, (_, index) =>
+                `${'"k' + index + '":'.repeat(1)}${'{'.repeat(index)}"v};/* ${index} */"${'}'.repeat(index)}`
+            ).join(',');
+            const value = `{"depth":${depth},"payload":{"items":[${Array.from({length: depth}, (_, index) => JSON.stringify(`};\n${index}`)).join(',')}],"nested":{${nested}}}}`;
+            const trailing = `${suffix}\n\tvar d_={};\nd_["page"]="page.wxml";`;
+            const input = `${value}${trailing}`;
+            const output = stripLeadingBraceStatement(input);
+            const expected = trailing.replace(/^[;\s]*/, '');
+            assert.equal(output, expected, `depth=${depth} suffix=${JSON.stringify(suffix)}`);
+            assert.ok(output.startsWith('var d_='));
+        }
+    }
+});
+
+test('malformed leading brace blocks are preserved when their boundary is uncertain', () => {
+    const malformed = [
+        '{"a":"unterminated};\nvar d_={};',
+        '{"a":1 /* unterminated };\nvar d_={};',
+        '{"a":{"b":1};\nvar d_={};',
+    ];
+    for (const input of malformed) {
+        assert.equal(stripLeadingBraceStatement(input), input);
+    }
 });
 
 test('classic f_ = nv_require(...) entries keep working', () => {
@@ -206,4 +307,48 @@ test('np_%d declarations before the nv_require bootstrap survive the doFrame sli
 test('staticEvaluate resolves registered functions from env', () => {
     const {env} = extractWxmlRegistries(fourXBundle());
     assert.equal(staticEvaluate({type: 'Identifier', name: 'np_0'}, env), env.np_0);
+});
+
+test('bounded generated static ASTs never invoke embedded functions', () => {
+    const expressions = [
+        '1 + 2 * 3',
+        '({safe: [1, 2, 3]}).safe[1]',
+        'true ? `value-${4}` : 0',
+        '({safe: 1})["safe"]',
+        'missingIdentifier',
+        'globalThis.__seewxFuzzMarker = 1',
+        '(() => { globalThis.__seewxFuzzMarker = 2 })()',
+    ];
+    const operators = ['+', '-', '*', '===', '&&', '||', '??'];
+    const values = ['0', '1', '2', 'true', 'false', '"safe"', 'undefined'];
+    for (const left of values) {
+        for (const operator of operators) {
+            for (const right of values) {
+                expressions.push(`${left} ${operator} ${right}`);
+            }
+        }
+    }
+
+    globalThis.__seewxFuzzMarker = 0;
+    try {
+        for (const source of expressions) {
+            let ast;
+            try {
+                ast = parseScript(`(${source})`);
+            } catch (error) {
+                assert.ok(error instanceof Error);
+                continue;
+            }
+            const expression = ast.body[0].expression.expression;
+            try {
+                const value = staticEvaluate(expression, Object.create(null));
+                assert.ok(value === undefined || value === null || ['boolean', 'number', 'string', 'object'].includes(typeof value));
+            } catch (error) {
+                assert.ok(error instanceof Error);
+            }
+        }
+    } finally {
+        assert.equal(globalThis.__seewxFuzzMarker, 0, 'static evaluation executed package-derived code');
+        delete globalThis.__seewxFuzzMarker;
+    }
 });

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -56,8 +58,8 @@ func TestCompilePipelineStandardPackage(t *testing.T) {
 	})
 
 	task := env.compileAndWait(t, data, map[string]string{"decompile": "true"})
-	if task.Status != "completed" {
-		t.Fatalf("expected completed, got %s", task.Status)
+	if expected := fixtureStatus(t, "standard-unencrypted"); task.Status != expected {
+		t.Fatalf("expected %s, got %s", expected, task.Status)
 	}
 	assertArtifactCountsConsistent(t, task)
 }
@@ -77,10 +79,20 @@ func TestPublishedReportLinksResolveToWrittenReports(t *testing.T) {
 	if current.Status != "completed" {
 		t.Fatalf("expected completed, got %s", current.Status)
 	}
+	wantLinks := map[string]string{
+		"recovery":       "/api/tasks/" + current.ID + "/report",
+		"manifest":       "/api/tasks/" + current.ID + "/report?name=manifest-recovery-report",
+		"js":             "/api/tasks/" + current.ID + "/report?name=js-recovery-report",
+		"wxml":           "/api/tasks/" + current.ID + "/report?name=wxml-recovery-report",
+		"wxss":           "/api/tasks/" + current.ID + "/report?name=wxss-recovery-report",
+		"zipManifest":    "/api/tasks/" + current.ID + "/report?name=zip-manifest",
+		"packageProfile": "/api/tasks/" + current.ID + "/report?name=package-profile",
+		"diagnostics":    "/api/tasks/" + current.ID + "/diagnostics",
+	}
 	for _, key := range []string{"recovery", "manifest", "js", "wxml", "wxss", "zipManifest", "packageProfile", "diagnostics"} {
 		link := current.Reports[key]
-		if link == "" {
-			t.Fatalf("missing published report link %q: %#v", key, current.Reports)
+		if link != wantLinks[key] {
+			t.Fatalf("published report link %q = %q, want %q: %#v", key, link, wantLinks[key], current.Reports)
 		}
 		resp := httptest.NewRecorder()
 		env.router.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, link, nil))
@@ -138,8 +150,9 @@ func TestBeautifyRequestPublishesReadableFormatReport(t *testing.T) {
 	})
 	current := env.compileAndWait(t, data, map[string]string{"decompile": "false", "beautify": "true"})
 	link := current.Reports["format"]
-	if link == "" {
-		t.Fatalf("missing format report link: %#v", current.Reports)
+	wantLink := "/api/tasks/" + current.ID + "/report?name=format-report"
+	if link != wantLink {
+		t.Fatalf("format report link = %q, want %q: %#v", link, wantLink, current.Reports)
 	}
 	resp := httptest.NewRecorder()
 	env.router.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, link, nil))
@@ -182,8 +195,8 @@ func TestCompilePipelineWeChat4xPackage(t *testing.T) {
 	})
 
 	task := env.compileAndWait(t, data, map[string]string{"decompile": "true"})
-	if task.Status != "partial" {
-		t.Fatalf("expected partial, got %s", task.Status)
+	if expected := fixtureStatus(t, "wechat4x-main"); task.Status != expected {
+		t.Fatalf("expected %s, got %s", expected, task.Status)
 	}
 	env.assertReportStatus(t, task.ID, "partial")
 }
@@ -196,8 +209,8 @@ func TestCompilePipelinePartialRecovery(t *testing.T) {
 	})
 
 	task := env.compileAndWait(t, data, map[string]string{"decompile": "true"})
-	if task.Status != "partial" {
-		t.Fatalf("expected partial, got %s", task.Status)
+	if expected := fixtureStatus(t, "page-frame-html"); task.Status != expected {
+		t.Fatalf("expected %s, got %s", expected, task.Status)
 	}
 	env.assertReportStatus(t, task.ID, "partial")
 }
@@ -205,9 +218,27 @@ func TestCompilePipelinePartialRecovery(t *testing.T) {
 func TestCompilePipelineBrokenPackage(t *testing.T) {
 	env := newTestEnv(t, true)
 	task := env.compileAndWait(t, []byte("broken"), map[string]string{"decompile": "false"})
-	if task.Status != "failed" {
-		t.Fatalf("expected failed, got %s", task.Status)
+	if expected := fixtureStatus(t, "broken"); task.Status != expected {
+		t.Fatalf("expected %s, got %s", expected, task.Status)
 	}
+}
+
+func fixtureStatus(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "fixtures", name, "expected", "assertions.json"))
+	if err != nil {
+		t.Fatalf("read %s assertions: %v", name, err)
+	}
+	var assertion struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(data, &assertion); err != nil {
+		t.Fatalf("decode %s assertions: %v", name, err)
+	}
+	if assertion.Status == "" {
+		t.Fatalf("%s assertions has no status", name)
+	}
+	return assertion.Status
 }
 
 func TestDownloadHeadReturnsArchiveMetadata(t *testing.T) {
