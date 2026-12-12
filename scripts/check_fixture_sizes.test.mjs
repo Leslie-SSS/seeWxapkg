@@ -68,8 +68,7 @@ test("keeps the audit inventory byte count synchronized", () => {
 
 test("keeps the markdown inventory complete and byte-accurate", () => {
   const root = fileURLToPath(new URL("..", import.meta.url));
-  const reportPath = join(root, "docs", "agent-text-audit.md");
-  const report = readFileSync(reportPath, "utf8");
+  const report = readFileSync(join(root, "docs", "agent-text-audit.md"), "utf8");
   const listed = new Map();
   for (const [, file, bytes] of report.matchAll(/^\| `([^`]+\.md)` \| ([\d,]+) \|/gm)) {
     listed.set(file, Number(bytes.replaceAll(",", "")));

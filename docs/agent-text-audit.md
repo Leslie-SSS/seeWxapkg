@@ -7,7 +7,7 @@ status of the requested ablation. It is not automatically loaded.
 
 | File | Bytes | Classification | Action |
 | --- | ---: | --- | --- |
-| `README.md` | 16,806 | Human onboarding, privacy and deployment judgment | Retained |
+| `README.md` | 16,808 | Human onboarding, privacy and deployment judgment | Retained |
 | `docs/architecture.md` | 1,675 | Architecture | Restored pending valid evaluation |
 | `docs/fixture-spec.md` | 562 | Fixture specification | Restored pending valid evaluation |
 | `docs/recovery-report-spec.md` | 1,164 | Report specification | Restored pending valid evaluation |
