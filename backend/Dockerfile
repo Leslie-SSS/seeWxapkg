@@ -1,5 +1,5 @@
 # 构建阶段 - Go
-FROM golang:1.26-alpine AS go-builder
+FROM golang:1.27.5-alpine AS go-builder
 
 ARG VERSION=2.0.0-dev
 ARG GIT_SHA=worktree

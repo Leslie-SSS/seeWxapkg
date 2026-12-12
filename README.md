@@ -136,7 +136,7 @@ wxapkg-result.zip
 <details>
 <summary><strong>本地开发</strong></summary>
 
-推荐使用 Node.js 24 和 Go 1.26；Go 模块声明的最低版本为 1.25。以下命令适用于 Bash：
+推荐使用 Node.js 24 和 Go 1.27.5；Go 模块声明的最低版本为 1.26。以下命令适用于 Bash：
 
 ```bash
 npm ci --prefix backend/internal/beautify
