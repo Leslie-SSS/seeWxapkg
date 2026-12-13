@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	pkg "github.com/keepbuild/seewxapkg/internal/domain/pkg"
@@ -85,8 +86,8 @@ func TestRecoverJSGameWithoutScriptsKeepsFailureAndUsesNeutralDiagnostic(t *test
 	if !result.Partial {
 		t.Fatalf("game without page JS should be partial: %#v", result)
 	}
-	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Message != "小游戏页面 JS 未恢复" || result.Diagnostics[0].File != "pages/game/index" {
-		t.Fatalf("game without game.js must use neutral missing-page diagnostic: %#v", result.Diagnostics)
+	if len(result.Diagnostics) != 2 || result.Diagnostics[0].Code != "recover.js.game.entry_missing" || result.Diagnostics[1].Message != "小游戏页面 JS 未恢复" || result.Diagnostics[1].File != "pages/game/index" {
+		t.Fatalf("game without game.js must use truthful entry and page diagnostics: %#v", result.Diagnostics)
 	}
 }
 
@@ -118,8 +119,8 @@ func TestRecoverJSGameDoesNotClaimUnrelatedExistingEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Diagnostics[0].Message != "小游戏页面 JS 未恢复" {
-		t.Fatalf("unrelated file claimed recovered: %#v", result.Diagnostics)
+	if len(result.Diagnostics) != 2 || result.Diagnostics[0].Code != "recover.js.game.entry_missing" || result.Diagnostics[1].Message != "小游戏页面 JS 未恢复" {
+		t.Fatalf("unrelated file must not claim entry recovered: %#v", result.Diagnostics)
 	}
 }
 
@@ -135,8 +136,8 @@ func TestRecoverJSGameWithEmptyGameJSUsesNeutralDiagnostic(t *testing.T) {
 	if result.Success || result.Recovered != 0 {
 		t.Fatalf("empty game.js must not count as recovered: %#v", result)
 	}
-	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Message != "小游戏页面 JS 未恢复" || result.Diagnostics[0].File != "pages/game/index" {
-		t.Fatalf("empty game.js must use neutral missing-page diagnostic: %#v", result.Diagnostics)
+	if len(result.Diagnostics) != 2 || result.Diagnostics[0].Code != "recover.js.game.entry_missing" || result.Diagnostics[1].Message != "小游戏页面 JS 未恢复" || result.Diagnostics[1].File != "pages/game/index" {
+		t.Fatalf("empty game.js must use truthful entry and page diagnostics: %#v", result.Diagnostics)
 	}
 }
 
@@ -157,6 +158,80 @@ func TestRecoverJSGameWithWorkersKeepsRecoveredFilesAndPartial(t *testing.T) {
 	}
 	if !result.Success || result.Recovered != 2 || result.Native != 2 || !result.Partial {
 		t.Fatalf("game with workers should succeed with recovered scripts and partial app entry: %#v", result)
+	}
+}
+
+func TestRecoverJSGameMissingEntryWithoutPagesFails(t *testing.T) {
+	result, err := RecoverJS(&pkg.NormalizedPackage{
+		Profile: pkg.PackageProfile{IsGamePackage: true},
+		Scripts: []pkg.ScriptIR{{Path: "utils.js", Content: "x", Source: "native"}},
+	}, t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Success || !result.Partial {
+		t.Fatalf("game without entry must fail even with no inferred pages: %#v", result)
+	}
+}
+
+func TestRecoverJSNonGameWorkersRuntimeKeepsMissingAppPartial(t *testing.T) {
+	result, err := RecoverJS(&pkg.NormalizedPackage{
+		Pages: []pkg.PageIR{{Path: "pages/home", ScriptPath: "pages/home.js"}},
+		Scripts: []pkg.ScriptIR{
+			{Path: "pages/home.js", Content: "Page({})", Source: "native"},
+			{Path: "workers.js", Content: "worker()", Source: "native"},
+		},
+	}, t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || !result.Partial {
+		t.Fatalf("workers runtime with missing app.js must preserve partial semantics: %#v", result)
+	}
+	found := false
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Code == "recover.js.app.missing" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing app.js diagnostic absent: %#v", result.Diagnostics)
+	}
+}
+
+func TestRecoverJSGameWithWorkersDoesNotRequireAppEntry(t *testing.T) {
+	result, err := RecoverJS(&pkg.NormalizedPackage{
+		Profile: pkg.PackageProfile{IsGamePackage: true},
+		Scripts: []pkg.ScriptIR{
+			{Path: "game.js", Content: "GameGlobal.init()", Source: "native"},
+			{Path: "workers.js", Content: "worker()", Source: "native"},
+		},
+	}, t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Code == "recover.js.app.missing" {
+			t.Fatalf("game must not require app.js: %#v", result.Diagnostics)
+		}
+	}
+}
+
+func TestRecoverJSNonGameWorkersRuntimeDoesNotClaimMissingPageEntry(t *testing.T) {
+	result, err := RecoverJS(&pkg.NormalizedPackage{
+		Pages: []pkg.PageIR{{Path: "pages/home", ScriptPath: "pages/home.js"}},
+		Scripts: []pkg.ScriptIR{
+			{Path: "pages/home.js", Content: "Page({})", Source: "native"},
+			{Path: "workers.js", Content: "worker()", Source: "native"},
+		},
+	}, t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Code == "recover.js.app.missing" && strings.Contains(diagnostic.Message, "页面入口") {
+			t.Fatalf("workers-only diagnostic must not claim page entry missing: %#v", diagnostic)
+		}
 	}
 }
 

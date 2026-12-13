@@ -49,11 +49,21 @@ func RecoverJS(np *pkg.NormalizedPackage, outDir, reportsDir string) (*JSRecover
 			break
 		}
 	}
-	if !appExists && hasAppRuntime {
+	if !appExists && hasRuntime && !np.Profile.IsGamePackage {
 		result.Partial = true
-		result.Diagnostics = append(result.Diagnostics, pkg.Warn("recover.js.app.missing", "app.js 缺失，已识别到 app-service/appservice bundle，但原生恢复未直接产出页面入口", "recovering_js", "app.js"))
+		message := "app.js 缺失，已识别运行时 bundle，但原生恢复未直接产出 app 入口"
+		file := "app.js"
+		if hasAppRuntime {
+			message = "app.js 缺失，已识别到 app-service/appservice bundle，但原生恢复未直接产出 app 入口"
+		}
+		result.Diagnostics = append(result.Diagnostics, pkg.Warn("recover.js.app.missing", message, "recovering_js", file))
 	}
 
+	if np.Profile.IsGamePackage && !gameEntryRecovered {
+		result.Success = false
+		result.Partial = true
+		result.Diagnostics = append(result.Diagnostics, pkg.Warn("recover.js.game.entry_missing", "小游戏入口脚本未恢复", "recovering_js", "game.js"))
+	}
 	for _, page := range np.Pages {
 		if page.ScriptPath != "" {
 			continue
@@ -86,9 +96,6 @@ func RecoverJS(np *pkg.NormalizedPackage, outDir, reportsDir string) (*JSRecover
 		result.Diagnostics = append(result.Diagnostics, diagnostic)
 	}
 
-	if np.Profile.IsGamePackage && len(np.Pages) > 0 && !gameEntryRecovered {
-		result.Success = false
-	}
 	if result.Recovered == 0 {
 		result.Success = false
 	}
