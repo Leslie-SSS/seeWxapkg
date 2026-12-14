@@ -199,6 +199,42 @@ func TestCompilePipelineWeChat4xPackage(t *testing.T) {
 		t.Fatalf("expected %s, got %s", expected, task.Status)
 	}
 	env.assertReportStatus(t, task.ID, "partial")
+
+	getResp := httptest.NewRecorder()
+	env.router.ServeHTTP(getResp, httptest.NewRequest(http.MethodGet, "/api/download/"+task.ID, nil))
+	if getResp.Code != http.StatusOK {
+		t.Fatalf("download status = %d: %s", getResp.Code, getResp.Body.String())
+	}
+	archive, err := zip.NewReader(bytes.NewReader(getResp.Body.Bytes()), int64(getResp.Body.Len()))
+	if err != nil {
+		t.Fatalf("open archive: %v", err)
+	}
+	entries := make(map[string][]byte, len(archive.File))
+	for _, entry := range archive.File {
+		reader, err := entry.Open()
+		if err != nil {
+			t.Fatalf("open %s: %v", entry.Name, err)
+		}
+		content, err := io.ReadAll(reader)
+		_ = reader.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", entry.Name, err)
+		}
+		entries[entry.Name] = content
+		t.Logf("wechat4x archive entry: %s", entry.Name)
+	}
+	appJSON, ok := entries["src/app.json"]
+	if !ok {
+		t.Fatalf("WeChat 4.x output is missing src/app.json: %#v", entries)
+	}
+	var manifest map[string]interface{}
+	if err := json.Unmarshal(appJSON, &manifest); err != nil {
+		t.Fatalf("invalid recovered app.json: %v", err)
+	}
+	pages, ok := manifest["pages"].([]interface{})
+	if !ok || len(pages) != 1 || pages[0] != "pages/home/index" {
+		t.Fatalf("recovered app.json pages = %#v", manifest["pages"])
+	}
 }
 
 func TestCompilePipelinePartialRecovery(t *testing.T) {
