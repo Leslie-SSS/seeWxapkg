@@ -3,6 +3,7 @@ package recover
 import (
 	"os"
 	"path/filepath"
+	"strings"
 
 	pkg "github.com/keepbuild/seewxapkg/internal/domain/pkg"
 	"github.com/keepbuild/seewxapkg/internal/infra/storage"
@@ -51,20 +52,89 @@ func RecoverManifest(np *pkg.NormalizedPackage, sourceDir, reportsDir string) (*
 	return result, nil
 }
 
+func mergeSubPackagePages(existing interface{}, manifest pkg.ManifestIR) {
+	entries, ok := existing.([]interface{})
+	if !ok {
+		return
+	}
+	byRoot := make(map[string]pkg.SubPackageIR, len(manifest.SubPackages))
+	for _, subPackage := range manifest.SubPackages {
+		byRoot[strings.Trim(subPackage.Root, "/")] = subPackage
+	}
+	for _, rawEntry := range entries {
+		entry, ok := rawEntry.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		root, ok := entry["root"].(string)
+		if !ok {
+			continue
+		}
+		subPackage, ok := byRoot[strings.Trim(root, "/")]
+		if !ok || len(subPackage.Pages) == 0 {
+			continue
+		}
+		pages := make([]interface{}, len(subPackage.Pages))
+		for index, page := range subPackage.Pages {
+			pages[index] = page
+		}
+		entry["pages"] = pages
+	}
+}
+
+func mainPagesExcludingSubPackages(manifest pkg.ManifestIR) []string {
+	mainPages := make([]string, 0, len(manifest.Pages))
+	if len(manifest.SubPackages) == 0 {
+		return append(mainPages, manifest.Pages...)
+	}
+	type rootedSubPackage struct {
+		prefix string
+		pages  []string
+	}
+	subPackages := make([]rootedSubPackage, 0, len(manifest.SubPackages))
+	for _, subPackage := range manifest.SubPackages {
+		root := strings.Trim(strings.ReplaceAll(subPackage.Root, `\`, "/"), "/")
+		if root != "" {
+			subPackages = append(subPackages, rootedSubPackage{prefix: root + "/", pages: subPackage.Pages})
+		}
+	}
+	for _, page := range manifest.Pages {
+		claimed := false
+		for _, subPackage := range subPackages {
+			for _, subPage := range subPackage.pages {
+				full := subPackage.prefix + strings.TrimPrefix(strings.ReplaceAll(subPage, `\`, "/"), "/")
+				if page == full {
+					claimed = true
+					break
+				}
+			}
+			if claimed {
+				break
+			}
+		}
+		if !claimed {
+			mainPages = append(mainPages, page)
+		}
+	}
+	return mainPages
+}
+
 func writeAppJSON(manifest pkg.ManifestIR, outputPath string) error {
 	appJSON := cloneJSONObject(manifest.Original)
 
 	if len(manifest.Pages) > 0 || manifest.Sources["pages"] != "" {
-		appJSON["pages"] = manifest.Pages
+		appJSON["pages"] = mainPagesExcludingSubPackages(manifest)
 	}
 	if len(manifest.SubPackages) > 0 {
 		// Keep the authoritative representation when present. Besides preserving
 		// the accepted subpackages spelling, this retains version-specific fields
 		// on each subpackage that the current IR does not yet understand.
-		if _, canonical := appJSON["subPackages"]; !canonical {
-			if _, legacy := appJSON["subpackages"]; !legacy {
-				appJSON["subPackages"] = manifest.SubPackages
-			}
+		if canonical, ok := appJSON["subPackages"]; ok {
+			mergeSubPackagePages(canonical, manifest)
+		} else if legacy, ok := appJSON["subpackages"]; ok {
+			mergeSubPackagePages(legacy, manifest)
+		} else {
+			appJSON["subPackages"] = manifest.SubPackages
 		}
 	}
 	if len(manifest.Window) > 0 || manifest.Sources["window"] != "" {

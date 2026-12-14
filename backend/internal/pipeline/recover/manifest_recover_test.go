@@ -90,3 +90,84 @@ func TestRecoveredPageConfigsRejectNonPOSIXPaths(t *testing.T) {
 		t.Fatalf("wrote %d source files, want only app.json", entries)
 	}
 }
+
+func TestRecoverManifestWritesInferredSubPackagePages(t *testing.T) {
+	sourceDir := t.TempDir()
+	normalized := &pkg.NormalizedPackage{
+		Manifest: pkg.ManifestIR{
+			Pages: []string{"pages/home/index", "packageA/pages/detail/index"},
+			SubPackages: []pkg.SubPackageIR{
+				{Root: "packageA/pages/", Pages: []string{"detail/index"}},
+			},
+			Original: map[string]interface{}{
+				"pages": []interface{}{"pages/home/index", "packageA/pages/detail/index"},
+				"subPackages": []interface{}{
+					map[string]interface{}{"root": "packageA/pages/", "independent": true},
+				},
+			},
+			Sources:    map[string]string{"pages": "app.json", "subPackages": "app.json"},
+			Confidence: map[string]string{"subPackages": "inferred"},
+		},
+		Pages: []pkg.PageIR{{Path: "pages/home/index"}, {Path: "packageA/pages/detail/index"}},
+	}
+	if _, err := RecoverManifest(normalized, sourceDir, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(sourceDir, "app.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appJSON map[string]interface{}
+	if err := json.Unmarshal(data, &appJSON); err != nil {
+		t.Fatal(err)
+	}
+	subPackages, ok := appJSON["subPackages"].([]interface{})
+	if !ok || len(subPackages) != 1 {
+		t.Fatalf("subPackages = %#v", appJSON["subPackages"])
+	}
+	entry := subPackages[0].(map[string]interface{})
+	pages, ok := entry["pages"].([]interface{})
+	if !ok || len(pages) != 1 || pages[0] != "detail/index" {
+		t.Fatalf("inferred subpackage pages = %#v", entry["pages"])
+	}
+	mainPages, ok := appJSON["pages"].([]interface{})
+	if !ok || len(mainPages) != 1 || mainPages[0] != "pages/home/index" {
+		t.Fatalf("main pages should exclude subpackage page: %#v", appJSON["pages"])
+	}
+	if entry["independent"] != true {
+		t.Fatalf("subpackage unknown field lost: %#v", entry)
+	}
+}
+
+func TestRecoverManifestKeepsPagesOfUnresolvedSubPackagesInMain(t *testing.T) {
+	sourceDir := t.TempDir()
+	normalized := &pkg.NormalizedPackage{
+		Manifest: pkg.ManifestIR{
+			Pages:       []string{"missing/page/index"},
+			SubPackages: []pkg.SubPackageIR{{Root: "missing/"}},
+			Original: map[string]interface{}{
+				"pages": []interface{}{"missing/page/index"},
+				"subPackages": []interface{}{
+					map[string]interface{}{"root": "missing/"},
+				},
+			},
+			Sources: map[string]string{"pages": "app.json", "subPackages": "app.json"},
+		},
+		Pages: []pkg.PageIR{{Path: "missing/page/index"}},
+	}
+	if _, err := RecoverManifest(normalized, sourceDir, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(sourceDir, "app.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appJSON map[string]interface{}
+	if err := json.Unmarshal(data, &appJSON); err != nil {
+		t.Fatal(err)
+	}
+	pages, ok := appJSON["pages"].([]interface{})
+	if !ok || len(pages) != 1 || pages[0] != "missing/page/index" {
+		t.Fatalf("unresolved subpackage page must stay in main pages: %#v", appJSON["pages"])
+	}
+}

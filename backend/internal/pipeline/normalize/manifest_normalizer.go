@@ -204,16 +204,112 @@ func mergeFromDirectoryScan(raw *RawArtifactSet, m *pkg.ManifestIR) []pkg.Diagno
 	}
 }
 
+func attributeSubPackagePages(m *pkg.ManifestIR) []pkg.Diagnostic {
+	if len(m.SubPackages) == 0 {
+		return nil
+	}
+
+	type subPackageRoot struct {
+		index int
+		root  string
+	}
+	var diagnostics []pkg.Diagnostic
+	needsInference := make([]bool, len(m.SubPackages))
+	roots := make([]subPackageRoot, 0, len(m.SubPackages))
+
+	for index := range m.SubPackages {
+		sub := &m.SubPackages[index]
+		root := strings.Trim(strings.ReplaceAll(sub.Root, `\`, "/"), "/")
+		if root == "" {
+			diagnostics = append(diagnostics, pkg.Warn(
+				"manifest.subpackages.pages_missing",
+				"分包 root 为空，无法归属页面",
+				"normalizing",
+				sub.Root,
+			))
+			continue
+		}
+
+		pages := make([]string, 0, len(sub.Pages))
+		for _, page := range sub.Pages {
+			page = normalizeManifestRoute(strings.TrimSpace(page))
+			page = strings.TrimPrefix(strings.ReplaceAll(page, `\`, "/"), "/")
+			if page != "" {
+				pages = append(pages, page)
+			}
+		}
+		sub.Pages = stableUniqueStrings(pages)
+		needsInference[index] = len(sub.Pages) == 0
+		roots = append(roots, subPackageRoot{index: index, root: root})
+	}
+
+	assigned := make(map[int][]string)
+	for _, page := range m.Pages {
+		bestIndex := -1
+		bestRootLength := -1
+		for _, candidate := range roots {
+			prefix := candidate.root + "/"
+			if !strings.HasPrefix(page, prefix) {
+				continue
+			}
+			if len(candidate.root) > bestRootLength {
+				bestIndex = candidate.index
+				bestRootLength = len(candidate.root)
+			}
+		}
+		if bestIndex < 0 || !needsInference[bestIndex] {
+			continue
+		}
+		for _, candidate := range roots {
+			if candidate.index != bestIndex {
+				continue
+			}
+			relative := strings.TrimPrefix(page, candidate.root+"/")
+			if relative != "" {
+				assigned[bestIndex] = append(assigned[bestIndex], relative)
+			}
+		}
+	}
+
+	inferred := 0
+	for index := range m.SubPackages {
+		if !needsInference[index] {
+			continue
+		}
+		sub := &m.SubPackages[index]
+		sub.Pages = stableUniqueStrings(assigned[index])
+		if len(sub.Pages) == 0 {
+			diagnostics = append(diagnostics, pkg.Warn(
+				"manifest.subpackages.pages_missing",
+				"分包未恢复页面列表，且未找到归属页面",
+				"normalizing",
+				sub.Root,
+			))
+			continue
+		}
+		inferred++
+		diagnostic := pkg.Info("manifest.subpackages.pages_inferred", "已按分包 root 从主包页面恢复分包 pages", "normalizing", sub.Root)
+		diagnostic.Metadata = map[string]interface{}{"count": len(sub.Pages)}
+		diagnostics = append(diagnostics, diagnostic)
+	}
+
+	if inferred > 0 {
+		m.Confidence["subPackages"] = "inferred"
+	}
+	return diagnostics
+}
+
 func finalizeManifest(m *pkg.ManifestIR) []pkg.Diagnostic {
 	for index := range m.Pages {
 		m.Pages[index] = normalizeManifestRoute(m.Pages[index])
 	}
 	m.Pages = stableUniqueStrings(m.Pages)
+	var diagnostics []pkg.Diagnostic
+	diagnostics = append(diagnostics, attributeSubPackagePages(m)...)
 	if len(m.Pages) == 0 {
-		return []pkg.Diagnostic{pkg.Error("manifest.pages.empty", "manifest 未恢复出 pages 字段", "normalizing", "app.json")}
+		return append(diagnostics, pkg.Error("manifest.pages.empty", "manifest 未恢复出 pages 字段", "normalizing", "app.json"))
 	}
 
-	var diagnostics []pkg.Diagnostic
 	if count := normalizeTabBarRoutes(m.TabBar); count > 0 {
 		diagnostic := pkg.Info("manifest.tabbar.routes_normalized", "已将导航栏页面地址转换为小程序要求的不带文件扩展名格式", "normalizing", "app.json")
 		diagnostic.Metadata = map[string]interface{}{"count": count}
