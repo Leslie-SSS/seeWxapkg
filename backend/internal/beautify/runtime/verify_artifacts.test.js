@@ -145,3 +145,22 @@ test('plain CSS still parses unchanged', () => {
     rmSync(dir, {recursive: true, force: true});
   }
 });
+
+test('legacy IE-only filter declarations are tolerated during WXSS verification', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxss-legacy-ie-'));
+  const file = join(dir, 'legacy.wxss');
+  writeFileSync(file, [
+    '.legacy {',
+    '    filter: alpha(opacity=50);',
+    '    -ms-filter: "alpha(opacity=50)";',
+    '    filter: progid:DXImageTransform.Microsoft.gradient(startColorstr="#fff", endColorstr="#000");',
+    '    opacity: .5;',
+    '}'
+  ].join('\n'));
+  try {
+    parseWXSS(file); // strict CSS parser must not reject WebView-ignored IE filters
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+

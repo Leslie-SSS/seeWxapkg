@@ -67,7 +67,7 @@ function parseWXSS(file) {
   // every 4.x stylesheet fails the parser and the whole task is marked
   // critically broken. The leading `;?` handles both `wxcs_x: v;` and the
   // `;wxcs_x: v;` shapes the compiler emits.
-  const sanitized = stripWxcsDirectives(content);
+  const sanitized = stripLegacyIEOnlyDeclarations(stripWxcsDirectives(content));
   csstree.parse(sanitized, {
     positions: false,
     parseValue: true,
@@ -79,6 +79,18 @@ function parseWXSS(file) {
       throw error;
     },
   });
+}
+
+// Legacy IE-only filter declarations (`filter: alpha(opacity=50)` and
+// `filter: progid:...`) are emitted by some older WXSS libraries. They are
+// ignored by the WeChat WebView and rejected by strict modern CSS parsers, so
+// drop them only from the verification copy while the delivered file stays
+// byte-identical.
+function stripLegacyIEOnlyDeclarations(content) {
+  return content.replace(
+    /(?:^|[;{])\s*(?:-ms-)?filter\s*:\s*(?:alpha\s*\([^()]*\)|progid\s*:[^;{}]*)\s*;?/gi,
+    match => (match.startsWith(';') ? ';' : match.startsWith('{') ? '{' : '')
+  );
 }
 
 function stripWxcsDirectives(content) {
