@@ -5,10 +5,6 @@ const deobfuscatePlugin = require('./plugins/deobfuscate');
 const wechatPlugin = require('./plugins/wechat');
 
 const DEFAULT_MAX_CONTENT_SIZE = parsePositiveInteger(process.env.MAX_CONTENT_SIZE, 512000);
-const DEFAULT_FORMAT_MAX_CONTENT_SIZE = parsePositiveInteger(
-  process.env.BEAUTIFY_FORMAT_MAX_FILE_SIZE,
-  2 * 1024 * 1024
-);
 const DEFAULT_DEOBFUSCATE_ENABLED = process.env.DEOBFUSCATE_ENABLED === 'true';
 const DEFAULT_JOB_TIMEOUT_MS = parsePositiveInteger(process.env.BEAUTIFY_JOB_TIMEOUT_MS, 4000);
 const DEFAULT_QUEUE_SIZE = parsePositiveInteger(process.env.BEAUTIFY_QUEUE_SIZE, 32);
@@ -25,7 +21,6 @@ function getRuntimeConfig(overrides = {}) {
     deobfuscateEnabled: DEFAULT_DEOBFUSCATE_ENABLED,
     jobTimeoutMs: DEFAULT_JOB_TIMEOUT_MS,
     maxContentSize: DEFAULT_MAX_CONTENT_SIZE,
-    formatMaxContentSize: DEFAULT_FORMAT_MAX_CONTENT_SIZE,
     queueSize: DEFAULT_QUEUE_SIZE,
     workerCount: DEFAULT_WORKER_COUNT,
     workerMemoryMb: DEFAULT_WORKER_MEMORY_MB,
@@ -42,12 +37,6 @@ function resolvedType(type, content, filename) {
     return type;
   }
   return detectFileType(content, filename);
-}
-
-function shouldSkipLargeFormatting(content, type, filename, config = getRuntimeConfig()) {
-  const detectedType = resolvedType(type, content, filename);
-  return isJavaScriptType(detectedType) &&
-    Buffer.byteLength(content, 'utf8') > config.formatMaxContentSize;
 }
 
 function detectFileType(content, filename = '') {
@@ -88,6 +77,7 @@ function createResult(status, content, options = {}) {
     content,
     ...(options.formatter ? { formatter: options.formatter } : {}),
     ...(options.warning ? { warning: options.warning } : {}),
+    ...(options.failureKind ? { failureKind: options.failureKind } : {}),
   };
 }
 
@@ -176,7 +166,7 @@ async function beautifyJS(content, filename = '', config = getRuntimeConfig()) {
     });
   } catch (error) {
     warnings.push(`JavaScript formatting failed; original content preserved: ${error.message}`);
-    return createResult('failed', content, { warning: mergeWarnings(warnings) });
+    return createResult('failed', content, { warning: mergeWarnings(warnings), failureKind: 'content' });
   }
 }
 
@@ -350,6 +340,7 @@ async function beautifyHTML(content) {
   } catch (error) {
     return createResult('failed', content, {
       warning: `WXML formatting failed; original content preserved: ${error.message}`,
+      failureKind: 'content',
     });
   }
 }
@@ -374,18 +365,13 @@ async function beautifyCSS(content) {
   } catch (error) {
     return createResult('failed', content, {
       warning: `CSS formatting failed; original content preserved: ${error.message}`,
+      failureKind: 'content',
     });
   }
 }
 
 async function beautify(content, type, filename = '', config = getRuntimeConfig()) {
   const effectiveType = resolvedType(type, content, filename);
-  if (shouldSkipLargeFormatting(content, effectiveType, filename, config)) {
-    const contentBytes = Buffer.byteLength(content, 'utf8');
-    return createResult('skipped', content, {
-      warning: `JavaScript content too large for safe formatter (${contentBytes} bytes), original preserved`,
-    });
-  }
 
   switch (effectiveType) {
     case 'javascript':
@@ -412,5 +398,4 @@ module.exports = {
   beautifyJS,
   createResult,
   getRuntimeConfig,
-  shouldSkipLargeFormatting,
 };

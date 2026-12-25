@@ -11,7 +11,7 @@
 - `package-profile.json`: 包画像
 - `artifacts.json`: 产物清单与来源
 - `zip-manifest.json`: ZIP 内 `src/` 文件清单，可通过命名报告接口获取
-- `format-report.json`: 请求格式化时的逐文件状态、格式化器、输入/输出哈希与耗时
+- `format-report.json`: 请求格式化时的逐文件状态、格式化器、输入/输出哈希与耗时；失败项区分 `failureKind=content`（内容无法解析）与 `engine`（格式化引擎/资源不足），汇总包含 `contentFailed` / `engineSkipped`
 
 关键字段：
 

@@ -375,10 +375,20 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 		}
 		formatDiagnostics := make([]pkg.Diagnostic, 0)
 		if formatResult.Failed > 0 {
-			formatDiagnostics = append(formatDiagnostics, pkg.Warn("format.files.failed", fmt.Sprintf("%d 个文件格式化失败，已保留原始内容", formatResult.Failed), "formatting", dirs.SourceDir))
+			formatDiagnostics = append(formatDiagnostics, pkg.Warn(
+				"format.files.failed",
+				fmt.Sprintf("%d 个文件格式化失败（内容解析 %d），已保留原始内容", formatResult.Failed, formatResult.ContentFailed),
+				"formatting",
+				dirs.SourceDir,
+			))
 		}
 		if formatResult.Skipped > 0 {
-			formatDiagnostics = append(formatDiagnostics, pkg.Warn("format.files.skipped", fmt.Sprintf("%d 个文件未格式化，已保留原始内容", formatResult.Skipped), "formatting", dirs.SourceDir))
+			formatDiagnostics = append(formatDiagnostics, pkg.Warn(
+				"format.files.skipped",
+				fmt.Sprintf("%d 个文件未格式化（含引擎/资源限制 %d），已保留原始内容", formatResult.Skipped, formatResult.EngineSkipped),
+				"formatting",
+				dirs.SourceDir,
+			))
 		}
 		// Surface up to a few per-file warnings so users can locate the files
 		// that kept their original content; the full list stays in
@@ -400,12 +410,14 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 			formatDiagnostics = append(formatDiagnostics, pkg.Warn("format.files.warning", warningText, "formatting", fileResult.Path))
 		}
 		if err := s.finishStage(ctx, t, string(task.TaskFormatting), formatResult.Success, formatResult.Partial, "最终格式化阶段完成", map[string]interface{}{
-			"engine":    "safe-format",
-			"formatted": formatResult.Formatted,
-			"unchanged": formatResult.Unchanged,
-			"skipped":   formatResult.Skipped,
-			"failed":    formatResult.Failed,
-			"report":    "format-report.json",
+			"engine":        "safe-format",
+			"formatted":     formatResult.Formatted,
+			"unchanged":     formatResult.Unchanged,
+			"skipped":       formatResult.Skipped,
+			"failed":        formatResult.Failed,
+			"contentFailed": formatResult.ContentFailed,
+			"engineSkipped": formatResult.EngineSkipped,
+			"report":        "format-report.json",
 		}, formatDiagnostics); err != nil {
 			return err
 		}
@@ -426,6 +438,9 @@ func (s *CompileService) RunTask(ctx context.Context, taskID string) (runErr err
 	t.ArtifactSummary = s.buildArtifactSummary(t, dirs, reportPath, diagnosticsPath, artifactFiles)
 	finalFileCount := t.ArtifactSummary.FileCount
 	status, code, message := determineFinalStatus(manifestVerifyResult, artifactVerifyResult, decompilePartial)
+	if code == "manifest_incomplete" {
+		message = "未发现可恢复的页面或 manifest 页面配置，无法生成可校验的小程序结构；请确认上传的是完整小程序包"
+	}
 	switch status {
 	case task.TaskPartial:
 		if t.PackageProfile != nil && t.PackageProfile.IsGamePackage {
@@ -671,6 +686,20 @@ func (s *CompileService) recoverDecompile(ctx context.Context, t *task.Task, nor
 		if err := s.finishStage(ctx, t, string(task.TaskFallbackRecovering), false, true, "独立分包无法在缺少主包时可靠拆分", map[string]interface{}{
 			"used":   false,
 			"engine": "subpackage-guard",
+		}, diagnostics); err != nil {
+			return nil, false, false, err
+		}
+	} else if needsFallback && !normalized.Profile.SupportsFallbackRecovery() {
+		decompilePartial = true
+		if err := s.beginStage(ctx, t, task.TaskFallbackRecovering, 82, "检测到包内缺少主运行时入口，正在保留可验证的基础产物..."); err != nil {
+			return nil, false, false, err
+		}
+		diagnostics := []pkg.Diagnostic{
+			pkg.Warn("recover.fallback.runtime_missing", "包内缺少主运行时入口（app-service.js / game.js），无法执行 fallback 拆分；请与主包一并恢复", "fallback_recovering", dirs.SourceDir),
+		}
+		if err := s.finishStage(ctx, t, string(task.TaskFallbackRecovering), false, true, "缺少主运行时入口，无法在缺少主包时可靠拆分", map[string]interface{}{
+			"used":   false,
+			"engine": "runtime-guard",
 		}, diagnostics); err != nil {
 			return nil, false, false, err
 		}

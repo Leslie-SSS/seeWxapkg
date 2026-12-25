@@ -842,6 +842,63 @@ func ptrTime(value time.Time) *time.Time {
 	return &value
 }
 
+func TestRecoverDecompileSkipsFallbackWhenMainRuntimeEntryIsMissing(t *testing.T) {
+	repo := persistence.NewMemoryTaskRepo()
+	current := &task.Task{
+		ID:               "fallback-runtime-guard",
+		Status:           task.TaskQueued,
+		RequestedOptions: task.RequestedOptions{Decompile: true},
+		CreatedAt:        time.Now(),
+		UpdatedAt:        time.Now(),
+	}
+	if err := repo.Create(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+	service := NewCompileService(&config.Config{
+		TempDir:                t.TempDir(),
+		NativeRecoverEnabled:   false,
+		FallbackRecoverEnabled: true,
+	}, repo, events.NewBroker(), nil)
+	dirs, err := storage.EnsureTaskDirs(service.cfg.TempDir, current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	normalized := &pkg.NormalizedPackage{
+		Pages:   []pkg.PageIR{{Path: "pages/home/index"}},
+		Scripts: []pkg.ScriptIR{{Path: "pages/home/index.js", Content: "Page({})", Source: "native"}},
+	}
+	_, fallbackUsed, partial, err := service.recoverDecompile(context.Background(), current, normalized, []byte("pkg"), dirs)
+	if err != nil {
+		t.Fatalf("recoverDecompile returned error: %v", err)
+	}
+	if fallbackUsed || !partial {
+		t.Fatalf("runtime guard result fallbackUsed=%v partial=%v, want false/true", fallbackUsed, partial)
+	}
+	if _, statErr := os.Stat(filepath.Join(dirs.RootDir, "fallback")); !os.IsNotExist(statErr) {
+		t.Fatalf("fallback workspace should not be created for missing runtime: %v", statErr)
+	}
+	persisted, err := repo.Get(context.Background(), current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundStage, foundDiagnostic := false, false
+	for _, stage := range persisted.StageResults {
+		if stage.Stage != string(task.TaskFallbackRecovering) {
+			continue
+		}
+		foundStage = stage.Metrics["engine"] == "runtime-guard"
+		for _, diagnostic := range stage.Diagnostics {
+			if diagnostic.Code == "recover.fallback.runtime_missing" {
+				foundDiagnostic = true
+			}
+		}
+	}
+	if !foundStage || !foundDiagnostic {
+		t.Fatalf("expected runtime-guard stage and diagnostic, got %+v", persisted.StageResults)
+	}
+}
+
 func TestFallbackWorkspaceIsRemovedWhenInputCopyFails(t *testing.T) {
 	repo := persistence.NewMemoryTaskRepo()
 	current := &task.Task{
@@ -869,6 +926,7 @@ func TestFallbackWorkspaceIsRemovedWhenInputCopyFails(t *testing.T) {
 	}
 
 	normalized := &pkg.NormalizedPackage{
+		Profile: pkg.PackageProfile{HasAppServiceJS: true},
 		Pages:   []pkg.PageIR{{Path: "pages/home/index"}},
 		Scripts: []pkg.ScriptIR{{Path: "pages/home/index.js", Content: "Page({})", Source: "native"}},
 	}

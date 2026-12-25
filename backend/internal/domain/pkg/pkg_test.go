@@ -32,6 +32,25 @@ func TestSupportsNativeRecoveryIsAnyOfFiveMarkers(t *testing.T) {
 	}
 }
 
+func TestSupportsFallbackRecoveryRequiresMainRuntimeEntry(t *testing.T) {
+	cases := []struct {
+		name    string
+		profile PackageProfile
+		want    bool
+	}{
+		{"empty", PackageProfile{}, false},
+		{"workers-only", PackageProfile{HasWorkersJS: true}, false},
+		{"config-only", PackageProfile{HasAppConfigJSON: true}, false},
+		{"app-service", PackageProfile{HasAppServiceJS: true}, true},
+		{"game-js", PackageProfile{HasGameJS: true, IsGamePackage: true}, true},
+	}
+	for _, tc := range cases {
+		if got := tc.profile.SupportsFallbackRecovery(); got != tc.want {
+			t.Fatalf("%s: SupportsFallbackRecovery()=%v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestNewManifestIRInitializesIndependentMaps(t *testing.T) {
 	first := NewManifestIR()
 	second := NewManifestIR()

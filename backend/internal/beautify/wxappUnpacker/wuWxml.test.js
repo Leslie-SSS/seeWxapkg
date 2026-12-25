@@ -352,3 +352,78 @@ test('bounded generated static ASTs never invoke embedded functions', () => {
         delete globalThis.__seewxFuzzMarker;
     }
 });
+
+test('WeChat 4.x immediately invoked page modules contribute local registry tables', () => {
+    const code = [
+        'function np_0(){var nv_module={nv_exports:{}};return nv_module.nv_exports;}',
+        'var pageA = (function (helper) {',
+        '  return function (e, s, r, gg) {',
+        '    var e_ = {};',
+        '    if (typeof __WXML_GLOBAL__ !== "undefined") { e_ = __WXML_GLOBAL__.e_; }',
+        '    var d_ = {};',
+        '    var f_ = {};',
+        '    var x = ["pages/a/index.wxml", "tpl/shared.wxml"];',
+        '    function nv_require() { return {msg: np_0}; }',
+        '    var m0 = function (e, t, n) { n._n("view", "", {}); return n; };',
+        '    e_[x[0]] = {f: m0, j: null, i: null, ti: "", ic: ""};',
+        '    d_[x[0]] = {};',
+        '    f_["utils/msg.wxs"] = np_0;',
+        '    if (path && e_[path]) { e_[path].call(null); }',
+        '  };',
+        '})(__WXML_GLOBAL__);',
+        'var pageB = (function () { return function () {',
+        '  var e_ = {}; var d_ = {}; var f_ = {};',
+        '  var x = ["pages/b/index.wxml"];',
+        '  var m1 = function (e, t, n) { n._n("text", "", {}); return n; };',
+        '  e_[x[0]] = {f: m1};',
+        '  d_[x[0]] = {};',
+        '}})();',
+    ].join('\n');
+    const {registries} = extractWxmlRegistries(code);
+    assert.deepEqual(Object.keys(registries.e_).sort(), ['pages/a/index.wxml', 'pages/b/index.wxml']);
+    assert.deepEqual(registries.e_['pages/a/index.wxml'].__seewxXPool, ['pages/a/index.wxml', 'tpl/shared.wxml']);
+    assert.deepEqual(registries.e_['pages/b/index.wxml'].__seewxXPool, ['pages/b/index.wxml']);
+    assert.equal(registries.e_['pages/a/index.wxml'].f.__staticFunction, true);
+    assert.deepEqual(Object.keys(registries.d_).sort(), ['pages/a/index.wxml', 'pages/b/index.wxml']);
+    assert.equal(registries.f_['utils/msg.wxs'].__staticFunction, true);
+});
+
+test('module registry traversal ignores nested decoy helpers and never executes package code', () => {
+    const code = [
+        'var pageA = (function () { return function () {',
+        '  var e_ = {}; var d_ = {}; var f_ = {};',
+        '  var x = ["pages/real/index.wxml"];',
+        '  function decoy() { e_["pages/decoy/index.wxml"] = {f: function(){}}; }',
+        '  function shadowed(e_) { e_["pages/shadowed/index.wxml"] = {f: function(){}}; }',
+        '  var renderer = function(){ return {}; };',
+        '  e_[x[0]] = {f: renderer};',
+        '  d_[x[0]] = {};',
+        '}})();',
+    ].join('\n');
+    const {registries} = extractWxmlRegistries(code);
+    assert.deepEqual(Object.keys(registries.e_), ['pages/real/index.wxml']);
+});
+
+test('empty frame candidate diagnostics are rolled back before the next source', () => {
+    const diagnostics = require('./wuDiagnostics.js');
+    const wuWxapkg = require('./wuWxapkg.js');
+    const marker = 'test.placeholder_frame';
+    return new Promise(resolve => {
+        wuWxapkg.dispatchFrameSources(
+            ['placeholder.js', 'real.js'],
+            (source, done) => {
+                if (source === 'placeholder.js') {
+                    diagnostics.partial(marker, 'placeholder has no renderer', source);
+                    done({empty: true});
+                    return;
+                }
+                done({});
+                resolve();
+            },
+            () => {}
+        );
+    }).then(() => {
+        const report = diagnostics.snapshot();
+        assert.equal(report.diagnostics.some(item => item.code === marker), false);
+    });
+});

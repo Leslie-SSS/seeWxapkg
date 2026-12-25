@@ -108,6 +108,19 @@ function evaluateKnownCondition(node, env) {
     }
 }
 
+function programDeclaresCommonStylesheets(program) {
+    let declared = false;
+    walk(program, node => {
+        if (
+            node.type === 'VariableDeclarator' &&
+            node.id &&
+            node.id.type === 'Identifier' &&
+            node.id.name === '__COMMON_STYLESHEETS__'
+        ) declared = true;
+    });
+    return declared;
+}
+
 /**
  * Recover the compiler's `_C` stylesheet table without executing package code.
  * Supports both the legacy array literal and 4.x object-table assignments.
@@ -120,8 +133,10 @@ function extractStaticStylesheetData(code) {
 
     // Discover aliases from direct program bindings and the canonical top-level
     // setCssToHead function only. Nested/shadowed functions never participate.
+    // 4.x bundles may also expose the shared table as __COMMON_STYLESHEETS__
+    // and initialize setCssToHead inside a module wrapper.
     const bindingCandidates = [...topLevelBindings, ...setCssBindings];
-    const tracked = new Set(['_C']);
+    const tracked = new Set(['_C', '__COMMON_STYLESHEETS__']);
     let changed = true;
     while (changed) {
         changed = false;
@@ -213,6 +228,19 @@ function extractStaticStylesheetData(code) {
         }
     }
 
+    if (
+        !hasOwn(env, '_C') &&
+        !hasOwn(env, '__COMMON_STYLESHEETS__') &&
+        programDeclaresCommonStylesheets(program)
+    ) {
+        // WeChat 4.x may declare the shared table inside a page module wrapper
+        // even when it is empty. Any real references to omitted shared styles
+        // are still reported individually as unresolved imports below.
+        env.__COMMON_STYLESHEETS__ = {};
+    }
+    if (!hasOwn(env, '_C') && hasOwn(env, '__COMMON_STYLESHEETS__')) {
+        env._C = env.__COMMON_STYLESHEETS__;
+    }
     if (!hasOwn(env, '_C') || (!Array.isArray(env._C) && (!env._C || typeof env._C !== 'object'))) {
         throw new Error('No statically recoverable _C stylesheet table was found');
     }
@@ -438,6 +466,11 @@ function doWxss(dir, cb, mainDir, nowDir) {
         for (let name of files) {
             if (name != frameFile) {
                 wu.get(name, code => {
+                    // WeChat 4.x page scaffolds are HTML documents whose inline
+                    // script only calls setCssToHead with an empty stylesheet.
+                    // The real shared styles live in app-wxss.js, so parsing the
+                    // HTML markup as JavaScript would only report a false failure.
+                    if (/\.html?$/i.test(name) && code.trimStart().startsWith('<')) return;
                     code = code.replace(/display:-webkit-box;display:-webkit-flex;/gm, '');
                     code = code.slice(0, code.indexOf("\n"));
                     if (code.indexOf("setCssToHead(") > -1) {

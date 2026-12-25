@@ -149,3 +149,59 @@ test('4.x shared WXSS is recovered without path selectors, execution, parser fai
     fs.rmSync(directory, {recursive: true, force: true});
   }
 });
+
+test('nested 4.x setCssToHead with an empty __COMMON_STYLESHEETS__ table is not a parse failure', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var page = (function () { return function () {',
+    '  var __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    '  var setCssToHead = function(file, _xcInvalid, info) { var _C = __COMMON_STYLESHEETS__; return _C; };',
+    '  var __wxAppCode__ = {};',
+    '  __wxAppCode__["pages/a/index.wxss"] = setCssToHead([".", [1], "local{a:b}"]);',
+    '}; })();',
+  ].join('\n'));
+  assert.deepEqual(table, {});
+});
+
+test('nested 4.x shared stylesheet assignments populate the common table', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    'if (!__COMMON_STYLESHEETS__.hasOwnProperty("./common.wxss")) __COMMON_STYLESHEETS__["./common.wxss"] = [".", [1], "common{a:b}"];',
+    'var setCssToHead = function(file, _xcInvalid, info) { var _C = __COMMON_STYLESHEETS__; return _C; };',
+    'var __wxAppCode__ = {};',
+    '__wxAppCode__["pages/a/index.wxss"] = setCssToHead([[2, "./common.wxss"]]);',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table), ['./common.wxss']);
+  assert.deepEqual(table['./common.wxss'], ['.', [1], 'common{a:b}']);
+});
+
+
+test('4.x HTML guide scaffolds do not trigger WXSS static parse failures', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html.'));
+  fs.mkdirSync(path.join(directory, 'pages', 'a'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'app-wxss.js'),
+    [
+      'var _C = {};',
+      'var setCssToHead = function(file, _xcInvalid, info) { return file; };',
+      'var __wxAppCode__ = {};',
+      '__wxAppCode__["pages/a/index.wxss"] = setCssToHead([".", [1], "page-a{color:red}"], undefined, {path: "./pages/a/index.wxss"});',
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(directory, 'pages', 'a', 'index.html'),
+    '<script>setCssToHead([], undefined, {path: "./pages/a/index.html"})();</script>'
+  );
+  const before = diagnostics.snapshot().diagnostics.length;
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const newDiagnostics = diagnostics.snapshot().diagnostics.slice(before);
+    assert.equal(newDiagnostics.some(item => item.code === 'fallback.wxss.static_parse_failed'), false);
+    const css = fs.readFileSync(path.join(directory, 'pages', 'a', 'index.wxss'), 'utf8');
+    assert.match(css, /page-a\s*\{/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -97,3 +97,27 @@ test('fallback writers never pass package content directly to path.resolve', () 
     assert.doesNotMatch(source, /wu\.save\s*\(\s*path\.resolve\s*\(/);
   }
 });
+
+test('WeChat 4.x subpackage entries without pages are accepted without a fallback warning', async () => {
+  const testRoot = fs.mkdtempSync('/tmp/seewx-config-4x.');
+  const packageRoot = path.join(testRoot, 'package');
+  fs.mkdirSync(packageRoot);
+  const configFile = path.join(packageRoot, 'app-config.json');
+  fs.writeFileSync(configFile, JSON.stringify({
+    entryPagePath: 'pages/home.html',
+    pages: ['pages/home.html', 'pkg/detail/index.html'],
+    subPackages: [{ root: 'pkg', independent: true }],
+  }));
+  const before = diagnostics.snapshot().diagnostics.length;
+  try {
+    await runConfig(configFile);
+    const added = diagnostics.snapshot().diagnostics.slice(before);
+    assert.equal(added.some(item => item.code === 'fallback.config.subpackage_pages_invalid'), false);
+    const app = JSON.parse(fs.readFileSync(path.join(packageRoot, 'app.json'), 'utf8'));
+    assert.equal(app.subPackages[0].independent, true);
+    assert.equal(app.subPackages[0].root, 'pkg/');
+    assert.deepEqual(app.subPackages[0].pages, []);
+  } finally {
+    fs.rmSync(testRoot, { recursive: true, force: true });
+  }
+});

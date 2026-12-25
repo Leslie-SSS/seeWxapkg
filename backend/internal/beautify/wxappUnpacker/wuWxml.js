@@ -130,7 +130,7 @@ function evaluateRegistryNode(node, source, env) {
 // extraction, mirroring the per-entry tolerance of member assignments.
 // Non-object inits (e.g. an undefined placeholder before member assignments)
 // are tolerated and leave the registry untouched.
-function mergeRegistryInit(registry, node, code, env) {
+function mergeRegistryInit(registry, node, code, env, xPool = null) {
     if (!node) return;
     if (node.type === 'ObjectExpression') {
         for (const property of node.properties) {
@@ -140,7 +140,7 @@ function mergeRegistryInit(registry, node, code, env) {
                     ? String(staticEvaluate(property.key, env))
                     : String(property.key.name ?? property.key.value);
                 if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-                registry[key] = evaluateRegistryNode(property.value, code, env);
+                registry[key] = attachXPool(evaluateRegistryNode(property.value, code, env), xPool);
             } catch (error) {
                 console.warn('Skipping dynamic WXML registry entry:', error.message);
             }
@@ -152,12 +152,26 @@ function mergeRegistryInit(registry, node, code, env) {
         if (value && typeof value === 'object' && !Array.isArray(value)) {
             for (const key of Object.keys(value)) {
                 if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-                registry[key] = value[key];
+                registry[key] = attachXPool(value[key], xPool);
             }
         }
     } catch (error) {
         console.warn('Skipping dynamic WXML registry initializer:', error.message);
     }
+}
+
+// WeChat 4.x bundles may compile each page as an immediately invoked module
+// wrapper that returns a function holding its own local d_/e_/f_ and x tables.
+// The x table is module-local, so renderer entries carry a non-enumerable
+// reference to the pool that was active when the entry was assigned.
+function attachXPool(value, xPool) {
+    if (!Array.isArray(xPool) || !value || typeof value !== 'object' || Array.isArray(value)) return value;
+    try {
+        Object.defineProperty(value, '__seewxXPool', {value: xPool, enumerable: false, configurable: true});
+    } catch (error) {
+        // A frozen or exotic static value simply falls back to the shared pool.
+    }
+    return value;
 }
 
 // collectTopLevelFunctions registers every top-level function declaration of
@@ -191,90 +205,157 @@ function extractWxmlRegistries(code, initialEnv) {
     };
 
     const registryNames = new Set(Object.keys(registries));
+    const processedFunctions = new Set();
 
-    // Registry setup emitted by WeChat is a top-level straight-line sequence.
-    // Walking the whole AST would also collect assignments in uncalled helper
-    // functions and dead branches, corrupting the recovered file registry.
-    for (const statement of ast.body) {
-        if (statement.type === 'FunctionDeclaration') {
-            if (statement.id && registryNames.has(statement.id.name)) {
-                throw new Error(`WXML registry is shadowed: ${statement.id.name}`);
-            }
-            if (statement.id) {
-                // WeChat 4.x bundles declare wxs modules as bare top-level
-                // function declarations (function np_0(){...}) that the nnm
-                // require-map and the f_ registry reference by name. Register
-                // them so those identifier references resolve during static
-                // evaluation instead of failing the whole extraction.
-                env[statement.id.name] = sourceFunction(statement, code, env);
-            }
-            continue;
+    // Registry setup emitted by WeChat is straight-line code in either the
+    // top-level bundle or an immediately invoked module wrapper that returns
+    // the function containing the local registry tables. Arbitrary named
+    // helper functions and branches are never traversed, so decoys remain
+    // ignored and no package code is executed.
+    function xPoolOf(scopeEnv) {
+        return Array.isArray(scopeEnv.x) ? scopeEnv.x : null;
+    }
+
+    function processFunctionBody(fn, parentEnv) {
+        if (!fn || !fn.body || fn.body.type !== 'BlockStatement' || processedFunctions.has(fn)) return;
+        processedFunctions.add(fn);
+        const localEnv = Object.assign(Object.create(null), parentEnv);
+        for (const param of fn.params || []) {
+            if (param.type === 'Identifier') localEnv[param.name] = undefined;
         }
-        if (statement.type === 'EmptyStatement') continue;
-        if (statement.type === 'BlockStatement') {
-            // A bare `{...}` at statement position is the nnm require-map data
-            // block when the IIFE invocation cut was unavailable; it carries no
-            // registry assignments.
-            continue;
-        }
-        if (statement.type === 'IfStatement') {
-            // Registry setup emitted by the compiler is straight-line.
-            // Conditional statements (such as the path dispatcher at the end
-            // of the bundle) carry no registry data, and a dynamic test must
-            // not fail the whole extraction.
-            continue;
-        }
-        if (statement.type === 'VariableDeclaration') {
-            for (const declaration of statement.declarations) {
-                if (declaration.id.type !== 'Identifier' || !declaration.init) continue;
-                if (registryNames.has(declaration.id.name)) {
-                    // Some compiler shapes initialize a registry with an object
-                    // literal (`var d_ = {...}`); merge it in instead of treating
-                    // the declaration as a shadow.
-                    mergeRegistryInit(registries[declaration.id.name], declaration.init, code, env);
-                    continue;
-                }
-                try {
-                    env[declaration.id.name] = evaluateRegistryNode(declaration.init, code, env);
-                } catch (error) {
-                    // Dynamic runtime variables are intentionally ignored.
-                }
-            }
-            continue;
-        }
-        if (statement.type !== 'ExpressionStatement') {
-            throw new Error(`Unsupported WXML registry statement: ${statement.type}`);
-        }
-        if (statement.expression.type !== 'AssignmentExpression') {
-            // Real 4.x bundles interleave non-assignment expression statements
-            // (e.g. renderer bootstrap calls) with the registry assignments.
-            // They carry no registry data and must not fail the extraction.
-            continue;
-        }
-        const node = statement.expression;
-        if (node.operator !== '=') throw new Error(`Unsupported WXML registry assignment: ${node.operator}`);
-        if (node.left.type === 'Identifier') {
-            if (registryNames.has(node.left.name)) {
-                mergeRegistryInit(registries[node.left.name], node.right, code, env);
-                continue;
-            }
-            try {
-                env[node.left.name] = evaluateRegistryNode(node.right, code, env);
-            } catch (error) {
-                // Dynamic assignment.
-            }
-            continue;
-        }
-        if (node.left.type !== 'MemberExpression' || node.left.object.type !== 'Identifier') continue;
-        const registry = registries[node.left.object.name];
-        if (!registry) continue;
-        try {
-            registry[propertyName(node.left, env)] = evaluateRegistryNode(node.right, code, env);
-        } catch (error) {
-            console.warn('Skipping dynamic WXML registry entry:', error.message);
+        processStatements(fn.body.body, localEnv, true);
+    }
+
+    function maybeProcessIIFE(expression, scopeEnv) {
+        if (
+            expression &&
+            expression.type === 'CallExpression' &&
+            expression.callee &&
+            expression.callee.type === 'FunctionExpression'
+        ) {
+            processFunctionBody(expression.callee, scopeEnv);
         }
     }
 
+    function processStatements(statements, scopeEnv, tolerateUnknown = false) {
+        for (const statement of statements) {
+            if (statement.type === 'FunctionDeclaration') {
+                if (statement.id && registryNames.has(statement.id.name)) {
+                    if (tolerateUnknown) continue;
+                    throw new Error(`WXML registry is shadowed: ${statement.id.name}`);
+                }
+                if (statement.id) {
+                    // WeChat 4.x bundles declare wxs modules as bare top-level
+                    // function declarations (function np_0(){...}) that the nnm
+                    // require-map and the f_ registry reference by name. Register
+                    // them so those identifier references resolve during static
+                    // evaluation instead of failing the whole extraction.
+                    scopeEnv[statement.id.name] = sourceFunction(statement, code, scopeEnv);
+                }
+                continue;
+            }
+            if (statement.type === 'EmptyStatement') continue;
+            if (statement.type === 'BlockStatement') {
+                // A bare `{...}` at statement position is the nnm require-map data
+                // block when the IIFE invocation cut was unavailable; it carries no
+                // registry assignments.
+                continue;
+            }
+            if (statement.type === 'IfStatement') {
+                // Registry setup emitted by the compiler is straight-line.
+                // Conditional statements (such as the path dispatcher at the end
+                // of the bundle) carry no registry data, and a dynamic test must
+                // not fail the whole extraction.
+                continue;
+            }
+            if (statement.type === 'ReturnStatement') {
+                if (statement.argument && statement.argument.type === 'FunctionExpression') {
+                    processFunctionBody(statement.argument, scopeEnv);
+                } else if (statement.argument) {
+                    maybeProcessIIFE(statement.argument, scopeEnv);
+                }
+                continue;
+            }
+            if (statement.type === 'VariableDeclaration') {
+                for (const declaration of statement.declarations) {
+                    if (declaration.id.type !== 'Identifier' || !declaration.init) continue;
+                    if (registryNames.has(declaration.id.name)) {
+                        // Some compiler shapes initialize a registry with an object
+                        // literal (`var d_ = {...}`); merge it in instead of treating
+                        // the declaration as a shadow.
+                        mergeRegistryInit(
+                            registries[declaration.id.name],
+                            declaration.init,
+                            code,
+                            scopeEnv,
+                            declaration.id.name === 'e_' ? xPoolOf(scopeEnv) : null
+                        );
+                        continue;
+                    }
+                    try {
+                        scopeEnv[declaration.id.name] = evaluateRegistryNode(declaration.init, code, scopeEnv);
+                    } catch (error) {
+                        // Dynamic runtime variables are intentionally ignored.
+                    }
+                    maybeProcessIIFE(declaration.init, scopeEnv);
+                }
+                continue;
+            }
+            if (statement.type !== 'ExpressionStatement') {
+                if (tolerateUnknown) continue;
+                throw new Error(`Unsupported WXML registry statement: ${statement.type}`);
+            }
+            if (statement.expression.type !== 'AssignmentExpression') {
+                // Real 4.x bundles interleave non-assignment expression statements
+                // (e.g. renderer bootstrap calls) with the registry assignments.
+                // They carry no registry data and must not fail the extraction.
+                maybeProcessIIFE(statement.expression, scopeEnv);
+                continue;
+            }
+            const node = statement.expression;
+            if (node.operator !== '=') {
+                if (tolerateUnknown) continue;
+                throw new Error(`Unsupported WXML registry assignment: ${node.operator}`);
+            }
+            if (node.left.type === 'Identifier') {
+                if (registryNames.has(node.left.name)) {
+                    mergeRegistryInit(
+                        registries[node.left.name],
+                        node.right,
+                        code,
+                        scopeEnv,
+                        node.left.name === 'e_' ? xPoolOf(scopeEnv) : null
+                    );
+                } else {
+                    try {
+                        scopeEnv[node.left.name] = evaluateRegistryNode(node.right, code, scopeEnv);
+                    } catch (error) {
+                        // Dynamic assignment.
+                    }
+                }
+                maybeProcessIIFE(node.right, scopeEnv);
+                continue;
+            }
+            if (node.left.type === 'MemberExpression' && node.left.object.type === 'Identifier') {
+                const registry = registries[node.left.object.name];
+                if (!registry) {
+                    maybeProcessIIFE(node.right, scopeEnv);
+                    continue;
+                }
+                try {
+                    const key = propertyName(node.left, scopeEnv);
+                    let value = evaluateRegistryNode(node.right, code, scopeEnv);
+                    if (registry === registries.e_) value = attachXPool(value, xPoolOf(scopeEnv));
+                    registry[key] = value;
+                } catch (error) {
+                    console.warn('Skipping dynamic WXML registry entry:', error.message);
+                }
+            }
+            maybeProcessIIFE(node.right, scopeEnv);
+        }
+    }
+
+    processStatements(ast.body, env);
     return {env, registries};
 }
 
@@ -825,42 +906,68 @@ function doFrame(name, cb, order, mainDir) {
                 const jsonEnd = code.indexOf('};', nnmIdx + 'var nnm='.length);
                 if (jsonEnd !== -1) json = code.slice(nnmIdx + 'var nnm='.length, jsonEnd + 1);
             }
-            // Slice out the require bootstrap and the trailing path dispatcher so
-            // the registry walk sees only the straight-line d_/e_/f_ assignments.
-            // When a marker is absent the whole file is kept; extractWxmlRegistries
-            // tolerates the dispatcher instead of failing the extraction.
-            const before = "\nvar nv_require=function(){var nnm=";
-            const beforeIdx = oriCode.lastIndexOf(before);
-            if (beforeIdx !== -1) code = code.slice(beforeIdx + before.length);
-            const pathIdx = code.lastIndexOf("if(path&&e_[path]){");
-            if (pathIdx !== -1) code = code.slice(0, pathIdx);
-            // Cut through the nv_require IIFE invocation (`...}()`) so the walk
-            // starts at the d_/e_/f_ assignments. The search starts after the
-            // nnm map (offset by its length in the sliced code, or by its
-            // absolute position when the bootstrap marker is absent) so that a
-            // `()\n` inside a renderer body is never mistaken for the
-            // invocation. Without an nnm map the data block is stripped instead.
-            const searchFrom = beforeIdx !== -1
-                ? json.length + 1
-                : (nnmIdx !== -1 ? nnmIdx + json.length + 1 : -1);
-            // String.prototype.search ignores a fromIndex argument; the helper
-            // uses indexOf so the search really starts after the nnm map.
-            code = cutRequireBootstrap(code, searchFrom);
             let rD = {}, rE = {}, rF = {}, requireInfo = {}, x = {};
+            const topEnv = collectTopLevelFunctions(oriCode);
+            let extracted = null;
+            let extractionError = null;
+            // First try the full bundle: WeChat 4.x wraps page modules in
+            // immediately invoked functions whose returned bodies hold local
+            // d_/e_/f_/x tables. The walker enters those wrappers structurally
+            // instead of relying on text slicing boundaries.
             try {
-                const extracted = extractWxmlRegistries(code, collectTopLevelFunctions(oriCode));
+                const full = extractWxmlRegistries(oriCode, topEnv);
+                if (Object.keys(full.registries.e_).length > 0) extracted = full;
+            } catch (err) {
+                extractionError = err;
+            }
+            if (!extracted) {
+                // Fallback for legacy bundles that need the nv_require
+                // bootstrap and trailing path dispatcher sliced away. When a
+                // marker is absent the whole file is kept; extractWxmlRegistries
+                // tolerates the dispatcher instead of failing the extraction.
+                let slicedCode = oriCode;
+                const before = "\nvar nv_require=function(){var nnm=";
+                const beforeIdx = oriCode.lastIndexOf(before);
+                if (beforeIdx !== -1) slicedCode = slicedCode.slice(beforeIdx + before.length);
+                const pathIdx = slicedCode.lastIndexOf("if(path&&e_[path]){");
+                if (pathIdx !== -1) slicedCode = slicedCode.slice(0, pathIdx);
+                // Cut through the nv_require IIFE invocation (`...}()`) so the
+                // walk starts at the d_/e_/f_ assignments. The search starts after
+                // the nnm map (offset by its length in the sliced code, or by its
+                // absolute position when the bootstrap marker is absent) so that
+                // a `()\n` inside a renderer body is never mistaken for the
+                // invocation. Without an nnm map the data block is stripped instead.
+                const searchFrom = beforeIdx !== -1
+                    ? json.length + 1
+                    : (nnmIdx !== -1 ? nnmIdx + json.length + 1 : -1);
+                // String.prototype.search ignores a fromIndex argument; the helper
+                // uses indexOf so the search really starts after the nnm map.
+                slicedCode = cutRequireBootstrap(slicedCode, searchFrom);
+                try {
+                    extracted = extractWxmlRegistries(slicedCode, topEnv);
+                    extractionError = null;
+                } catch (err) {
+                    extractionError = err;
+                }
+            }
+            if (extracted) {
                 rD = extracted.registries.d_;
                 rE = extracted.registries.e_;
                 rF = extracted.registries.f_;
                 if (extracted.env.x && typeof extracted.env.x === 'object') x = extracted.env.x;
-
                 if (json) {
-                    const wrapped = parseScript('(' + json + ')');
-                    requireInfo = evaluateRegistryNode(wrapped.body[0].expression, '(' + json + ')', extracted.env) || {};
+                    try {
+                        const wrapped = parseScript('(' + json + ')');
+                        requireInfo = evaluateRegistryNode(wrapped.body[0].expression, '(' + json + ')', extracted.env) || {};
+                    } catch (error) {
+                        requireInfo = {};
+                        diagnostics.partial('fallback.wxml.registry_parse_failed', `WXML static registry extraction failed: ${error.message}`, name);
+                    }
                 }
-            } catch (err) {
-                diagnostics.partial('fallback.wxml.registry_parse_failed', `WXML static registry extraction failed: ${err.message}`, name);
-                console.error("WXML static extraction failed. WXML files might be missing. Error:", err.message);
+            } else {
+                const message = extractionError ? extractionError.message : 'unknown extraction error';
+                diagnostics.partial('fallback.wxml.registry_parse_failed', `WXML static registry extraction failed: ${message}`, name);
+                console.error("WXML static extraction failed. WXML files might be missing. Error:", message);
             }
             let dir = mainDir || path.dirname(name), pF = [];
             for (let info in rF) if (rF[info] && rF[info].__staticFunction) {
@@ -903,11 +1010,13 @@ function doFrame(name, cb, order, mainDir) {
                 }
             }
             for (let entryName in rE) {
-                const renderer = rE[entryName] && rE[entryName].f;
+                const entry = rE[entryName];
+                const renderer = entry && entry.f;
                 if (!renderer || typeof renderer.toString !== 'function') continue;
                 const output = resolveWxmlOutput(dir, entryName, name);
                 if (!output) continue;
-                tryWxml(dir, output, renderer.toString(), z, x, rD[entryName] || {}, wxsList, moreInfo);
+                const entryX = entry && Array.isArray(entry.__seewxXPool) ? entry.__seewxXPool : x;
+                tryWxml(dir, output, renderer.toString(), z, entryX, rD[entryName] || {}, wxsList, moreInfo);
             }
             if (Object.keys(rE).length === 0) {
                 diagnostics.partial('fallback.wxml.no_static_entries', 'No statically recoverable WXML renderer entries were found; runtime bundle was preserved.', name);

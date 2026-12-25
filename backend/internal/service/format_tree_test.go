@@ -48,8 +48,11 @@ func TestFormatSourceTreePreservesInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Failed != 1 || !result.Partial {
-		t.Fatalf("expected one preserved failure, got %+v", result)
+	if result.Failed != 1 || result.ContentFailed != 1 || result.EngineSkipped != 0 || !result.Partial {
+		t.Fatalf("expected one preserved content failure, got %+v", result)
+	}
+	if len(result.Files) != 1 || result.Files[0].FailureKind != "content" {
+		t.Fatalf("expected content failure kind, got %+v", result.Files)
 	}
 	got, err := os.ReadFile(path)
 	if err != nil {

@@ -8,6 +8,7 @@ type PackageProfile struct {
 	IsGamePackage    bool   `json:"isGamePackage"`
 	HasAppConfigJSON bool   `json:"hasAppConfigJSON"`
 	HasAppServiceJS  bool   `json:"hasAppServiceJS"`
+	HasGameJS        bool   `json:"hasGameJS"`
 	HasWorkersJS     bool   `json:"hasWorkersJS"`
 	HasPageFrameHTML bool   `json:"hasPageFrameHTML"`
 	HasPageFrameJS   bool   `json:"hasPageFrameJS"`
@@ -18,4 +19,12 @@ type PackageProfile struct {
 
 func (p PackageProfile) SupportsNativeRecovery() bool {
 	return p.HasAppConfigJSON || p.HasAppServiceJS || p.HasPageFrameHTML || p.HasPageFrameJS || p.HasAppWxssJS
+}
+
+// SupportsFallbackRecovery mirrors the runtime entry files that the bundled
+// wxappUnpacker requires before it can split a package. A package without
+// app-service.js or game.js is treated by that engine as an independent
+// subpackage that needs the main package runtime.
+func (p PackageProfile) SupportsFallbackRecovery() bool {
+	return p.HasAppServiceJS || p.HasGameJS
 }

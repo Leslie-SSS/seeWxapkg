@@ -60,8 +60,7 @@ type Config struct {
 }
 
 const (
-	defaultFormatMaxFileSize = 2 * 1024 * 1024
-	defaultWorkerMemoryMB    = 384
+	defaultWorkerMemoryMB = 384
 )
 
 // ConfigFromParams creates a Config from individual parameters
@@ -88,20 +87,22 @@ type Request struct {
 
 // Response represents a beautify response
 type Response struct {
-	Success   bool   `json:"success"`
-	Status    string `json:"status,omitempty"`
-	Content   string `json:"content"`
-	Formatter string `json:"formatter,omitempty"`
-	Error     string `json:"error,omitempty"`
-	Warning   string `json:"warning,omitempty"`
+	Success     bool   `json:"success"`
+	Status      string `json:"status,omitempty"`
+	Content     string `json:"content"`
+	Formatter   string `json:"formatter,omitempty"`
+	Error       string `json:"error,omitempty"`
+	Warning     string `json:"warning,omitempty"`
+	FailureKind string `json:"failureKind,omitempty"`
 }
 
 type Result struct {
-	Content   []byte
-	Status    string
-	Formatter string
-	Warning   string
-	Error     error
+	Content     []byte
+	Status      string
+	Formatter   string
+	Warning     string
+	FailureKind string
+	Error       error
 }
 
 // NewService creates a new beautify service
@@ -204,7 +205,6 @@ func (s *Service) startServer(beautifyDir string, port int) error {
 	if s.deobfuscate {
 		deobfuscateStr = "true"
 	}
-	formatMaxFileSize := positiveEnvInt("BEAUTIFY_FORMAT_MAX_FILE_SIZE", defaultFormatMaxFileSize)
 	workerMemoryMB := positiveEnvInt("BEAUTIFY_WORKER_MEMORY_MB", defaultWorkerMemoryMB)
 	// The pool size is operator-tunable (fewer workers lower peak memory);
 	// the container env wins over the baked default of two.
@@ -216,7 +216,6 @@ func (s *Service) startServer(beautifyDir string, port int) error {
 		fmt.Sprintf("BEAUTIFY_PORT=%d", port),
 		"BEAUTIFY_HOST=127.0.0.1",
 		fmt.Sprintf("MAX_CONTENT_SIZE=%d", s.maxFileSize),
-		fmt.Sprintf("BEAUTIFY_FORMAT_MAX_FILE_SIZE=%d", formatMaxFileSize),
 		fmt.Sprintf("BEAUTIFY_WORKER_MEMORY_MB=%d", workerMemoryMB),
 		fmt.Sprintf("BEAUTIFY_JOB_TIMEOUT_MS=%d", s.timeout.Milliseconds()),
 		"BEAUTIFY_QUEUE_SIZE=32",
@@ -417,9 +416,25 @@ func (s *Service) BeautifyDetailed(content []byte, filename string) Result {
 		if errText == "" {
 			errText = "formatter reported failure"
 		}
+		failureKind := response.FailureKind
+		if failureKind == "" {
+			if response.Success {
+				// A sidecar-rejected file (for example invalid input syntax) is
+				// a content outcome, not an outage of the formatter service.
+				failureKind = "content"
+			} else {
+				failureKind = "engine"
+			}
+		}
 		result.Content = content
+		result.FailureKind = failureKind
 		result.Error = fmt.Errorf("%s", errText)
-		s.circuitBreaker.RecordFailure()
+		// Only engine/resource failures indicate the formatter service is
+		// unhealthy. Per-file parse failures must not open the circuit breaker
+		// and skip unrelated files from other tasks.
+		if failureKind != "content" {
+			s.circuitBreaker.RecordFailure()
+		}
 		return result
 	}
 	if status == "formatted" || status == "unchanged" {

@@ -96,6 +96,75 @@ func TestBeautifyReturnsOriginalOnSidecarFailure(t *testing.T) {
 	}
 }
 
+func TestBeautifyContentFailureDoesNotOpenCircuit(t *testing.T) {
+	input := []byte("const x = ;")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(Response{
+			Success:     true,
+			Status:      "failed",
+			Content:     string(input),
+			Warning:     "JavaScript formatting failed; original content preserved: Unexpected token",
+			FailureKind: "content",
+		})
+	}))
+	defer server.Close()
+
+	svc := &Service{
+		enabled:        true,
+		serverURL:      server.URL,
+		httpClient:     server.Client(),
+		timeout:        time.Second,
+		maxFileSize:    1024,
+		circuitBreaker: NewCircuitBreakerWithConfig(CircuitBreakerConfig{FailureThreshold: 1, SuccessThreshold: 1, Timeout: time.Second}),
+		stopCheck:      make(chan struct{}),
+	}
+	svc.setHealthy(true)
+
+	result := svc.BeautifyDetailed(input, "broken.js")
+	if result.Status != "failed" || result.FailureKind != "content" || result.Error == nil {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if string(result.Content) != string(input) {
+		t.Fatalf("content failure must preserve original content")
+	}
+	if stats := svc.circuitBreaker.GetStats(); stats["failures"].(int) != 0 || stats["state"].(string) != "closed" {
+		t.Fatalf("content parse failure must not affect circuit breaker: %+v", stats)
+	}
+}
+
+func TestBeautifyEngineFailureOpensCircuit(t *testing.T) {
+	input := []byte("const x = 1;")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(Response{
+			Success:     true,
+			Status:      "failed",
+			Content:     string(input),
+			Warning:     "Beautify failed; original content preserved: Worker terminated due to reaching memory limit",
+			FailureKind: "engine",
+		})
+	}))
+	defer server.Close()
+
+	svc := &Service{
+		enabled:        true,
+		serverURL:      server.URL,
+		httpClient:     server.Client(),
+		timeout:        time.Second,
+		maxFileSize:    1024,
+		circuitBreaker: NewCircuitBreakerWithConfig(CircuitBreakerConfig{FailureThreshold: 1, SuccessThreshold: 1, Timeout: time.Second}),
+		stopCheck:      make(chan struct{}),
+	}
+	svc.setHealthy(true)
+
+	result := svc.BeautifyDetailed(input, "large.js")
+	if result.Status != "failed" || result.FailureKind != "engine" {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if stats := svc.circuitBreaker.GetStats(); stats["failures"].(int) != 1 || stats["state"].(string) != "open" {
+		t.Fatalf("engine failure must increment circuit breaker: %+v", stats)
+	}
+}
+
 func TestDisabledServiceStopIsSafe(t *testing.T) {
 	svc := newDisabledService()
 

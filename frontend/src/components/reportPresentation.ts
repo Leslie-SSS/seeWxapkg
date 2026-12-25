@@ -93,6 +93,7 @@ const ENGINE_COPY: Record<string, string> = {
   parser: '语法与引用检查',
   'static-verifier': '静态质量检查',
   'subpackage-guard': '分包保护模式',
+  'runtime-guard': '主运行时保护模式',
   disabled: '未启用',
 }
 

@@ -74,7 +74,12 @@ function sanitizeSubPackages(rawSubPackages, pages, dir, source) {
         if (!root) continue;
         const rootPrefix = root.endsWith('/') ? root : root + '/';
         const subPages = [];
-        if (!Array.isArray(rawSubPackage.pages)) {
+        if (rawSubPackage.pages === undefined) {
+            // WeChat 4.x app-config entries carry only root (and optional
+            // independent/plugins flags); the native manifest normalizer
+            // infers those pages from the main route list, so omission is an
+            // expected shape rather than a fallback recovery failure.
+        } else if (!Array.isArray(rawSubPackage.pages)) {
             diagnostics.partial('fallback.config.subpackage_pages_invalid', `Subpackage ${root} pages is not an array.`, source);
         } else {
             for (const rawPage of rawSubPackage.pages) {

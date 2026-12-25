@@ -164,11 +164,20 @@ function nextFrameCandidate(sources, index, result) {
 }
 
 function dispatchFrameSources(sources, doFrame, onDone, beforeLoad = () => {}) {
+    const diagnostics = require('./wuDiagnostics.js');
     const load = (index) => {
         beforeLoad(sources[index], index);
+        const checkpoint = diagnostics.checkpoint();
         doFrame(sources[index], (result) => {
             onDone(result);
-            if (nextFrameCandidate(sources, index, result)) load(index + 1);
+            if (nextFrameCandidate(sources, index, result)) {
+                // A placeholder renderer (for example an empty 4.x page-frame.js)
+                // legitimately yields no entries before the real app-wxss.js is
+                // tried. Its diagnostics describe only the rejected candidate and
+                // must not make a later successful candidate look partial.
+                diagnostics.rollback(checkpoint);
+                load(index + 1);
+            }
         });
     };
     load(0);

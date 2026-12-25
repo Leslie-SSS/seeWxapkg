@@ -13,24 +13,27 @@ import (
 )
 
 type FormatFileResult struct {
-	Path       string `json:"path"`
-	Status     string `json:"status"`
-	Formatter  string `json:"formatter,omitempty"`
-	Warning    string `json:"warning,omitempty"`
-	Error      string `json:"error,omitempty"`
-	DurationMs int64  `json:"durationMs"`
-	InputHash  string `json:"inputHash"`
-	OutputHash string `json:"outputHash"`
+	Path        string `json:"path"`
+	Status      string `json:"status"`
+	Formatter   string `json:"formatter,omitempty"`
+	Warning     string `json:"warning,omitempty"`
+	Error       string `json:"error,omitempty"`
+	FailureKind string `json:"failureKind,omitempty"`
+	DurationMs  int64  `json:"durationMs"`
+	InputHash   string `json:"inputHash"`
+	OutputHash  string `json:"outputHash"`
 }
 
 type FormatTreeResult struct {
-	Success   bool               `json:"success"`
-	Partial   bool               `json:"partial"`
-	Formatted int                `json:"formatted"`
-	Unchanged int                `json:"unchanged"`
-	Skipped   int                `json:"skipped"`
-	Failed    int                `json:"failed"`
-	Files     []FormatFileResult `json:"files"`
+	Success       bool               `json:"success"`
+	Partial       bool               `json:"partial"`
+	Formatted     int                `json:"formatted"`
+	Unchanged     int                `json:"unchanged"`
+	Skipped       int                `json:"skipped"`
+	Failed        int                `json:"failed"`
+	ContentFailed int                `json:"contentFailed"`
+	EngineSkipped int                `json:"engineSkipped"`
+	Files         []FormatFileResult `json:"files"`
 }
 
 func FormatSourceTree(root string) (*FormatTreeResult, error) {
@@ -65,6 +68,7 @@ func FormatSourceTree(root string) (*FormatTreeResult, error) {
 		if ext == ".json" {
 			if !json.Valid(input) {
 				fileResult.Status = "failed"
+				fileResult.FailureKind = "content"
 				fileResult.Error = "invalid JSON preserved unchanged"
 			} else {
 				output = beautifyJSON(input)
@@ -84,9 +88,19 @@ func FormatSourceTree(root string) (*FormatTreeResult, error) {
 			fileResult.Status = formatted.Status
 			fileResult.Formatter = formatted.Formatter
 			fileResult.Warning = formatted.Warning
+			fileResult.FailureKind = formatted.FailureKind
 			if formatted.Error != nil {
 				fileResult.Error = formatted.Error.Error()
 			}
+		}
+
+		// Engine/resource failures (worker OOM, deadline, unavailable sidecar)
+		// preserve the original file just like a skip. They are infrastructure
+		// pressure, not a recovery-content defect, so keep the task status
+		// truthful without downgrading an otherwise complete recovery.
+		if fileResult.Status == "failed" && fileResult.FailureKind == "engine" {
+			result.EngineSkipped++
+			fileResult.Status = "skipped"
 		}
 
 		if fileResult.Status == "formatted" {
@@ -102,10 +116,14 @@ func FormatSourceTree(root string) (*FormatTreeResult, error) {
 				result.Skipped++
 			case "failed":
 				result.Failed++
+				if fileResult.FailureKind == "content" {
+					result.ContentFailed++
+				}
 			default:
 				unknownStatus := fileResult.Status
 				result.Failed++
 				fileResult.Status = "failed"
+				fileResult.FailureKind = "engine"
 				fileResult.Error = fmt.Sprintf("unknown formatter status %q", unknownStatus)
 			}
 		}

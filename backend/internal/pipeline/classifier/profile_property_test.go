@@ -29,6 +29,7 @@ func TestPackageVariantPrecedenceAcrossFeatureCombinations(t *testing.T) {
 				t.Fatal(err)
 			}
 			isGame := mask&3 != 0
+			hasGameJS := mask&1 != 0
 			isSubpackage := mask&128 != 0
 			isWechat4x := mask&(4|16|32|64) != 0
 			want := "unknown"
@@ -42,8 +43,8 @@ func TestPackageVariantPrecedenceAcrossFeatureCombinations(t *testing.T) {
 			default:
 				want = "standard"
 			}
-			if profile.SuspectedVariant != want || profile.IsGamePackage != isGame || profile.IsSubPackage != isSubpackage || profile.IsWeChat4xLike != isWechat4x {
-				t.Fatalf("mask %05b profile=%#v, want variant=%s game=%v subpackage=%v wechat4x=%v", mask, profile, want, isGame, isSubpackage, isWechat4x)
+			if profile.SuspectedVariant != want || profile.IsGamePackage != isGame || profile.HasGameJS != hasGameJS || profile.IsSubPackage != isSubpackage || profile.IsWeChat4xLike != isWechat4x {
+				t.Fatalf("mask %05b profile=%#v, want variant=%s game=%v gameJS=%v subpackage=%v wechat4x=%v", mask, profile, want, isGame, hasGameJS, isSubpackage, isWechat4x)
 			}
 		})
 	}

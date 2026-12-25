@@ -9,7 +9,7 @@
 const http = require('http');
 const { isMainThread, parentPort, Worker } = require('worker_threads');
 
-const { beautify, createResult, getRuntimeConfig, shouldSkipLargeFormatting } = require('./core');
+const { beautify, createResult, getRuntimeConfig } = require('./core');
 
 const PORT = Number.parseInt(process.env.BEAUTIFY_PORT || '3001', 10);
 const HOST = process.env.BEAUTIFY_HOST || '127.0.0.1';
@@ -25,7 +25,6 @@ function normalizeConfig(input = {}) {
     ...input,
     jobTimeoutMs: positiveInteger(input.jobTimeoutMs, defaults.jobTimeoutMs),
     maxContentSize: positiveInteger(input.maxContentSize, defaults.maxContentSize),
-    formatMaxContentSize: positiveInteger(input.formatMaxContentSize, defaults.formatMaxContentSize),
     queueSize: positiveInteger(input.queueSize, defaults.queueSize),
     workerCount: positiveInteger(input.workerCount, defaults.workerCount),
     workerMemoryMb: positiveInteger(input.workerMemoryMb, defaults.workerMemoryMb),
@@ -281,19 +280,13 @@ async function handleBeautifyRequest(req, res, config, pool) {
     return;
   }
 
-  if (shouldSkipLargeFormatting(content, type, filename, config)) {
-    writeJson(res, 200, createResult('skipped', content, {
-      warning: `JavaScript content too large for safe formatter (${contentBytes} bytes), original preserved`,
-    }));
-    return;
-  }
-
   try {
     const result = await pool.submit({ content, filename, type });
     writeJson(res, 200, result);
   } catch (error) {
     writeJson(res, 200, createResult('failed', content, {
       warning: `Beautify failed; original content preserved: ${error.message}`,
+      failureKind: 'engine',
     }));
   }
 }
@@ -338,6 +331,7 @@ if (!isMainThread) {
         id: message.id,
         result: createResult('failed', message.payload.content, {
           warning: 'Beautify worker failed; original content preserved.',
+          failureKind: 'engine',
         }),
       });
     }

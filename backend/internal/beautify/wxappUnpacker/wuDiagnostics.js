@@ -22,6 +22,18 @@ function partial(code, message, file, metadata) {
     console.error('SEEWX_RECOVERY_DIAGNOSTIC ' + JSON.stringify(item));
 }
 
+function checkpoint() {
+    return diagnostics.length;
+}
+
+function rollback(count) {
+    if (!Number.isInteger(count) || count < 0 || count >= diagnostics.length) return;
+    const removed = diagnostics.splice(count);
+    for (const item of removed) {
+        diagnosticKeys.delete(`${item.code}\0${item.file || ''}`);
+    }
+}
+
 function snapshot() {
     return {
         diagnostics: [...diagnostics],
@@ -38,6 +50,8 @@ function writeReport(outputDir) {
 
 module.exports = {
     partial,
+    checkpoint,
+    rollback,
     snapshot,
     writeReport
 };

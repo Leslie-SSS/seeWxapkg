@@ -109,6 +109,7 @@ test('beautifyJS falls back to original content with warning for broken syntax',
 
   assert.equal(result.success, true);
   assert.equal(result.status, 'failed');
+  assert.equal(result.failureKind, 'content');
   assert.equal(result.content.trim(), input);
   assert.ok(result.warning);
 });
@@ -131,6 +132,17 @@ test('beautifyCSS returns original content with warning when both formatters fai
   assert.equal(result.status, 'skipped');
   assert.equal(result.content, input);
   assert.ok(result.warning);
+});
+
+test('beautifyCSS marks unparseable stylesheet content as a content failure', async () => {
+  const input = '{--stray:1;}';
+  const result = await beautifyCSS(input);
+
+  assert.equal(result.success, true);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.failureKind, 'content');
+  assert.equal(result.content, input);
+  assert.match(result.warning, /CSS formatting failed/);
 });
 
 test('beautification is idempotent in safe and optional readability modes', async () => {
