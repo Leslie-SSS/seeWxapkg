@@ -67,7 +67,7 @@ function parseWXSS(file) {
   // every 4.x stylesheet fails the parser and the whole task is marked
   // critically broken. The leading `;?` handles both `wxcs_x: v;` and the
   // `;wxcs_x: v;` shapes the compiler emits.
-  const sanitized = stripLegacyIEOnlyDeclarations(stripWxcsDirectives(content));
+  const sanitized = stripWxcsDirectives(content);
   csstree.parse(sanitized, {
     positions: false,
     parseValue: true,
@@ -81,18 +81,11 @@ function parseWXSS(file) {
   });
 }
 
-// Legacy IE-only filter declarations (`filter: alpha(opacity=50)` and
-// `filter: progid:...`) are emitted by some older WXSS libraries. They are
-// ignored by the WeChat WebView and rejected by strict modern CSS parsers, so
-// drop them only from the verification copy while the delivered file stays
-// byte-identical.
-function stripLegacyIEOnlyDeclarations(content) {
-  return content.replace(
-    /(?:^|[;{])\s*(?:-ms-)?filter\s*:\s*(?:alpha\s*\([^()]*\)|progid\s*:[^;{}]*)\s*;?/gi,
-    match => (match.startsWith(';') ? ';' : match.startsWith('{') ? '{' : '')
-  );
-}
-
+// Removes 4.x wxcs_* runtime directives and legacy IE-only filter declarations
+// (`filter: alpha(opacity=50)`, `filter: progid:...`) from the verification
+// copy only. The delivered file stays byte-identical. The scanner skips strings
+// and comments and only matches the exact property name, so custom properties
+// and prefixed properties such as -webkit-filter are preserved.
 function stripWxcsDirectives(content) {
   let output = '';
   let cursor = 0;
@@ -170,12 +163,35 @@ function stripWxcsDirectives(content) {
     }
     if (declarationStart && blockDepth > 0 && parenDepth === 0) {
       const directive = content.slice(cursor).match(/^wxcs_[a-z_]+\s*:/i);
-      const end = directive ? findDeclarationEnd(content, cursor + directive[0].length) : -1;
-      if (end >= 0) {
-        cursor = end + 1;
-        if (!output.endsWith(';')) output += ';';
-        declarationStart = true;
-        continue;
+      if (directive) {
+        const end = findDeclarationEnd(content, cursor + directive[0].length);
+        if (end >= 0) {
+          cursor = end + 1;
+          if (!output.endsWith(';')) output += ';';
+          declarationStart = true;
+          continue;
+        }
+      }
+      const legacyFilter = content.slice(cursor).match(/^(?:-ms-)?filter(?![A-Za-z0-9_-])/i);
+      if (legacyFilter) {
+        const colon = skipCSSTrivia(content, cursor + legacyFilter[0].length);
+        if (content[colon] === ':') {
+          const valueStart = skipCSSTrivia(content, colon + 1);
+          if (isLegacyIEOnlyValue(content, valueStart)) {
+            const boundary = findDeclarationBoundary(content, valueStart);
+            if (boundary) {
+              if (boundary.terminator === ';') {
+                cursor = boundary.index + 1;
+                if (!output.endsWith(';')) output += ';';
+                declarationStart = true;
+              } else {
+                cursor = boundary.index;
+                declarationStart = false;
+              }
+              continue;
+            }
+          }
+        }
       }
     }
     output += character;
@@ -185,7 +201,33 @@ function stripWxcsDirectives(content) {
   return output;
 }
 
-function findDeclarationEnd(content, cursor) {
+function skipCSSTrivia(content, cursor) {
+  let index = cursor;
+  while (index < content.length) {
+    if (/\s/.test(content[index])) {
+      index += 1;
+      continue;
+    }
+    if (content.startsWith('/*', index)) {
+      const end = content.indexOf('*/', index + 2);
+      if (end < 0) return content.length;
+      index = end + 2;
+      continue;
+    }
+    break;
+  }
+  return index;
+}
+
+function isLegacyIEOnlyValue(content, cursor) {
+  const alpha = content.slice(cursor).match(/^alpha(?![A-Za-z0-9_-])/i);
+  if (alpha) return content[skipCSSTrivia(content, cursor + alpha[0].length)] === '(';
+  const progid = content.slice(cursor).match(/^progid(?![A-Za-z0-9_-])/i);
+  if (progid) return content[skipCSSTrivia(content, cursor + progid[0].length)] === ':';
+  return false;
+}
+
+function findDeclarationBoundary(content, cursor) {
   let quote = '';
   let comment = false;
   let parenDepth = 0;
@@ -227,10 +269,17 @@ function findDeclarationEnd(content, cursor) {
       bracketDepth -= 1;
       continue;
     }
-    if (parenDepth === 0 && bracketDepth === 0 && content[index] === ';') return index;
-    if (parenDepth === 0 && bracketDepth === 0 && (content[index] === '}' || content[index] === '{')) return -1;
+    if (parenDepth === 0 && bracketDepth === 0 && (content[index] === ';' || content[index] === '}')) {
+      return {index, terminator: content[index]};
+    }
+    if (parenDepth === 0 && bracketDepth === 0 && content[index] === '{') return null;
   }
-  return -1;
+  return {index: content.length, terminator: ''};
+}
+
+function findDeclarationEnd(content, cursor) {
+  const boundary = findDeclarationBoundary(content, cursor);
+  return boundary && boundary.terminator === ';' ? boundary.index : -1;
 }
 
 function isEscapedQuote(content, index) {

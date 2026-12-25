@@ -191,7 +191,7 @@ def run_drill(workdir, keep):
         raise RuntimeError(f"archive contains unsafe entries: {len(unsafe)}")
 
     extract = subprocess.run(
-        ["tar", *owner_flags, "-xzf", archive, "-C", restore],
+        ["tar", *owner_flags, "-x", "-p", "-z", "-f", archive, "-C", restore],
         capture_output=True,
         text=True,
     )

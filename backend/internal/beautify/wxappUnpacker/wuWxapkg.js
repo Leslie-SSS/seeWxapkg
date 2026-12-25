@@ -164,18 +164,16 @@ function nextFrameCandidate(sources, index, result) {
 }
 
 function dispatchFrameSources(sources, doFrame, onDone, beforeLoad = () => {}) {
-    const diagnostics = require('./wuDiagnostics.js');
     const load = (index) => {
         beforeLoad(sources[index], index);
-        const checkpoint = diagnostics.checkpoint();
         doFrame(sources[index], (result) => {
             onDone(result);
             if (nextFrameCandidate(sources, index, result)) {
                 // A placeholder renderer (for example an empty 4.x page-frame.js)
                 // legitimately yields no entries before the real app-wxss.js is
-                // tried. Its diagnostics describe only the rejected candidate and
-                // must not make a later successful candidate look partial.
-                diagnostics.rollback(checkpoint);
+                // tried. Reject only diagnostics attributed to that candidate so
+                // diagnostics emitted concurrently by config/JS/WXSS work remain.
+                diagnostics.rollbackScope(diagnostics.scopeOf(result));
                 load(index + 1);
             }
         });
@@ -191,8 +189,8 @@ function packDone(dir, cb, order) {
             console.log("Split and make up done.");
             if (!order.includes("d")) {
                 console.log("Delete files...");
-                wu.addIO(() => console.log("Deleted.\n\nFile done."));
                 for (let name in needDelete) if (needDelete[name] >= 8) wu.del(name);
+                wu.addIO(() => console.log("Deleted.\n\nFile done."));
             }
             diagnostics.writeReport(dir);
             cb();

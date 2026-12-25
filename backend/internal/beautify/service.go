@@ -358,19 +358,19 @@ func (s *Service) Beautify(content []byte, filename string) []byte {
 func (s *Service) BeautifyDetailed(content []byte, filename string) Result {
 	// Check if beautification is enabled
 	if !s.enabled {
-		return Result{Content: content, Status: "skipped", Warning: "formatter disabled"}
+		return Result{Content: content, Status: "skipped", Warning: "formatter disabled", FailureKind: "engine"}
 	}
 
 	// Check file size
 	if len(content) > s.maxFileSize {
 		log.Printf("[Beautify] File too large (%d bytes), skipping", len(content))
-		return Result{Content: content, Status: "skipped", Warning: "file exceeds formatter limit"}
+		return Result{Content: content, Status: "skipped", Warning: "file exceeds formatter limit", FailureKind: "engine"}
 	}
 
 	// Check health
 	if !s.IsHealthy() {
 		log.Printf("[Beautify] Service unhealthy, skipping file")
-		return Result{Content: content, Status: "skipped", Warning: "formatter unavailable"}
+		return Result{Content: content, Status: "skipped", Warning: "formatter unavailable", FailureKind: "engine"}
 	}
 
 	// Check the circuit only after the sidecar is healthy. Otherwise moving an
@@ -378,7 +378,7 @@ func (s *Service) BeautifyDetailed(content []byte, filename string) Result {
 	// issuing a request, leaving the breaker stuck indefinitely.
 	if s.circuitBreaker.IsOpen() {
 		log.Printf("[Beautify] Circuit breaker open, skipping file")
-		return Result{Content: content, Status: "skipped", Warning: "formatter circuit breaker open"}
+		return Result{Content: content, Status: "skipped", Warning: "formatter circuit breaker open", FailureKind: "engine"}
 	}
 
 	// Determine file type
@@ -392,7 +392,13 @@ func (s *Service) BeautifyDetailed(content []byte, filename string) Result {
 	if err != nil {
 		s.circuitBreaker.RecordFailure()
 		log.Printf("[Beautify] Formatting failed (%T), returning original", err)
-		return Result{Content: content, Status: "failed", Error: err}
+		return Result{
+			Content:     content,
+			Status:      "failed",
+			Warning:     err.Error(),
+			FailureKind: "engine",
+			Error:       err,
+		}
 	}
 
 	status := response.Status
@@ -430,16 +436,18 @@ func (s *Service) BeautifyDetailed(content []byte, filename string) Result {
 		result.FailureKind = failureKind
 		result.Error = fmt.Errorf("%s", errText)
 		// Only engine/resource failures indicate the formatter service is
-		// unhealthy. Per-file parse failures must not open the circuit breaker
-		// and skip unrelated files from other tasks.
-		if failureKind != "content" {
+		// unhealthy. Per-file parse failures still prove the service responded,
+		// so settle a half-open probe as a success instead of leaving it stuck.
+		if failureKind == "content" {
+			s.circuitBreaker.RecordSuccess()
+		} else {
 			s.circuitBreaker.RecordFailure()
 		}
 		return result
 	}
-	if status == "formatted" || status == "unchanged" {
-		s.circuitBreaker.RecordSuccess()
-	}
+	// Any non-failed response (formatted, unchanged, or skipped) proves the
+	// sidecar is reachable; this also completes a half-open probe.
+	s.circuitBreaker.RecordSuccess()
 	return result
 }
 

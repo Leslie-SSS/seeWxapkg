@@ -131,10 +131,11 @@ function extractStaticStylesheetData(code) {
     const setCssBody = findSetCssBody(program);
     const setCssBindings = setCssBody ? directBindings(setCssBody).filter(binding => binding.name === '_C') : [];
 
-    // Discover aliases from direct program bindings and the canonical top-level
-    // setCssToHead function only. Nested/shadowed functions never participate.
-    // 4.x bundles may also expose the shared table as __COMMON_STYLESHEETS__
-    // and initialize setCssToHead inside a module wrapper.
+    // Discover aliases from direct program bindings, the canonical top-level
+    // setCssToHead function, and immediately invoked module wrappers. Uncalled
+    // or dynamic-branch functions never participate. 4.x bundles may expose
+    // the shared table as __COMMON_STYLESHEETS__ or initialize it inside a
+    // module wrapper.
     const bindingCandidates = [...topLevelBindings, ...setCssBindings];
     const tracked = new Set(['_C', '__COMMON_STYLESHEETS__']);
     let changed = true;
@@ -152,18 +153,78 @@ function extractStaticStylesheetData(code) {
     }
 
     const env = Object.create(null);
+    const localScopes = [];
+
+    function trackedKind(name) {
+        for (let index = localScopes.length - 1; index >= 0; index -= 1) {
+            const scope = localScopes[index];
+            if (scope.shadows.has(name)) return 'none';
+            if (scope.aliases.has(name)) return 'local';
+        }
+        return tracked.has(name) ? 'base' : 'none';
+    }
+
+    function isTracked(name) {
+        return trackedKind(name) !== 'none';
+    }
+
+    function markAlias(name, value) {
+        env[name] = value;
+        const top = localScopes[localScopes.length - 1];
+        if (top) {
+            top.shadows.delete(name);
+            top.aliases.add(name);
+            return;
+        }
+        tracked.add(name);
+    }
+
+    function markLocalShadow(name) {
+        const top = localScopes[localScopes.length - 1];
+        if (!top) return;
+        top.aliases.delete(name);
+        top.shadows.add(name);
+    }
+
+    function mergeTrackedValue(name, value) {
+        if (!Array.isArray(value) && (!value || typeof value !== 'object')) return;
+        const existing = hasOwn(env, name) ? env[name] : undefined;
+        if (
+            !Array.isArray(value) &&
+            existing &&
+            typeof existing === 'object' &&
+            !Array.isArray(existing) &&
+            existing !== value
+        ) {
+            Object.assign(existing, value);
+            return;
+        }
+        env[name] = value;
+    }
 
     function processAssignment(assignment, shadowed) {
         if (assignment.operator !== '=') return;
         if (assignment.left.type === 'Identifier') {
-            if (!tracked.has(assignment.left.name) || shadowed.has(assignment.left.name)) return;
-            const value = evaluateStylesheetInitializer(assignment.right, assignment.left.name, env);
-            if (Array.isArray(value) || (value && typeof value === 'object')) env[assignment.left.name] = value;
+            const name = assignment.left.name;
+            if (shadowed.has(name)) return;
+            if (!isTracked(name)) {
+                const aliases = aliasIdentifiers(assignment.right);
+                if (!aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) return;
+                try {
+                    const value = evaluateStylesheetInitializer(assignment.right, name, env);
+                    if (Array.isArray(value) || (value && typeof value === 'object')) markAlias(name, value);
+                } catch (error) {
+                    // A dynamic alias cannot expand the static table safely.
+                }
+                return;
+            }
+            const value = evaluateStylesheetInitializer(assignment.right, name, env);
+            mergeTrackedValue(name, value);
             return;
         }
         if (assignment.left.type !== 'MemberExpression' || assignment.left.object.type !== 'Identifier') return;
         const tableName = assignment.left.object.name;
-        if (!tracked.has(tableName) || shadowed.has(tableName) || !hasOwn(env, tableName)) return;
+        if (!isTracked(tableName) || shadowed.has(tableName) || !hasOwn(env, tableName)) return;
         const target = env[tableName];
         if (!target || typeof target !== 'object') return;
         const key = propertyName(assignment.left, env);
@@ -178,21 +239,73 @@ function extractStaticStylesheetData(code) {
         }
     }
 
+    function isInlineFunction(node) {
+        return Boolean(node) && (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression');
+    }
+
+    function processFunctionExpression(fn, shadowed) {
+        if (!isInlineFunction(fn) || !fn.body || fn.body.type !== 'BlockStatement') return;
+        const innerShadowed = new Set(shadowed);
+        for (const param of fn.params || []) {
+            if (param.type === 'Identifier' && isTracked(param.name)) innerShadowed.add(param.name);
+        }
+        localScopes.push({aliases: new Set(), shadows: new Set()});
+        try {
+            for (const child of fn.body.body) processStatement(child, innerShadowed);
+        } finally {
+            localScopes.pop();
+        }
+    }
+
+    function processIIFE(expression, shadowed) {
+        if (!expression) return;
+        let callee = null;
+        if (expression.type === 'CallExpression' && isInlineFunction(expression.callee)) {
+            callee = expression.callee;
+        } else if (
+            expression.type === 'AssignmentExpression' &&
+            expression.operator === '=' &&
+            expression.right.type === 'CallExpression' &&
+            isInlineFunction(expression.right.callee)
+        ) {
+            callee = expression.right.callee;
+        }
+        if (callee) processFunctionExpression(callee, shadowed);
+    }
+
     function processStatement(statement, shadowed = new Set()) {
         try {
             if (statement.type === 'VariableDeclaration') {
                 for (const declaration of statement.declarations) {
-                    if (
-                        declaration.id.type !== 'Identifier' ||
-                        !declaration.init ||
-                        !tracked.has(declaration.id.name) ||
-                        shadowed.has(declaration.id.name)
-                    ) continue;
-                    const value = evaluateStylesheetInitializer(declaration.init, declaration.id.name, env);
-                    if (Array.isArray(value) || (value && typeof value === 'object')) env[declaration.id.name] = value;
+                    if (declaration.init) processIIFE(declaration.init, shadowed);
+                    if (declaration.id.type !== 'Identifier' || !declaration.init || shadowed.has(declaration.id.name)) continue;
+                    const name = declaration.id.name;
+                    if (trackedKind(name) !== 'base') {
+                        const aliases = aliasIdentifiers(declaration.init);
+                        if (aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) {
+                            try {
+                                const value = evaluateStylesheetInitializer(declaration.init, name, env);
+                                if (Array.isArray(value) || (value && typeof value === 'object')) markAlias(name, value);
+                            } catch (error) {
+                                // A dynamic alias cannot expand the static table safely.
+                            }
+                            continue;
+                        }
+                        markLocalShadow(name);
+                        continue;
+                    }
+                    const value = evaluateStylesheetInitializer(declaration.init, name, env);
+                    mergeTrackedValue(name, value);
                 }
             } else if (statement.type === 'ExpressionStatement') {
                 processExpression(statement.expression, shadowed);
+                processIIFE(statement.expression, shadowed);
+            } else if (statement.type === 'ReturnStatement') {
+                if (statement.argument && isInlineFunction(statement.argument)) {
+                    processFunctionExpression(statement.argument, shadowed);
+                } else if (statement.argument) {
+                    processIIFE(statement.argument, shadowed);
+                }
             } else if (statement.type === 'IfStatement') {
                 const condition = evaluateKnownCondition(statement.test, env);
                 if (!condition.known) return;
@@ -203,7 +316,7 @@ function extractStaticStylesheetData(code) {
                 for (const child of statement.body) {
                     if (child.type !== 'VariableDeclaration' || child.kind === 'var') continue;
                     for (const declaration of child.declarations) {
-                        if (declaration.id.type === 'Identifier' && tracked.has(declaration.id.name)) {
+                        if (declaration.id.type === 'Identifier' && isTracked(declaration.id.name)) {
                             nestedShadowed.add(declaration.id.name);
                         }
                     }
@@ -238,8 +351,16 @@ function extractStaticStylesheetData(code) {
         // are still reported individually as unresolved imports below.
         env.__COMMON_STYLESHEETS__ = {};
     }
-    if (!hasOwn(env, '_C') && hasOwn(env, '__COMMON_STYLESHEETS__')) {
-        env._C = env.__COMMON_STYLESHEETS__;
+    if (hasOwn(env, '__COMMON_STYLESHEETS__')) {
+        const common = env.__COMMON_STYLESHEETS__;
+        const isPlainTable = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+        if (!hasOwn(env, '_C')) {
+            env._C = common;
+        } else if (isPlainTable(common) && isPlainTable(env._C) && env._C !== common) {
+            for (const key of Object.keys(common)) {
+                if (!hasOwn(env._C, key)) env._C[key] = common[key];
+            }
+        }
     }
     if (!hasOwn(env, '_C') || (!Array.isArray(env._C) && (!env._C || typeof env._C !== 'object'))) {
         throw new Error('No statically recoverable _C stylesheet table was found');
@@ -585,8 +706,26 @@ function doWxss(dir, cb, mainDir, nowDir) {
                 userAgent: "iPhone"
             };
 
-            const compilerStart = scriptCode.lastIndexOf('window.__wcc_version__');
-            if (compilerStart >= 0) scriptCode = scriptCode.slice(compilerStart);
+            // Classic page-frame HTML may carry a non-JS prefix before the
+            // compiler marker. WeChat 4.x app-wxss bundles are already complete
+            // scripts that can mention this marker inside module code, so never
+            // slice a script that parses as-is (doing so creates unbalanced
+            // closing braces around module wrappers).
+            const parsesAsScript = source => {
+                try {
+                    parseScript(source);
+                    return true;
+                } catch (error) {
+                    return false;
+                }
+            };
+            if (!parsesAsScript(scriptCode)) {
+                const compilerStart = scriptCode.lastIndexOf('window.__wcc_version__');
+                if (compilerStart >= 0) {
+                    const candidate = scriptCode.slice(compilerStart);
+                    if (parsesAsScript(candidate)) scriptCode = candidate;
+                }
+            }
             let mainCode = 'window= ' + JSON.stringify(window) +
                 ';\nnavigator=' + JSON.stringify(navigator) +
                 ';\nvar __mainPageFrameReady__ = window.__mainPageFrameReady__ || function(){};var __WXML_GLOBAL__={entrys:{},defines:{},modules:{},ops:[],wxs_nf_init:undefined,total_ops:0};var __vd_version_info__=__vd_version_info__||{}' +

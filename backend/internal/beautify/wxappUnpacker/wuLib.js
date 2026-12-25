@@ -213,8 +213,12 @@ function commandExecute(cb, helper) {
     doNext();
 }
 
+function addIO(cb, ...attach) {
+    ioEvent.check(cb, ...attach);
+}
+
 module.exports = {
-    mkdirs: mkdirs, get: get, save: save, toDir: toDir, del: del, addIO: ioEvent.add,
+    mkdirs: mkdirs, get: get, save: save, toDir: toDir, del: del, addIO: addIO,
     changeExt: changeExt, CntEvent: CntEvent, scanDirByExt: scanDirByExt, commonDir: commonDir,
     commandExecute: commandExecute
 };

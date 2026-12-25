@@ -62,3 +62,10 @@ test('frame dispatcher preserves production order and completion accounting', ()
         }
     }
 });
+
+test('addIO runs an idle callback instead of dropping it', () => {
+    const wu = require('./wuLib.js');
+    let calls = 0;
+    wu.addIO(() => { calls += 1; });
+    if (calls !== 1) throw new Error(`idle addIO callback ran ${calls} times`);
+});

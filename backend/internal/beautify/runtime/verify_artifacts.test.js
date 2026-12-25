@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const {mkdtempSync, writeFileSync, rmSync} = require('node:fs');
+const {mkdtempSync, readFileSync, writeFileSync, rmSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
 
@@ -152,11 +152,27 @@ test('legacy IE-only filter declarations are tolerated during WXSS verification'
   writeFileSync(file, [
     '.legacy {',
     '    filter: alpha(opacity=50);',
+    '    filter: alpha(opacity=80);',
     '    -ms-filter: "alpha(opacity=50)";',
+    '    /* legacy fallback */ filter: alpha(opacity=30);',
+    '    filter: alpha(opacity=50) !important;',
+    '    filter: /* comment */ alpha(opacity=40);',
+    '    filter /* comment */ : alpha(opacity=20);',
+    '    filter: alpha /* comment */ (opacity=10);',
     '    filter: progid:DXImageTransform.Microsoft.gradient(startColorstr="#fff", endColorstr="#000");',
+    '    filter: progid:DXImageTransform.Microsoft.gradient(startColorstr="#000", endColorstr="#fff");',
     '    opacity: .5;',
+    '}',
+    '.modern {',
+    '    -webkit-filter: blur(2px);',
+    '    --filter: alpha(opacity=50);',
+    '    content: "filter: alpha(opacity=50)";',
     '}'
   ].join('\n'));
+  const preserved = stripWxcsDirectives(readFileSync(file, 'utf8'));
+  assert.match(preserved, /-webkit-filter: blur\(2px\)/);
+  assert.match(preserved, /--filter: alpha\(opacity=50\)/);
+  assert.match(preserved, /content: "filter: alpha\(opacity=50\)"/);
   try {
     parseWXSS(file); // strict CSS parser must not reject WebView-ignored IE filters
   } finally {

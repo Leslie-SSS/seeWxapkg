@@ -895,139 +895,149 @@ function doFrame(name, cb, order, mainDir) {
     let moreInfo = order.includes("m");
     let wxsList = {};
     wu.get(name, code => {
-        getZ(code, z => {
-            // The nnm require-map object literal, `var nnm={<path>: <module fn>}`,
-            // may reference top-level function declarations (np_%d); the registry
-            // walk below resolves those from env.
-            const oriCode = code;
-            let json = '';
-            const nnmIdx = code.lastIndexOf('var nnm=');
-            if (nnmIdx !== -1) {
-                const jsonEnd = code.indexOf('};', nnmIdx + 'var nnm='.length);
-                if (jsonEnd !== -1) json = code.slice(nnmIdx + 'var nnm='.length, jsonEnd + 1);
-            }
-            let rD = {}, rE = {}, rF = {}, requireInfo = {}, x = {};
-            const topEnv = collectTopLevelFunctions(oriCode);
-            let extracted = null;
-            let extractionError = null;
-            // First try the full bundle: WeChat 4.x wraps page modules in
-            // immediately invoked functions whose returned bodies hold local
-            // d_/e_/f_/x tables. The walker enters those wrappers structurally
-            // instead of relying on text slicing boundaries.
-            try {
-                const full = extractWxmlRegistries(oriCode, topEnv);
-                if (Object.keys(full.registries.e_).length > 0) extracted = full;
-            } catch (err) {
-                extractionError = err;
-            }
-            if (!extracted) {
-                // Fallback for legacy bundles that need the nv_require
-                // bootstrap and trailing path dispatcher sliced away. When a
-                // marker is absent the whole file is kept; extractWxmlRegistries
-                // tolerates the dispatcher instead of failing the extraction.
-                let slicedCode = oriCode;
-                const before = "\nvar nv_require=function(){var nnm=";
-                const beforeIdx = oriCode.lastIndexOf(before);
-                if (beforeIdx !== -1) slicedCode = slicedCode.slice(beforeIdx + before.length);
-                const pathIdx = slicedCode.lastIndexOf("if(path&&e_[path]){");
-                if (pathIdx !== -1) slicedCode = slicedCode.slice(0, pathIdx);
-                // Cut through the nv_require IIFE invocation (`...}()`) so the
-                // walk starts at the d_/e_/f_ assignments. The search starts after
-                // the nnm map (offset by its length in the sliced code, or by its
-                // absolute position when the bootstrap marker is absent) so that
-                // a `()\n` inside a renderer body is never mistaken for the
-                // invocation. Without an nnm map the data block is stripped instead.
-                const searchFrom = beforeIdx !== -1
-                    ? json.length + 1
-                    : (nnmIdx !== -1 ? nnmIdx + json.length + 1 : -1);
-                // String.prototype.search ignores a fromIndex argument; the helper
-                // uses indexOf so the search really starts after the nnm map.
-                slicedCode = cutRequireBootstrap(slicedCode, searchFrom);
+        const scope = diagnostics.beginScope();
+        const finish = result => {
+            diagnostics.endScope(scope);
+            diagnostics.attachScope(result, scope);
+            cb(result);
+        };
+        try {
+            getZ(code, z => {
+                // The nnm require-map object literal, `var nnm={<path>: <module fn>}`,
+                // may reference top-level function declarations (np_%d); the registry
+                // walk below resolves those from env.
+                const oriCode = code;
+                let json = '';
+                const nnmIdx = code.lastIndexOf('var nnm=');
+                if (nnmIdx !== -1) {
+                    const jsonEnd = code.indexOf('};', nnmIdx + 'var nnm='.length);
+                    if (jsonEnd !== -1) json = code.slice(nnmIdx + 'var nnm='.length, jsonEnd + 1);
+                }
+                let rD = {}, rE = {}, rF = {}, requireInfo = {}, x = {};
+                const topEnv = collectTopLevelFunctions(oriCode);
+                let extracted = null;
+                let extractionError = null;
+                // First try the full bundle: WeChat 4.x wraps page modules in
+                // immediately invoked functions whose returned bodies hold local
+                // d_/e_/f_/x tables. The walker enters those wrappers structurally
+                // instead of relying on text slicing boundaries.
                 try {
-                    extracted = extractWxmlRegistries(slicedCode, topEnv);
-                    extractionError = null;
+                    const full = extractWxmlRegistries(oriCode, topEnv);
+                    if (Object.keys(full.registries.e_).length > 0) extracted = full;
                 } catch (err) {
                     extractionError = err;
                 }
-            }
-            if (extracted) {
-                rD = extracted.registries.d_;
-                rE = extracted.registries.e_;
-                rF = extracted.registries.f_;
-                if (extracted.env.x && typeof extracted.env.x === 'object') x = extracted.env.x;
-                if (json) {
+                if (!extracted) {
+                    // Fallback for legacy bundles that need the nv_require
+                    // bootstrap and trailing path dispatcher sliced away. When a
+                    // marker is absent the whole file is kept; extractWxmlRegistries
+                    // tolerates the dispatcher instead of failing the extraction.
+                    let slicedCode = oriCode;
+                    const before = "\nvar nv_require=function(){var nnm=";
+                    const beforeIdx = oriCode.lastIndexOf(before);
+                    if (beforeIdx !== -1) slicedCode = slicedCode.slice(beforeIdx + before.length);
+                    const pathIdx = slicedCode.lastIndexOf("if(path&&e_[path]){");
+                    if (pathIdx !== -1) slicedCode = slicedCode.slice(0, pathIdx);
+                    // Cut through the nv_require IIFE invocation (`...}()`) so the
+                    // walk starts at the d_/e_/f_ assignments. The search starts after
+                    // the nnm map (offset by its length in the sliced code, or by its
+                    // absolute position when the bootstrap marker is absent) so that
+                    // a `()\n` inside a renderer body is never mistaken for the
+                    // invocation. Without an nnm map the data block is stripped instead.
+                    const searchFrom = beforeIdx !== -1
+                        ? json.length + 1
+                        : (nnmIdx !== -1 ? nnmIdx + json.length + 1 : -1);
+                    // String.prototype.search ignores a fromIndex argument; the helper
+                    // uses indexOf so the search really starts after the nnm map.
+                    slicedCode = cutRequireBootstrap(slicedCode, searchFrom);
                     try {
-                        const wrapped = parseScript('(' + json + ')');
-                        requireInfo = evaluateRegistryNode(wrapped.body[0].expression, '(' + json + ')', extracted.env) || {};
-                    } catch (error) {
-                        requireInfo = {};
-                        diagnostics.partial('fallback.wxml.registry_parse_failed', `WXML static registry extraction failed: ${error.message}`, name);
+                        extracted = extractWxmlRegistries(slicedCode, topEnv);
+                        extractionError = null;
+                    } catch (err) {
+                        extractionError = err;
                     }
                 }
-            } else {
-                const message = extractionError ? extractionError.message : 'unknown extraction error';
-                diagnostics.partial('fallback.wxml.registry_parse_failed', `WXML static registry extraction failed: ${message}`, name);
-                console.error("WXML static extraction failed. WXML files might be missing. Error:", message);
-            }
-            let dir = mainDir || path.dirname(name), pF = [];
-            for (let info in rF) if (rF[info] && rF[info].__staticFunction) {
-                const safeInfo = relativeContained(dir, info, 'fallback.wxml.wxs_output_unsafe', name);
-                if (!safeInfo) continue;
-                const output = resolveContained(dir, safeInfo, 'fallback.wxml.wxs_output_unsafe', name);
-                if (!output) continue;
-                let ref = rF[info].returnValue;
-                if (typeof ref !== 'string') continue;
-                pF[ref] = safeInfo;
-                if (requireInfo[ref] && typeof requireInfo[ref].toString === 'function') {
-                    wu.save(output, doWxs(requireInfo[ref].toString(), safeInfo));
+                if (extracted) {
+                    rD = extracted.registries.d_;
+                    rE = extracted.registries.e_;
+                    rF = extracted.registries.f_;
+                    if (extracted.env.x && typeof extracted.env.x === 'object') x = extracted.env.x;
+                    if (json) {
+                        try {
+                            const wrapped = parseScript('(' + json + ')');
+                            requireInfo = evaluateRegistryNode(wrapped.body[0].expression, '(' + json + ')', extracted.env) || {};
+                        } catch (error) {
+                            requireInfo = {};
+                            diagnostics.partial('fallback.wxml.registry_parse_failed', `WXML static registry extraction failed: ${error.message}`, name);
+                        }
+                    }
+                } else {
+                    const message = extractionError ? extractionError.message : 'unknown extraction error';
+                    diagnostics.partial('fallback.wxml.registry_parse_failed', `WXML static registry extraction failed: ${message}`, name);
+                    console.error("WXML static extraction failed. WXML files might be missing. Error:", message);
                 }
-            }
-            for (let info in rF) if (rF[info] && typeof rF[info] == "object" && !rF[info].__staticFunction) {
-                const safeInfo = relativeContained(dir, info, 'fallback.wxml.wxs_group_output_unsafe', name);
-                if (!safeInfo) continue;
-                const output = resolveContained(dir, safeInfo, 'fallback.wxml.wxs_group_output_unsafe', name);
-                if (!output) continue;
-                let res = [], now = rF[info];
-                for (let deps in now) {
-                    let ref = now[deps] && now[deps].__staticFunction ? now[deps].returnValue : undefined;
+                let dir = mainDir || path.dirname(name), pF = [];
+                for (let info in rF) if (rF[info] && rF[info].__staticFunction) {
+                    const safeInfo = relativeContained(dir, info, 'fallback.wxml.wxs_output_unsafe', name);
+                    if (!safeInfo) continue;
+                    const output = resolveContained(dir, safeInfo, 'fallback.wxml.wxs_output_unsafe', name);
+                    if (!output) continue;
+                    let ref = rF[info].returnValue;
                     if (typeof ref !== 'string') continue;
-                    const safeModuleName = String(deps).replace(/[&"<>]/g, character => ({'&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;'}[character]));
-                    if (ref.includes(":") && requireInfo[ref] && typeof requireInfo[ref].toString === 'function') {
-                        res.push("<wxs module=\"" + safeModuleName + "\">\n" + doWxs(requireInfo[ref].toString()) + "\n</wxs>");
-                    } else if (pF[ref]) {
-                        res.push("<wxs module=\"" + safeModuleName + "\" src=\"" + wu.toDir(pF[ref], safeInfo) + "\" />");
-                    } else {
-                        const reference = relativeContained(
-                            dir,
-                            packageJoin(safeInfo, ref.startsWith('./') ? ref.slice(2) : ref),
-                            'fallback.wxml.wxs_reference_unsafe',
-                            name
-                        );
-                        if (!reference) continue;
-                        res.push("<wxs module=\"" + safeModuleName + "\" src=\"" + wu.toDir(reference, safeInfo) + "\" />");
+                    pF[ref] = safeInfo;
+                    if (requireInfo[ref] && typeof requireInfo[ref].toString === 'function') {
+                        wu.save(output, doWxs(requireInfo[ref].toString(), safeInfo));
                     }
-                    wxsList[output] = res.join("\n");
                 }
-            }
-            for (let entryName in rE) {
-                const entry = rE[entryName];
-                const renderer = entry && entry.f;
-                if (!renderer || typeof renderer.toString !== 'function') continue;
-                const output = resolveWxmlOutput(dir, entryName, name);
-                if (!output) continue;
-                const entryX = entry && Array.isArray(entry.__seewxXPool) ? entry.__seewxXPool : x;
-                tryWxml(dir, output, renderer.toString(), z, entryX, rD[entryName] || {}, wxsList, moreInfo);
-            }
-            if (Object.keys(rE).length === 0) {
-                diagnostics.partial('fallback.wxml.no_static_entries', 'No statically recoverable WXML renderer entries were found; runtime bundle was preserved.', name);
-                // Signal an empty frame so the caller can fall back to another
-                // renderer source (4.x main packages may ship a placeholder
-                // page-frame.js with the real registry in app-wxss.js).
-                cb({[name]: 4, empty: true});
-                return;
-            }
-            cb({[name]: 4});
-        });
+                for (let info in rF) if (rF[info] && typeof rF[info] == "object" && !rF[info].__staticFunction) {
+                    const safeInfo = relativeContained(dir, info, 'fallback.wxml.wxs_group_output_unsafe', name);
+                    if (!safeInfo) continue;
+                    const output = resolveContained(dir, safeInfo, 'fallback.wxml.wxs_group_output_unsafe', name);
+                    if (!output) continue;
+                    let res = [], now = rF[info];
+                    for (let deps in now) {
+                        let ref = now[deps] && now[deps].__staticFunction ? now[deps].returnValue : undefined;
+                        if (typeof ref !== 'string') continue;
+                        const safeModuleName = String(deps).replace(/[&"<>]/g, character => ({'&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;'}[character]));
+                        if (ref.includes(":") && requireInfo[ref] && typeof requireInfo[ref].toString === 'function') {
+                            res.push("<wxs module=\"" + safeModuleName + "\">\n" + doWxs(requireInfo[ref].toString()) + "\n</wxs>");
+                        } else if (pF[ref]) {
+                            res.push("<wxs module=\"" + safeModuleName + "\" src=\"" + wu.toDir(pF[ref], safeInfo) + "\" />");
+                        } else {
+                            const reference = relativeContained(
+                                dir,
+                                packageJoin(safeInfo, ref.startsWith('./') ? ref.slice(2) : ref),
+                                'fallback.wxml.wxs_reference_unsafe',
+                                name
+                            );
+                            if (!reference) continue;
+                            res.push("<wxs module=\"" + safeModuleName + "\" src=\"" + wu.toDir(reference, safeInfo) + "\" />");
+                        }
+                        wxsList[output] = res.join("\n");
+                    }
+                }
+                for (let entryName in rE) {
+                    const entry = rE[entryName];
+                    const renderer = entry && entry.f;
+                    if (!renderer || typeof renderer.toString !== 'function') continue;
+                    const output = resolveWxmlOutput(dir, entryName, name);
+                    if (!output) continue;
+                    const entryX = entry && Array.isArray(entry.__seewxXPool) ? entry.__seewxXPool : x;
+                    tryWxml(dir, output, renderer.toString(), z, entryX, rD[entryName] || {}, wxsList, moreInfo);
+                }
+                if (Object.keys(rE).length === 0) {
+                    diagnostics.partial('fallback.wxml.no_static_entries', 'No statically recoverable WXML renderer entries were found; runtime bundle was preserved.', name);
+                    // Signal an empty frame so the caller can fall back to another
+                    // renderer source (4.x main packages may ship a placeholder
+                    // page-frame.js with the real registry in app-wxss.js).
+                    finish({[name]: 4, empty: true});
+                    return;
+                }
+                finish({[name]: 4});
+            });
+        } finally {
+            diagnostics.endScope(scope);
+        }
     });
 }
 

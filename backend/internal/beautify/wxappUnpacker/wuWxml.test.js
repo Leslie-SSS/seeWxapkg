@@ -404,17 +404,21 @@ test('module registry traversal ignores nested decoy helpers and never executes 
     assert.deepEqual(Object.keys(registries.e_), ['pages/real/index.wxml']);
 });
 
-test('empty frame candidate diagnostics are rolled back before the next source', () => {
+test('empty frame candidate rollback removes only candidate-scoped diagnostics', () => {
     const diagnostics = require('./wuDiagnostics.js');
     const wuWxapkg = require('./wuWxapkg.js');
-    const marker = 'test.placeholder_frame';
+    const placeholderMarker = 'test.placeholder_frame';
+    const unrelatedMarker = 'test.parallel_config_warning';
     return new Promise(resolve => {
         wuWxapkg.dispatchFrameSources(
             ['placeholder.js', 'real.js'],
             (source, done) => {
                 if (source === 'placeholder.js') {
-                    diagnostics.partial(marker, 'placeholder has no renderer', source);
-                    done({empty: true});
+                    const scope = diagnostics.beginScope();
+                    diagnostics.partial(placeholderMarker, 'placeholder has no renderer', source);
+                    diagnostics.endScope(scope);
+                    diagnostics.partial(unrelatedMarker, 'parallel config warning', 'app-config.json');
+                    done(diagnostics.attachScope({empty: true}, scope));
                     return;
                 }
                 done({});
@@ -424,6 +428,8 @@ test('empty frame candidate diagnostics are rolled back before the next source',
         );
     }).then(() => {
         const report = diagnostics.snapshot();
-        assert.equal(report.diagnostics.some(item => item.code === marker), false);
+        assert.equal(report.diagnostics.some(item => item.code === placeholderMarker), false);
+        assert.equal(report.diagnostics.some(item => item.code === unrelatedMarker), true);
+        assert.equal(report.status, 'partial');
     });
 });

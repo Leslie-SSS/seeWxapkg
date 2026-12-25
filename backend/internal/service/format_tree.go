@@ -82,6 +82,7 @@ func FormatSourceTree(root string) (*FormatTreeResult, error) {
 		} else if beautifyService == nil {
 			fileResult.Status = "skipped"
 			fileResult.Warning = "formatter unavailable"
+			fileResult.FailureKind = "engine"
 		} else {
 			formatted := beautifyService.BeautifyDetailed(input, fileResult.Path)
 			output = formatted.Content
@@ -94,13 +95,16 @@ func FormatSourceTree(root string) (*FormatTreeResult, error) {
 			}
 		}
 
-		// Engine/resource failures (worker OOM, deadline, unavailable sidecar)
-		// preserve the original file just like a skip. They are infrastructure
-		// pressure, not a recovery-content defect, so keep the task status
-		// truthful without downgrading an otherwise complete recovery.
-		if fileResult.Status == "failed" && fileResult.FailureKind == "engine" {
+		// Engine/resource failures and engine-unavailable skips (worker OOM,
+		// deadline, disabled/unhealthy sidecar, circuit pressure) preserve the
+		// original file just like a skip. They are infrastructure pressure, not
+		// a recovery-content defect, so keep the task status truthful without
+		// downgrading an otherwise complete recovery.
+		if (fileResult.Status == "failed" || fileResult.Status == "skipped") && fileResult.FailureKind == "engine" {
 			result.EngineSkipped++
-			fileResult.Status = "skipped"
+			if fileResult.Status == "failed" {
+				fileResult.Status = "skipped"
+			}
 		}
 
 		if fileResult.Status == "formatted" {

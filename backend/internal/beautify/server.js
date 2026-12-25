@@ -345,7 +345,6 @@ if (require.main === module && isMainThread) {
   server.listen(PORT, HOST, () => {
     console.log(`Beautify service running on http://${HOST}:${PORT}`);
     console.log(`Max content size: ${config.maxContentSize} bytes`);
-    console.log(`Safe JS format size: ${config.formatMaxContentSize} bytes`);
     console.log(`Deobfuscation: ${config.deobfuscateEnabled ? 'enabled' : 'disabled'}`);
     console.log(`Workers: ${config.workerCount}; worker heap: ${config.workerMemoryMb} MiB; queue: ${config.queueSize}; timeout: ${config.jobTimeoutMs}ms`);
   });

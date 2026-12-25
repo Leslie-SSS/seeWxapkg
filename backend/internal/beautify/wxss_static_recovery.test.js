@@ -159,7 +159,7 @@ test('nested 4.x setCssToHead with an empty __COMMON_STYLESHEETS__ table is not 
     '  __wxAppCode__["pages/a/index.wxss"] = setCssToHead([".", [1], "local{a:b}"]);',
     '}; })();',
   ].join('\n'));
-  assert.deepEqual(table, {});
+  assert.equal(Object.keys(table).length, 0);
 });
 
 test('nested 4.x shared stylesheet assignments populate the common table', () => {
@@ -174,6 +174,84 @@ test('nested 4.x shared stylesheet assignments populate the common table', () =>
   assert.deepEqual(table['./common.wxss'], ['.', [1], 'common{a:b}']);
 });
 
+
+test('wrapped 4.x shared stylesheet table is recovered through immediate module wrappers', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var page = (function () {',
+    '  return function () {',
+    '    var __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    '    if (!__COMMON_STYLESHEETS__.hasOwnProperty("./common.wxss")) {',
+    '      __COMMON_STYLESHEETS__["./common.wxss"] = [".", [1], "shared{color:blue}"];',
+    '    }',
+    '  };',
+    '})();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table), ['./common.wxss']);
+  assert.deepEqual(table['./common.wxss'], ['.', [1], 'shared{color:blue}']);
+});
+
+test('dynamic branches inside wrapped modules do not populate shared WXSS', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    '(function () {',
+    '  if (unknownFlag) {',
+    '    __COMMON_STYLESHEETS__["./decoy.wxss"] = [".", [1], "decoy{}"];',
+    '  }',
+    '})();',
+  ].join('\n'));
+  assert.equal(Object.keys(table).length, 0);
+});
+
+test('wrapped 4.x shared table supports aliases, multiple wrappers, and arrow IIFEs', () => {
+  const table = _internals.extractStaticStylesheetData([
+    '(function () {',
+    '  var __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    '  var alias = __COMMON_STYLESHEETS__;',
+    '  alias["./alias.wxss"] = [".", [1], "alias{}"];',
+    '})();',
+    '(function () {',
+    '  var __COMMON_STYLESHEETS__ = {};',
+    '  __COMMON_STYLESHEETS__["./first.wxss"] = [".", [1], "first{}"];',
+    '})();',
+    '(function () {',
+    '  var __COMMON_STYLESHEETS__ = {};',
+    '  __COMMON_STYLESHEETS__["./second.wxss"] = [".", [1], "second{}"];',
+    '})();',
+    '(() => {',
+    '  var __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    '  __COMMON_STYLESHEETS__["./arrow.wxss"] = [".", [1], "arrow{}"];',
+    '})();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table).sort(), ['./alias.wxss', './arrow.wxss', './first.wxss', './second.wxss']);
+});
+
+test('wrapped WXSS alias names do not leak into later module wrappers', () => {
+  const table = _internals.extractStaticStylesheetData([
+    '(function () {',
+    '  var __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    '  var t = __COMMON_STYLESHEETS__;',
+    '  t["./real.wxss"] = [".", [1], "real{}"];',
+    '})();',
+    '(function () {',
+    '  var t = {};',
+    '  t["./decoy.wxss"] = [".", [1], "decoy{}"];',
+    '})();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table), ['./real.wxss']);
+});
+
+test('populated common table is merged into an existing empty _C table', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var _C = {};',
+    'var setCssToHead = function(file){ return _C; };',
+    '(function () {',
+    '  var __COMMON_STYLESHEETS__ = {};',
+    '  __COMMON_STYLESHEETS__["./a.wxss"] = [".", [1], "a{}"];',
+    '})();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table), ['./a.wxss']);
+  assert.deepEqual(table['./a.wxss'], ['.', [1], 'a{}']);
+});
 
 test('4.x HTML guide scaffolds do not trigger WXSS static parse failures', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html.'));
@@ -204,4 +282,41 @@ test('4.x HTML guide scaffolds do not trigger WXSS static parse failures', async
     console.log = originalLog;
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('a compiler marker inside a valid script never triggers destructive slicing', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-marker.'));
+  fs.mkdirSync(path.join(directory, 'pages', 'a'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'app-wxss.js'),
+    [
+      'var _C = {};',
+      'var setCssToHead = function(file, _xcInvalid, info) { return file; };',
+      'var __wxAppCode__ = {};',
+      '__wxAppCode__["pages/a/index.wxss"] = setCssToHead([".", [1], "page-a{color:red}"]);',
+      '(function () { return "window.__wcc_version__"; })();',
+    ].join('\n')
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const css = fs.readFileSync(path.join(directory, 'pages', 'a', 'index.wxss'), 'utf8');
+    assert.match(css, /page-a\s*\{/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('idle I/O callbacks run immediately through CntEvent.check', () => {
+  const event = new wu.CntEvent();
+  const calls = [];
+  event.check(() => calls.push('idle'));
+  assert.deepEqual(calls, ['idle']);
+  event.encount();
+  event.check(() => calls.push('pending'));
+  assert.deepEqual(calls, ['idle']);
+  event.decount();
+  assert.deepEqual(calls, ['idle', 'pending']);
 });
