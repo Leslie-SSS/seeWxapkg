@@ -899,6 +899,55 @@ func TestRecoverDecompileSkipsFallbackWhenMainRuntimeEntryIsMissing(t *testing.T
 	}
 }
 
+func TestRecoverDecompileReportsDisabledFallbackWithoutRuntimeGuard(t *testing.T) {
+	repo := persistence.NewMemoryTaskRepo()
+	current := &task.Task{
+		ID:               "fallback-disabled",
+		Status:           task.TaskQueued,
+		RequestedOptions: task.RequestedOptions{Decompile: true},
+		CreatedAt:        time.Now(),
+		UpdatedAt:        time.Now(),
+	}
+	if err := repo.Create(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+	service := NewCompileService(&config.Config{
+		TempDir:                t.TempDir(),
+		NativeRecoverEnabled:   false,
+		FallbackRecoverEnabled: false,
+	}, repo, events.NewBroker(), nil)
+	dirs, err := storage.EnsureTaskDirs(service.cfg.TempDir, current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	normalized := &pkg.NormalizedPackage{
+		Pages:   []pkg.PageIR{{Path: "pages/home/index"}},
+		Scripts: []pkg.ScriptIR{{Path: "pages/home/index.js", Content: "Page({})", Source: "native"}},
+	}
+	_, fallbackUsed, partial, err := service.recoverDecompile(context.Background(), current, normalized, []byte("pkg"), dirs)
+	if err != nil {
+		t.Fatalf("recoverDecompile returned error: %v", err)
+	}
+	if fallbackUsed || !partial {
+		t.Fatalf("disabled fallback result fallbackUsed=%v partial=%v, want false/true", fallbackUsed, partial)
+	}
+	persisted, err := repo.Get(context.Background(), current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range persisted.StageResults {
+		if stage.Stage == string(task.TaskFallbackRecovering) {
+			t.Fatalf("disabled fallback must not create a fallback stage: %+v", stage)
+		}
+		for _, diagnostic := range stage.Diagnostics {
+			if diagnostic.Code == "recover.fallback.runtime_missing" {
+				t.Fatalf("disabled fallback must not report missing runtime: %+v", diagnostic)
+			}
+		}
+	}
+}
+
 func TestFallbackWorkspaceIsRemovedWhenInputCopyFails(t *testing.T) {
 	repo := persistence.NewMemoryTaskRepo()
 	current := &task.Task{

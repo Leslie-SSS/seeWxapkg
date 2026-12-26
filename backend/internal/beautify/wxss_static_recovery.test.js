@@ -175,6 +175,17 @@ test('nested 4.x shared stylesheet assignments populate the common table', () =>
 });
 
 
+test('uncalled decoy functions do not suppress the missing shared WXSS table failure', () => {
+  assert.throws(
+    () => _internals.extractStaticStylesheetData('function decoy(){ var __COMMON_STYLESHEETS__ = {}; }'),
+    /No statically recoverable _C stylesheet table was found/
+  );
+  assert.throws(
+    () => _internals.extractStaticStylesheetData('var decoy = function(){ var __COMMON_STYLESHEETS__ = {}; };'),
+    /No statically recoverable _C stylesheet table was found/
+  );
+});
+
 test('wrapped 4.x shared stylesheet table is recovered through immediate module wrappers', () => {
   const table = _internals.extractStaticStylesheetData([
     'var page = (function () {',
@@ -235,6 +246,19 @@ test('wrapped WXSS alias names do not leak into later module wrappers', () => {
     '(function () {',
     '  var t = {};',
     '  t["./decoy.wxss"] = [".", [1], "decoy{}"];',
+    '})();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table), ['./real.wxss']);
+});
+
+test('local WXSS alias reassignment stops writing to the shared table', () => {
+  const table = _internals.extractStaticStylesheetData([
+    '(function () {',
+    '  var __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    '  var t = __COMMON_STYLESHEETS__;',
+    '  t = {};',
+    '  t["./decoy.wxss"] = [".", [1], "decoy{}"];',
+    '  __COMMON_STYLESHEETS__["./real.wxss"] = [".", [1], "real{}"];',
     '})();',
   ].join('\n'));
   assert.deepEqual(Object.keys(table), ['./real.wxss']);

@@ -109,16 +109,65 @@ function evaluateKnownCondition(node, env) {
 }
 
 function programDeclaresCommonStylesheets(program) {
-    let declared = false;
-    walk(program, node => {
+    const isInline = node => Boolean(node) &&
+        (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression');
+    const scanFunction = fn => Boolean(fn) && fn.body && fn.body.type === 'BlockStatement' &&
+        scanStatements(fn.body.body);
+    const scanExpression = expression => {
+        if (!expression || typeof expression !== 'object') return false;
+        if (expression.type === 'CallExpression' && isInline(expression.callee)) {
+            return scanFunction(expression.callee);
+        }
         if (
-            node.type === 'VariableDeclarator' &&
-            node.id &&
-            node.id.type === 'Identifier' &&
-            node.id.name === '__COMMON_STYLESHEETS__'
-        ) declared = true;
-    });
-    return declared;
+            expression.type === 'AssignmentExpression' &&
+            expression.operator === '=' &&
+            expression.right &&
+            expression.right.type === 'CallExpression' &&
+            isInline(expression.right.callee)
+        ) {
+            return scanFunction(expression.right.callee);
+        }
+        if (expression.type === 'SequenceExpression') {
+            return expression.expressions.some(scanExpression);
+        }
+        return false;
+    };
+    const scanStatements = statements => {
+        if (!Array.isArray(statements)) return false;
+        for (const statement of statements) {
+            if (!statement || typeof statement !== 'object') continue;
+            if (statement.type === 'VariableDeclaration') {
+                for (const declaration of statement.declarations) {
+                    if (
+                        declaration.id &&
+                        declaration.id.type === 'Identifier' &&
+                        declaration.id.name === '__COMMON_STYLESHEETS__'
+                    ) return true;
+                    if (declaration.init && scanExpression(declaration.init)) return true;
+                }
+                continue;
+            }
+            if (statement.type === 'ExpressionStatement' && scanExpression(statement.expression)) return true;
+            if (statement.type === 'BlockStatement' && scanStatements(statement.body)) return true;
+            if (statement.type === 'IfStatement') {
+                if (scanStatements(statement.consequent.type === 'BlockStatement'
+                    ? statement.consequent.body
+                    : [statement.consequent])) return true;
+                if (statement.alternate && scanStatements(statement.alternate.type === 'BlockStatement'
+                    ? statement.alternate.body
+                    : [statement.alternate])) return true;
+                continue;
+            }
+            if (statement.type === 'ReturnStatement') {
+                if (isInline(statement.argument)) {
+                    if (scanFunction(statement.argument)) return true;
+                } else if (scanExpression(statement.argument)) return true;
+            }
+            // Uncalled FunctionDeclarations and function expressions are ignored.
+        }
+        return false;
+    };
+    return scanStatements(program.body);
 }
 
 /**
@@ -186,6 +235,17 @@ function extractStaticStylesheetData(code) {
         top.shadows.add(name);
     }
 
+    function demoteLocalAlias(name) {
+        for (let index = localScopes.length - 1; index >= 0; index -= 1) {
+            const scope = localScopes[index];
+            if (scope.aliases.delete(name)) {
+                scope.shadows.add(name);
+                return;
+            }
+            if (scope.shadows.has(name)) return;
+        }
+    }
+
     function mergeTrackedValue(name, value) {
         if (!Array.isArray(value) && (!value || typeof value !== 'object')) return;
         const existing = hasOwn(env, name) ? env[name] : undefined;
@@ -207,7 +267,22 @@ function extractStaticStylesheetData(code) {
         if (assignment.left.type === 'Identifier') {
             const name = assignment.left.name;
             if (shadowed.has(name)) return;
-            if (!isTracked(name)) {
+            const kind = trackedKind(name);
+            if (kind === 'local') {
+                const aliases = aliasIdentifiers(assignment.right);
+                if (aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) {
+                    try {
+                        const value = evaluateStylesheetInitializer(assignment.right, name, env);
+                        if (Array.isArray(value) || (value && typeof value === 'object')) env[name] = value;
+                    } catch (error) {
+                        // A dynamic alias cannot expand the static table safely.
+                    }
+                    return;
+                }
+                demoteLocalAlias(name);
+                return;
+            }
+            if (kind === 'none') {
                 const aliases = aliasIdentifiers(assignment.right);
                 if (!aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) return;
                 try {
