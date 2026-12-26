@@ -164,21 +164,26 @@ function nextFrameCandidate(sources, index, result) {
 }
 
 function dispatchFrameSources(sources, doFrame, onDone, beforeLoad = () => {}) {
-    const load = (index) => {
-        beforeLoad(sources[index], index);
+    const load = (index, counted) => {
+        if (!counted) beforeLoad(sources[index], index);
         doFrame(sources[index], (result) => {
-            onDone(result);
             if (nextFrameCandidate(sources, index, result)) {
                 // A placeholder renderer (for example an empty 4.x page-frame.js)
                 // legitimately yields no entries before the real app-wxss.js is
                 // tried. Reject only diagnostics attributed to that candidate so
-                // diagnostics emitted concurrently by config/JS/WXSS work remain.
+                // diagnostics emitted concurrently by config/JS/WXSS work remain,
+                // and count the next candidate before completing this one so the
+                // whole fallback stage cannot finish and write its report early.
                 diagnostics.rollbackScope(diagnostics.scopeOf(result));
-                load(index + 1);
+                beforeLoad(sources[index + 1], index + 1);
+                onDone(result);
+                load(index + 1, true);
+                return;
             }
+            onDone(result);
         });
     };
-    load(0);
+    load(0, false);
 }
 
 function packDone(dir, cb, order) {

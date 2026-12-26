@@ -108,15 +108,15 @@ function evaluateKnownCondition(node, env) {
     }
 }
 
-function programDeclaresCommonStylesheets(program) {
+function programDeclaresCommonStylesheets(program, env = Object.create(null)) {
     const isInline = node => Boolean(node) &&
         (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression');
-    const scanFunction = fn => Boolean(fn) && fn.body && fn.body.type === 'BlockStatement' &&
-        scanStatements(fn.body.body);
-    const scanExpression = expression => {
+    const scanFunction = (fn, env) => Boolean(fn) && fn.body && fn.body.type === 'BlockStatement' &&
+        scanStatements(fn.body.body, env);
+    const scanExpression = (expression, env) => {
         if (!expression || typeof expression !== 'object') return false;
         if (expression.type === 'CallExpression' && isInline(expression.callee)) {
-            return scanFunction(expression.callee);
+            return scanFunction(expression.callee, env);
         }
         if (
             expression.type === 'AssignmentExpression' &&
@@ -125,14 +125,14 @@ function programDeclaresCommonStylesheets(program) {
             expression.right.type === 'CallExpression' &&
             isInline(expression.right.callee)
         ) {
-            return scanFunction(expression.right.callee);
+            return scanFunction(expression.right.callee, env);
         }
         if (expression.type === 'SequenceExpression') {
-            return expression.expressions.some(scanExpression);
+            return expression.expressions.some(item => scanExpression(item, env));
         }
         return false;
     };
-    const scanStatements = statements => {
+    const scanStatements = (statements, env) => {
         if (!Array.isArray(statements)) return false;
         for (const statement of statements) {
             if (!statement || typeof statement !== 'object') continue;
@@ -143,31 +143,39 @@ function programDeclaresCommonStylesheets(program) {
                         declaration.id.type === 'Identifier' &&
                         declaration.id.name === '__COMMON_STYLESHEETS__'
                     ) return true;
-                    if (declaration.init && scanExpression(declaration.init)) return true;
+                    if (declaration.init && scanExpression(declaration.init, env)) return true;
                 }
                 continue;
             }
-            if (statement.type === 'ExpressionStatement' && scanExpression(statement.expression)) return true;
-            if (statement.type === 'BlockStatement' && scanStatements(statement.body)) return true;
+            if (statement.type === 'ExpressionStatement' && scanExpression(statement.expression, env)) return true;
+            if (statement.type === 'BlockStatement' && scanStatements(statement.body, env)) return true;
             if (statement.type === 'IfStatement') {
+                const condition = evaluateKnownCondition(statement.test, env);
+                if (condition.known) {
+                    const selected = condition.value ? statement.consequent : statement.alternate;
+                    if (selected && scanStatements(selected.type === 'BlockStatement'
+                        ? selected.body
+                        : [selected], env)) return true;
+                    continue;
+                }
                 if (scanStatements(statement.consequent.type === 'BlockStatement'
                     ? statement.consequent.body
-                    : [statement.consequent])) return true;
+                    : [statement.consequent], env)) return true;
                 if (statement.alternate && scanStatements(statement.alternate.type === 'BlockStatement'
                     ? statement.alternate.body
-                    : [statement.alternate])) return true;
+                    : [statement.alternate], env)) return true;
                 continue;
             }
             if (statement.type === 'ReturnStatement') {
                 if (isInline(statement.argument)) {
-                    if (scanFunction(statement.argument)) return true;
-                } else if (scanExpression(statement.argument)) return true;
+                    if (scanFunction(statement.argument, env)) return true;
+                } else if (scanExpression(statement.argument, env)) return true;
             }
             // Uncalled FunctionDeclarations and function expressions are ignored.
         }
         return false;
     };
-    return scanStatements(program.body);
+    return scanStatements(program.body, env);
 }
 
 /**
@@ -217,12 +225,18 @@ function extractStaticStylesheetData(code) {
         return trackedKind(name) !== 'none';
     }
 
-    function markAlias(name, value) {
+    function markAlias(name, value, declarationKind = 'assign') {
         env[name] = value;
-        const top = localScopes[localScopes.length - 1];
-        if (top) {
-            top.shadows.delete(name);
-            top.aliases.add(name);
+        let index = localScopes.length - 1;
+        if (declarationKind === 'var' || declarationKind === 'assign') {
+            // `var` and implicit assignments belong to the nearest function (or
+            // global) scope; block scopes only own let/const declarations.
+            while (index >= 0 && localScopes[index].kind === 'block') index -= 1;
+        }
+        const target = index >= 0 ? localScopes[index] : null;
+        if (target) {
+            target.shadows.delete(name);
+            target.aliases.add(name);
             return;
         }
         tracked.add(name);
@@ -287,7 +301,9 @@ function extractStaticStylesheetData(code) {
                 if (!aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) return;
                 try {
                     const value = evaluateStylesheetInitializer(assignment.right, name, env);
-                    if (Array.isArray(value) || (value && typeof value === 'object')) markAlias(name, value);
+                    if (Array.isArray(value) || (value && typeof value === 'object')) {
+                        markAlias(name, value, 'assign');
+                    }
                 } catch (error) {
                     // A dynamic alias cannot expand the static table safely.
                 }
@@ -324,7 +340,7 @@ function extractStaticStylesheetData(code) {
         for (const param of fn.params || []) {
             if (param.type === 'Identifier' && isTracked(param.name)) innerShadowed.add(param.name);
         }
-        localScopes.push({aliases: new Set(), shadows: new Set()});
+        localScopes.push({kind: 'function', aliases: new Set(), shadows: new Set()});
         try {
             for (const child of fn.body.body) processStatement(child, innerShadowed);
         } finally {
@@ -360,7 +376,9 @@ function extractStaticStylesheetData(code) {
                         if (aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) {
                             try {
                                 const value = evaluateStylesheetInitializer(declaration.init, name, env);
-                                if (Array.isArray(value) || (value && typeof value === 'object')) markAlias(name, value);
+                                if (Array.isArray(value) || (value && typeof value === 'object')) {
+                                    markAlias(name, value, statement.kind || 'var');
+                                }
                             } catch (error) {
                                 // A dynamic alias cannot expand the static table safely.
                             }
@@ -388,15 +406,22 @@ function extractStaticStylesheetData(code) {
                 if (selected) processStatement(selected, shadowed);
             } else if (statement.type === 'BlockStatement') {
                 const nestedShadowed = new Set(shadowed);
+                const blockShadows = new Set();
                 for (const child of statement.body) {
                     if (child.type !== 'VariableDeclaration' || child.kind === 'var') continue;
                     for (const declaration of child.declarations) {
                         if (declaration.id.type === 'Identifier' && isTracked(declaration.id.name)) {
                             nestedShadowed.add(declaration.id.name);
+                            blockShadows.add(declaration.id.name);
                         }
                     }
                 }
-                for (const child of statement.body) processStatement(child, nestedShadowed);
+                localScopes.push({kind: 'block', aliases: new Set(), shadows: blockShadows});
+                try {
+                    for (const child of statement.body) processStatement(child, nestedShadowed);
+                } finally {
+                    localScopes.pop();
+                }
             }
             // Functions, loops, try/catch and unknown control flow are ignored.
         } catch (error) {
@@ -419,7 +444,7 @@ function extractStaticStylesheetData(code) {
     if (
         !hasOwn(env, '_C') &&
         !hasOwn(env, '__COMMON_STYLESHEETS__') &&
-        programDeclaresCommonStylesheets(program)
+        programDeclaresCommonStylesheets(program, env)
     ) {
         // WeChat 4.x may declare the shared table inside a page module wrapper
         // even when it is empty. Any real references to omitted shared styles

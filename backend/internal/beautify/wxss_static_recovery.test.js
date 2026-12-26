@@ -264,6 +264,47 @@ test('local WXSS alias reassignment stops writing to the shared table', () => {
   assert.deepEqual(Object.keys(table), ['./real.wxss']);
 });
 
+test('block-scoped WXSS aliases do not leak past their block', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var __COMMON_STYLESHEETS__ = {};',
+    '{',
+    '  let t = __COMMON_STYLESHEETS__;',
+    '  t["./in-block.wxss"] = [".", [1], "in-block{}"];',
+    '}',
+    'var t = {};',
+    't["./decoy.wxss"] = [".", [1], "decoy{}"];',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table), ['./in-block.wxss']);
+});
+
+test('block-scoped WXSS aliases shadow outer aliases and var aliases stay function-scoped', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var __COMMON_STYLESHEETS__ = {};',
+    'var alias = __COMMON_STYLESHEETS__;',
+    '{',
+    '  let alias = {};',
+    '  alias["./shadowed.wxss"] = [".", [1], "shadowed{}"];',
+    '}',
+    'alias["./outer.wxss"] = [".", [1], "outer{}"];',
+    '{',
+    '  var hoisted = __COMMON_STYLESHEETS__;',
+    '}',
+    'hoisted["./hoisted.wxss"] = [".", [1], "hoisted{}"];',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table).sort(), ['./hoisted.wxss', './outer.wxss']);
+});
+
+test('dead-branch __COMMON_STYLESHEETS__ declarations do not suppress missing table failure', () => {
+  assert.throws(
+    () => _internals.extractStaticStylesheetData('if (false) { var __COMMON_STYLESHEETS__ = {}; }'),
+    /No statically recoverable _C stylesheet table was found/
+  );
+  const table = _internals.extractStaticStylesheetData('if (true) { var __COMMON_STYLESHEETS__ = {}; }');
+  assert.equal(Object.keys(table).length, 0);
+  const alternate = _internals.extractStaticStylesheetData('if (false) {} else { var __COMMON_STYLESHEETS__ = {}; }');
+  assert.equal(Object.keys(alternate).length, 0);
+});
+
 test('populated common table is merged into an existing empty _C table', () => {
   const table = _internals.extractStaticStylesheetData([
     'var _C = {};',

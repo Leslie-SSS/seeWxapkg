@@ -63,6 +63,41 @@ test('frame dispatcher preserves production order and completion accounting', ()
     }
 });
 
+test('empty placeholder starts the next candidate before reporting completion', () => {
+    const diagnostics = require('./wuDiagnostics.js');
+    const sources = ['/pkg/page-frame.js', '/pkg/app-wxss.js'];
+    const events = [];
+    dispatchFrameSources(
+        sources,
+        (source, done) => {
+            events.push('run:' + path.basename(source));
+            const scope = diagnostics.beginScope();
+            const result = {empty: source.endsWith('page-frame.js')};
+            if (result.empty) {
+                diagnostics.partial('test.placeholder_frame', 'placeholder', source);
+            }
+            diagnostics.endScope(scope);
+            diagnostics.attachScope(result, scope);
+            done(result);
+        },
+        (result) => {
+            events.push('done:' + (result.empty ? 'page-frame.js' : 'app-wxss.js'));
+            if (result.empty) {
+                assert.equal(diagnostics.snapshot().diagnostics.some(item => item.code === 'test.placeholder_frame'), false);
+            }
+        },
+        (source) => events.push('before:' + path.basename(source))
+    );
+    assert.deepEqual(events, [
+        'before:page-frame.js',
+        'run:page-frame.js',
+        'before:app-wxss.js',
+        'done:page-frame.js',
+        'run:app-wxss.js',
+        'done:app-wxss.js'
+    ]);
+});
+
 test('addIO runs an idle callback instead of dropping it', () => {
     const wu = require('./wuLib.js');
     let calls = 0;

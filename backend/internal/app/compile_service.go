@@ -675,7 +675,7 @@ func (s *CompileService) recoverDecompile(ctx context.Context, t *task.Task, nor
 		}
 	}
 
-	if needsFallback && s.cfg.FallbackRecoverEnabled && normalized.Profile.IsSubPackage {
+	if needsFallback && s.cfg.FallbackRecoverEnabled && !normalized.Profile.SupportsFallbackRecovery() && normalized.Profile.IsSubPackage {
 		decompilePartial = true
 		if err := s.beginStage(ctx, t, task.TaskFallbackRecovering, 82, "检测到独立分包，正在保留可验证的基础产物..."); err != nil {
 			return nil, false, false, err

@@ -899,6 +899,60 @@ func TestRecoverDecompileSkipsFallbackWhenMainRuntimeEntryIsMissing(t *testing.T
 	}
 }
 
+func TestRecoverDecompileRunsFallbackWhenSubpackageMarkerCoexistsWithMainRuntime(t *testing.T) {
+	repo := persistence.NewMemoryTaskRepo()
+	current := &task.Task{
+		ID:               "fallback-subpackage-main-runtime",
+		Status:           task.TaskQueued,
+		RequestedOptions: task.RequestedOptions{Decompile: true},
+		CreatedAt:        time.Now(),
+		UpdatedAt:        time.Now(),
+	}
+	if err := repo.Create(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+	service := NewCompileService(&config.Config{
+		TempDir:                t.TempDir(),
+		NativeRecoverEnabled:   false,
+		FallbackRecoverEnabled: true,
+	}, repo, events.NewBroker(), nil)
+	dirs, err := storage.EnsureTaskDirs(service.cfg.TempDir, current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackDir := filepath.Join(dirs.RootDir, "fallback")
+	if err := os.MkdirAll(filepath.Join(fallbackDir, "input.wxapkg"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	normalized := &pkg.NormalizedPackage{
+		Profile: pkg.PackageProfile{IsSubPackage: true, HasAppServiceJS: true},
+		Pages:   []pkg.PageIR{{Path: "pages/home/index"}},
+		Scripts: []pkg.ScriptIR{{Path: "pages/home/index.js", Content: "Page({})", Source: "native"}},
+	}
+	_, _, _, err = service.recoverDecompile(context.Background(), current, normalized, []byte("pkg"), dirs)
+	if err == nil {
+		t.Fatal("expected fallback input-copy failure")
+	}
+	if !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("fallback was skipped despite a main runtime entry: %v", err)
+	}
+	persisted, err := repo.Get(context.Background(), current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range persisted.StageResults {
+		if stage.Stage != string(task.TaskFallbackRecovering) {
+			continue
+		}
+		for _, diagnostic := range stage.Diagnostics {
+			if diagnostic.Code == "recover.fallback.subpackage_requires_main" || diagnostic.Code == "recover.fallback.runtime_missing" {
+				t.Fatalf("unexpected runtime guard diagnostic: %+v", diagnostic)
+			}
+		}
+	}
+}
+
 func TestRecoverDecompileReportsDisabledFallbackWithoutRuntimeGuard(t *testing.T) {
 	repo := persistence.NewMemoryTaskRepo()
 	current := &task.Task{
