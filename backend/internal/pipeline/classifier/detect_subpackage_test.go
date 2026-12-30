@@ -58,3 +58,46 @@ func TestDetectSubpackageNameRequiresPathSegment(t *testing.T) {
 		})
 	}
 }
+
+func TestRootSubpackagesWithMainRuntimeStayFullPackage(t *testing.T) {
+	cases := []struct {
+		name        string
+		markers     []string
+		wantVariant string
+		wantGame    bool
+	}{
+		{
+			name:        "app-service",
+			markers:     []string{"subpackages/pkg/index.js", "app-service.js", "app-config.json"},
+			wantVariant: "wechat4x",
+		},
+		{
+			name:        "game",
+			markers:     []string{"subpackages/pkg/index.js", "game.js", "game.json"},
+			wantVariant: "game",
+			wantGame:    true,
+		},
+	}
+	data := []byte{0xBE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xED}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, marker := range tc.markers {
+				path := filepath.Join(dir, filepath.FromSlash(marker))
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			profile, err := DetectPackageProfile(data, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if profile.IsSubPackage || profile.SuspectedVariant != tc.wantVariant || profile.IsGamePackage != tc.wantGame {
+				t.Fatalf("profile = %#v, want full package variant %q", profile, tc.wantVariant)
+			}
+		})
+	}
+}

@@ -120,11 +120,26 @@ test('inline HTML script extraction respects quoted attributes and ignores empty
     assert.deepEqual(extractInlineScripts('<scripture>not a script</script>'), []);
     assert.deepEqual(extractInlineScripts('<script>a</script/>'), ['a']);
     assert.deepEqual(extractInlineScripts('<script>a</script x>'), ['a']);
+    assert.deepEqual(
+        extractInlineScripts('<script type="application/json">{"a":1}</script><script>var a=1;</script>'),
+        ['var a=1;']
+    );
+    assert.deepEqual(
+        extractInlineScripts('<script src="x.js">var ignored=1;</script><script type="text/template">tpl</script>'),
+        []
+    );
+    assert.deepEqual(extractInlineScripts('<script data-type="application/json">var a=1;</script>'), ['var a=1;']);
+    assert.deepEqual(extractInlineScripts('<script language="vbscript">x</script>'), []);
+    assert.deepEqual(
+        extractInlineScripts('<SCRIPT TYPE="text/javascript; charset=utf-8">var a=1;</SCRIPT>'),
+        ['var a=1;']
+    );
 });
 
 test('inline HTML script extraction stays linear on repeated unclosed tags', () => {
     const {extractInlineScripts} = require('./wuLib.js');
     const started = Date.now();
     assert.deepEqual(extractInlineScripts('<script'.repeat(50000)), []);
+    assert.deepEqual(extractInlineScripts('<script>' + '</script '.repeat(50000)), []);
     assert.ok(Date.now() - started < 5000, 'extraction should not backtrack quadratically');
 });

@@ -300,7 +300,9 @@ const DIAGNOSTIC_COPY: Array<{
       '当前页面运行时包含暂未支持的模板格式或动态结构；已保留原始运行时代码，请结合运行时文件检查页面结构。',
   },
   {
-    matches: (diagnostic) => diagnostic.code === 'fallback.wxss.data_parse_failed',
+    matches: (diagnostic) =>
+      diagnostic.code === 'fallback.wxss.data_parse_failed' ||
+      diagnostic.code === 'fallback.wxss.static_parse_failed',
     key: 'runtime-style',
     label: '部分页面样式需要检查',
     description: '一部分运行时样式数据无法静态解析，建议重点检查对应页面的显示效果。',

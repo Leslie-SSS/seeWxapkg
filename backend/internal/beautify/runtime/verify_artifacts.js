@@ -68,17 +68,107 @@ function parseWXSS(file) {
   // critically broken. The leading `;?` handles both `wxcs_x: v;` and the
   // `;wxcs_x: v;` shapes the compiler emits.
   const sanitized = stripWxcsDirectives(content);
-  csstree.parse(sanitized, {
-    positions: false,
-    parseValue: true,
-    parseRulePrelude: true,
-    onParseError(error) {
-      // css-tree normally recovers malformed selector preludes as Raw nodes.
-      // Recovery output must not receive a perfect score when the selector is
-      // not valid WXSS/CSS, so make those tolerant-parser errors explicit.
-      throw error;
-    },
+  try {
+    csstree.parse(sanitized, {
+      positions: false,
+      parseValue: true,
+      parseRulePrelude: true,
+      onParseError(error) {
+        // css-tree normally recovers malformed selector preludes as Raw nodes.
+        // Recovery output must not receive a perfect score when the selector is
+        // not valid WXSS/CSS, so make those tolerant-parser errors explicit.
+        throw error;
+      },
+    });
+  } catch (error) {
+    // css-tree 3.2.x rejects valid parenthesized @supports conditions such as
+    // `@supports ((display: grid) or (display: flex))` with a recoverable
+    // error even though it builds a complete AST. Accept only that case after
+    // validating every supports condition structurally and proving all parse
+    // errors fall inside supports preludes; all other CSS errors stay strict.
+    if (!hasOnlyValidNestedSupportsConditions(sanitized)) throw error;
+  }
+}
+
+function hasOnlyValidNestedSupportsConditions(source) {
+  const parseErrors = [];
+  let ast;
+  try {
+    ast = csstree.parse(source, {
+      positions: true,
+      parseValue: true,
+      parseRulePrelude: true,
+      onParseError(error) {
+        parseErrors.push(error);
+      },
+    });
+  } catch {
+    return false;
+  }
+  if (parseErrors.length === 0) return false;
+
+  let hasRawNode = false;
+  let supportsValid = true;
+  const supportsHeaders = [];
+  csstree.walk(ast, node => {
+    if (node.type === 'Raw') {
+      hasRawNode = true;
+      return;
+    }
+    if (node.type !== 'Atrule' || String(node.name).toLowerCase() !== 'supports') return;
+    if (!node.prelude || !node.block || !node.loc || !node.block.loc) {
+      supportsValid = false;
+      return;
+    }
+    supportsHeaders.push([node.loc.start.offset, node.block.loc.start.offset]);
+    const children = node.prelude.children ? Array.from(node.prelude.children) : [];
+    if (children.length !== 1 || !validateSupportsCondition(children[0])) {
+      supportsValid = false;
+    }
   });
+  if (hasRawNode || !supportsValid || supportsHeaders.length === 0) return false;
+  return parseErrors.every(error => typeof error.offset === 'number' &&
+    supportsHeaders.some(([start, end]) => error.offset >= start && error.offset < end));
+}
+
+function validateSupportsCondition(node) {
+  if (!node || node.type !== 'Condition' || node.kind !== 'supports') return false;
+  const children = node.children ? Array.from(node.children) : [];
+  if (children.length === 0) return false;
+  if (children.length === 1) return isSupportsOperand(children[0]);
+  if (children.length === 2) {
+    return isSupportsOperator(children[0], 'not') && isSupportsOperand(children[1]);
+  }
+  if (children.length % 2 === 0) return false;
+  let operator = '';
+  for (let index = 0; index < children.length; index += 1) {
+    if (index % 2 === 0) {
+      if (!isSupportsOperand(children[index])) return false;
+      continue;
+    }
+    const current = children[index];
+    if (!current || current.type !== 'Identifier' || typeof current.name !== 'string') return false;
+    const name = current.name.toLowerCase();
+    if (name !== 'and' && name !== 'or') return false;
+    if (operator && operator !== name) return false;
+    operator = name;
+  }
+  return true;
+}
+
+function isSupportsOperator(node, name) {
+  return Boolean(node) && node.type === 'Identifier' && typeof node.name === 'string' &&
+    node.name.toLowerCase() === name;
+}
+
+function isSupportsOperand(node) {
+  if (!node) return false;
+  if (node.type === 'SupportsDeclaration') {
+    return Boolean(node.declaration && node.declaration.property && node.declaration.value);
+  }
+  if (node.type === 'FeatureFunction' && node.kind === 'supports') return true;
+  if (node.type === 'Condition' && node.kind === 'supports') return validateSupportsCondition(node);
+  return false;
 }
 
 // Removes 4.x wxcs_* runtime directives and legacy IE-only filter declarations

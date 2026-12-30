@@ -146,6 +146,36 @@ test('plain CSS still parses unchanged', () => {
   }
 });
 
+test('valid nested @supports condition grouping parses while malformed conditions still fail', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxss-supports-'));
+  try {
+    const valid = [
+      '@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) { .a { color: red; } }',
+      '@supports ((display: grid) and ((display: flex) or (display: inline-grid))) { .a { color: red; } }',
+      '@supports (not ((display: grid) or (display: flex))) { .a { color: red; } }',
+      '@supports ((selector(a > b)) or (display: flex)) { .a { color: red; } }',
+    ];
+    valid.forEach((css, index) => {
+      const file = join(dir, `valid-${index}.wxss`);
+      writeFileSync(file, css);
+      assert.doesNotThrow(() => parseWXSS(file), `valid supports case ${index} must parse`);
+    });
+    const invalid = [
+      '@supports ((display: flex) or ) { .a { color: red; } }',
+      '@supports (display: flex { .a { color: red; } }',
+      '@supports ((display: flex) or (display: grid) and (display: block)) { .a { color: red; } }',
+      '@media ((min-width: 1px) or (min-height: 2px)) { .a { color: red; } }',
+    ];
+    invalid.forEach((css, index) => {
+      const file = join(dir, `invalid-${index}.wxss`);
+      writeFileSync(file, css);
+      assert.throws(() => parseWXSS(file), undefined, `invalid supports case ${index} must fail`);
+    });
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
 test('legacy IE-only filter declarations are tolerated during WXSS verification', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wxss-legacy-ie-'));
   const file = join(dir, 'legacy.wxss');

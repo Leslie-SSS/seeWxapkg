@@ -492,7 +492,7 @@ test('page-frame.html inline scripts recover grouped opcodes and WXML', async ()
         const frame = path.join(dir, 'page-frame.html');
         fs.writeFileSync(
             frame,
-            `<!DOCTYPE html><html><head><script>var __wcc_version__=4</script><script>${script}</script></head><body></body></html>`
+            `<!DOCTYPE html><html><head><script>var __wcc_version__=4</script><script type="application/json">{"ignored":true}</script><script>${script}</script></head><body></body></html>`
         );
         const before = diagnostics.snapshot().diagnostics.length;
         const result = await runDoFrame(frame);

@@ -217,10 +217,62 @@ function addIO(cb, ...attach) {
     ioEvent.check(cb, ...attach);
 }
 
+function parseScriptAttributes(source) {
+    const attrs = Object.create(null);
+    let index = 0;
+    while (index < source.length) {
+        while (index < source.length && /\s/.test(source[index])) index += 1;
+        if (index >= source.length) break;
+        if (source[index] === '/') {
+            index += 1;
+            continue;
+        }
+        const nameStart = index;
+        while (index < source.length && !/[\s=/>]/.test(source[index])) index += 1;
+        const name = source.slice(nameStart, index).toLowerCase();
+        if (!name) {
+            index += 1;
+            continue;
+        }
+        while (index < source.length && /\s/.test(source[index])) index += 1;
+        let value = '';
+        if (source[index] === '=') {
+            index += 1;
+            while (index < source.length && /\s/.test(source[index])) index += 1;
+            if (source[index] === '"' || source[index] === "'") {
+                const quote = source[index];
+                index += 1;
+                const valueStart = index;
+                while (index < source.length && source[index] !== quote) index += 1;
+                value = source.slice(valueStart, index);
+                if (index < source.length) index += 1;
+            } else {
+                const valueStart = index;
+                while (index < source.length && !/[\s/>]/.test(source[index])) index += 1;
+                value = source.slice(valueStart, index);
+            }
+        }
+        if (!(name in attrs)) attrs[name] = value;
+    }
+    return attrs;
+}
+
+function isJavaScriptScriptType(type, language) {
+    const normalizedType = typeof type === 'string' ? type.trim().toLowerCase() : '';
+    if (normalizedType) {
+        return /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:jscript|livescript))(?:[0-9.]*)?(?:\s*;.*)?$/.test(normalizedType);
+    }
+    const normalizedLanguage = typeof language === 'string' ? language.trim().toLowerCase() : '';
+    if (normalizedLanguage) {
+        return /^(?:javascript(?:[0-9.]*)?|ecmascript|jscript|livescript)$/.test(normalizedLanguage);
+    }
+    return true;
+}
+
 // Legacy page-frame.html files are HTML documents that embed the renderer
-// compiler output in inline <script> blocks. Return non-empty script bodies so
-// callers parse JavaScript instead of the surrounding markup. The scanner is
-// linear and respects quoted attribute values containing `>`.
+// compiler output in inline <script> blocks. Return non-empty JavaScript
+// script bodies so callers parse code instead of markup, JSON, or templates.
+// The scanner is linear and respects quoted attribute values containing `>`.
 function extractInlineScripts(code) {
     const scripts = [];
     const tagAt = (index, length, expected) => code.slice(index, index + length).toLowerCase() === expected;
@@ -252,6 +304,9 @@ function extractInlineScripts(code) {
             if (ch === '>') break;
         }
         if (cursor >= code.length) break;
+        const attributes = parseScriptAttributes(code.slice(open + 7, cursor));
+        const inlineExecutable = attributes.src === undefined &&
+            isJavaScriptScriptType(attributes.type, attributes.language);
         const contentStart = cursor + 1;
         let closeStart = -1;
         let closeEnd = -1;
@@ -279,13 +334,17 @@ function extractInlineScripts(code) {
                         closeEnd = end;
                         break;
                     }
+                    // No `>` exists anywhere after this candidate, so no later
+                    // closing tag can complete either. Stop instead of
+                    // rescanning the remaining input for every `<` candidate.
+                    break;
                 }
             }
             probe = code.indexOf('<', probe + 1);
         }
         if (closeStart === -1) break;
         const body = code.slice(contentStart, closeStart);
-        if (body.trim()) scripts.push(body);
+        if (body.trim() && inlineExecutable) scripts.push(body);
         position = closeEnd + 1;
     }
     return scripts;

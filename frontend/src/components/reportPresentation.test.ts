@@ -136,6 +136,11 @@ describe('reportPresentation', () => {
         severity: 'warn',
         message: 'raw message',
       },
+      {
+        code: 'fallback.wxss.static_parse_failed',
+        severity: 'warn',
+        message: 'raw message',
+      },
     ])
 
     expect(groups.find((group) => group.key === 'main-package-required')).toMatchObject({
@@ -143,6 +148,9 @@ describe('reportPresentation', () => {
     })
     expect(groups.find((group) => group.key === 'fallback-structure')).toMatchObject({
       label: '页面结构未能静态还原',
+    })
+    expect(groups.find((group) => group.key === 'runtime-style')).toMatchObject({
+      label: '部分页面样式需要检查',
     })
   })
 })

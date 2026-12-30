@@ -43,7 +43,8 @@ func DetectPackageProfile(data []byte, extractedDir string) (*pkg.PackageProfile
 }
 
 func detectExtractedVariant(extractedDir string, profile *pkg.PackageProfile) error {
-	return filepath.WalkDir(extractedDir, func(path string, entry fs.DirEntry, err error) error {
+	hasRootSubpackages := false
+	err := filepath.WalkDir(extractedDir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
@@ -76,17 +77,30 @@ func detectExtractedVariant(extractedDir string, profile *pkg.PackageProfile) er
 			profile.HasGameJS = true
 		}
 
-		if isSubPackagePath(name) {
+		if isLegacySubPackagePath(name) {
 			profile.IsSubPackage = true
+		} else if isRootSubPackagePath(name) {
+			hasRootSubpackages = true
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// A root subpackages/ tree is an independent subpackage only when the
+	// package lacks a main runtime. Full packages can legitimately contain a
+	// directory with that name alongside app-service.js/game.js.
+	if hasRootSubpackages && !profile.SupportsFallbackRecovery() {
+		profile.IsSubPackage = true
+	}
+	return nil
 }
 
-func isSubPackagePath(name string) bool {
-	if strings.HasPrefix(name, "__APP__/") || strings.Contains(name, "/__APP__") {
-		return true
-	}
+func isLegacySubPackagePath(name string) bool {
+	return strings.HasPrefix(name, "__APP__/") || strings.Contains(name, "/__APP__")
+}
+
+func isRootSubPackagePath(name string) bool {
 	return strings.HasPrefix(name, "subpackages/")
 }
 

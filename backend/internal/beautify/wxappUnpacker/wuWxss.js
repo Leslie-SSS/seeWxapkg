@@ -772,23 +772,27 @@ function doWxss(dir, cb, mainDir, nowDir) {
     }
 
     wu.scanDirByExt(dir, ".html", files => {
-        let frameFile = "";
-        if (fs.existsSync(path.resolve(dir, "page-frame.html")))
-            frameFile = path.resolve(dir, "page-frame.html");
-        else if (fs.existsSync(path.resolve(dir, "app-wxss.js")))
-            frameFile = path.resolve(dir, "app-wxss.js");
-        else if (fs.existsSync(path.resolve(dir, "page-frame.js")))
-            frameFile = path.resolve(dir, "page-frame.js");
-		else throw Error("page-frame-like file is not found in the package by auto.");
-        wu.get(frameFile, code => {
+        const candidateFrames = ["page-frame.html", "app-wxss.js", "page-frame.js"]
+            .map(name => path.resolve(dir, name))
+            .filter(frameFile => fs.existsSync(frameFile));
+        if (candidateFrames.length === 0) {
+            throw Error("page-frame-like file is not found in the package by auto.");
+        }
+        const processFrame = (frameFile, code, htmlScripts) => {
             code = code.replace(/display:-webkit-box;display:-webkit-flex;/gm, '');
             let scriptCode = code;
             let hasHtmlScripts = true;
             //extract script content from html
-            if (frameFile.endsWith(".html")) {
-                const scripts = wu.extractInlineScripts(code);
-                hasHtmlScripts = scripts.length > 0;
-                scriptCode = scripts.join('\n;\n');
+            if (htmlScripts) {
+                hasHtmlScripts = htmlScripts.length > 0;
+                scriptCode = htmlScripts.join('\n;\n');
+                if (!hasHtmlScripts) {
+                    diagnostics.partial(
+                        'fallback.wxss.static_parse_failed',
+                        'WXSS frame HTML contains no inline scripts; no stylesheet data could be read.',
+                        frameFile
+                    );
+                }
             }
 
             let window = {
@@ -887,8 +891,21 @@ function doWxss(dir, cb, mainDir, nowDir) {
                 delFiles[frameFile] = 4;
 				cb(delFiles);
 			});
-		});
-	});
+        };
+        const loadFrame = index => {
+            if (index >= candidateFrames.length) return;
+            const frameFile = candidateFrames[index];
+            wu.get(frameFile, code => {
+                const htmlScripts = frameFile.endsWith(".html") ? wu.extractInlineScripts(code) : null;
+                if (htmlScripts && htmlScripts.length === 0 && index + 1 < candidateFrames.length) {
+                    loadFrame(index + 1);
+                    return;
+                }
+                processFrame(frameFile, code, htmlScripts);
+            });
+        };
+        loadFrame(0);
+    });
 }
 
 module.exports = {

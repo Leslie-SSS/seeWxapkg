@@ -18,7 +18,7 @@ status of the requested ablation. It is not automatically loaded.
 | `deploy/production/README.md` | 5,443 | Deployment procedure and operational judgment | Retained |
 | `THIRD_PARTY_NOTICES.md` | 820 | Legal notices | Retained |
 | `backend/internal/beautify/wxappUnpacker/DETAILS.md` | 13,466 | Third-party documentation | Retained |
-| `backend/internal/beautify/wxappUnpacker/README.md` | 1,382 | Third-party documentation | Retained |
+| `backend/internal/beautify/wxappUnpacker/README.md` | 1,358 | Third-party documentation | Retained |
 | `backend/internal/beautify/wxappUnpacker/ISSUE_TEMPLATE.md` | 1,249 | Third-party template | Retained |
 | `.github/ISSUE_TEMPLATE/bug_report.md` | 675 | User-facing template | Retained |
 | `.github/ISSUE_TEMPLATE/feature_request.md` | 427 | User-facing template | Retained |

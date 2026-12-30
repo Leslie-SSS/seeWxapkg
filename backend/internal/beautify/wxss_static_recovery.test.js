@@ -84,7 +84,7 @@ test('4.x shared WXSS is recovered without path selectors, execution, parser fai
   const cycleAKey = './styles/cycle-a.wxss';
   const cycleBKey = './styles/cycle-b.wxss';
   const frame = [
-    '<!doctype html><html><body><script>',
+    '<!doctype html><html><body><script type="application/json">{"ignored":true}</script><script>',
     'window.__wcc_version__=4;',
     'globalThis.__seewxWxssProbe();',
     'var __COMMON_STYLESHEETS__=__COMMON_STYLESHEETS__||{};',
@@ -360,7 +360,7 @@ test('nested at-rules in recovered WXSS remain parseable', async () => {
   }
 });
 
-test('HTML frame with only external scripts produces no WXSS parse-failure diagnostics', async () => {
+test('HTML frame with only external scripts reports that no stylesheet data was readable', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html-external-'));
   fs.writeFileSync(
     path.join(directory, 'page-frame.html'),
@@ -372,8 +372,41 @@ test('HTML frame with only external scripts produces no WXSS parse-failure diagn
   try {
     await runWxss(directory);
     const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+    assert.equal(added.includes('fallback.wxss.static_parse_failed'), true);
     assert.equal(added.includes('fallback.wxss.data_parse_failed'), false);
+    assert.equal(listFiles(directory, '.wxss').length, 0);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('external-script HTML frame falls back to sibling app-wxss.js styles', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html-fallback-'));
+  fs.mkdirSync(path.join(directory, 'pages', 'a'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    '<html><head><script src="page-frame.js"></script></head></html>'
+  );
+  fs.writeFileSync(
+    path.join(directory, 'app-wxss.js'),
+    [
+      'var _C = {};',
+      'var setCssToHead = function(file, _xcInvalid, info) { return file; };',
+      'var __wxAppCode__ = {};',
+      '__wxAppCode__["pages/a/index.wxss"] = setCssToHead([".", [1], "page-a{color:red}"], undefined, {path: "./pages/a/index.wxss"});',
+    ].join('\n')
+  );
+  const before = diagnostics.snapshot().diagnostics.length;
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
     assert.equal(added.includes('fallback.wxss.static_parse_failed'), false);
+    assert.equal(added.includes('fallback.wxss.data_parse_failed'), false);
+    const css = fs.readFileSync(path.join(directory, 'pages', 'a', 'index.wxss'), 'utf8');
+    assert.match(css, /page-a\s*\{/);
   } finally {
     console.log = originalLog;
     fs.rmSync(directory, {recursive: true, force: true});

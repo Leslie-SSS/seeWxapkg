@@ -14,7 +14,6 @@ npm install esprima
     
 npm install css-tree
     
-npm install cssbeautify
      
 npm install uglify-es
 ```

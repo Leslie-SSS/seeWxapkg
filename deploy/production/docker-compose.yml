@@ -76,7 +76,7 @@ services:
     cap_drop:
       - ALL
     pids_limit: 256
-    mem_limit: 3072m
+    mem_limit: 4096m
     cpus: 2.0
     stop_grace_period: 2m
     environment:
