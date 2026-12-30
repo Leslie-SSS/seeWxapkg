@@ -891,8 +891,8 @@ function cutRequireBootstrap(code, searchFrom) {
     return code.slice(newline + 1);
 }
 
-function frameScriptSource(name, code) {
-    if (!/\.html?$/i.test(name) && !code.trimStart().startsWith('<')) return code;
+function frameScriptSource(code) {
+    if (!code.trimStart().startsWith('<')) return code;
     return wu.extractInlineScripts(code).join('\n;\n');
 }
 
@@ -910,7 +910,7 @@ function doFrame(name, cb, order, mainDir) {
             // The nnm require-map object literal, `var nnm={<path>: <module fn>}`,
             // may reference top-level function declarations (np_%d); the registry
             // walk below resolves those from env.
-            const oriCode = frameScriptSource(name, code);
+            const oriCode = frameScriptSource(code);
             let json = '';
             const nnmIdx = oriCode.lastIndexOf('var nnm=');
             if (nnmIdx !== -1) {

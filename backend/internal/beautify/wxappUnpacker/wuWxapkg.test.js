@@ -10,13 +10,8 @@ test('frame source selection is exhaustive over renderer file combinations', () 
     for (let mask = 0; mask < 1 << names.length; mask++) {
         const present = new Set(names.filter((_, index) => mask & (1 << index)));
         const sources = frameCandidates('/pkg', (candidate) => present.has(path.basename(candidate)));
-        if (present.has('page-frame.html')) {
-            assert.deepEqual(sources, ['/pkg/page-frame.html']);
-        } else {
-            const expected = names.filter((name) => name !== 'page-frame.html' && present.has(name))
-                .map((name) => '/pkg/' + name);
-            assert.deepEqual(sources, expected);
-        }
+        const expected = names.filter((name) => present.has(name)).map((name) => '/pkg/' + name);
+        assert.deepEqual(sources, expected);
     }
 });
 
@@ -53,7 +48,7 @@ test('frame dispatcher preserves production order and completion accounting', ()
                 () => beforeLoad++
             );
             const expected = [path.basename(sources[0])];
-            if (path.basename(sources[0]) === 'page-frame.js' && empty && sources.length > 1) {
+            if (empty && sources.length > 1) {
                 expected.push(path.basename(sources[1]));
             }
             assert.deepEqual(started, expected);

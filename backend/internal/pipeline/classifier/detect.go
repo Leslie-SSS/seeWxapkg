@@ -88,12 +88,17 @@ func detectExtractedVariant(extractedDir string, profile *pkg.PackageProfile) er
 		return err
 	}
 	// A root subpackages/ tree is an independent subpackage only when the
-	// package lacks a main runtime. Full packages can legitimately contain a
-	// directory with that name alongside app-service.js/game.js.
-	if hasRootSubpackages && !profile.SupportsFallbackRecovery() {
+	// package lacks a main runtime or native renderer bundle. Full packages
+	// can legitimately contain a directory with that name alongside
+	// app-service.js/game.js, app-config.json, page-frame files, etc.
+	if hasRootSubpackages && !hasMainPackageMarker(profile) {
 		profile.IsSubPackage = true
 	}
 	return nil
+}
+
+func hasMainPackageMarker(profile *pkg.PackageProfile) bool {
+	return profile.SupportsNativeRecovery() || profile.HasWorkersJS || profile.IsGamePackage
 }
 
 func isLegacySubPackagePath(name string) bool {

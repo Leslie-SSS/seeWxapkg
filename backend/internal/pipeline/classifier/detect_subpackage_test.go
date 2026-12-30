@@ -77,6 +77,17 @@ func TestRootSubpackagesWithMainRuntimeStayFullPackage(t *testing.T) {
 			wantVariant: "game",
 			wantGame:    true,
 		},
+		{
+			name:        "native-renderer-only",
+			markers:     []string{"subpackages/pkg/index.js", "app-config.json", "page-frame.html"},
+			wantVariant: "wechat4x",
+		},
+		{
+			name:        "game-config",
+			markers:     []string{"subpackages/pkg/index.js", "game.json"},
+			wantVariant: "game",
+			wantGame:    true,
+		},
 	}
 	data := []byte{0xBE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xED}
 	for _, tc := range cases {

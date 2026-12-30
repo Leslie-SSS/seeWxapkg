@@ -895,11 +895,33 @@ function doWxss(dir, cb, mainDir, nowDir) {
         const loadFrame = index => {
             if (index >= candidateFrames.length) return;
             const frameFile = candidateFrames[index];
+            const hasSibling = index + 1 < candidateFrames.length;
             wu.get(frameFile, code => {
-                const htmlScripts = frameFile.endsWith(".html") ? wu.extractInlineScripts(code) : null;
-                if (htmlScripts && htmlScripts.length === 0 && index + 1 < candidateFrames.length) {
-                    loadFrame(index + 1);
+                // Classic unpackers stored raw JavaScript in page-frame.html;
+                // only treat HTML-like content as an inline-script document.
+                const isHtml = frameFile.endsWith(".html") && code.trimStart().startsWith('<');
+                const htmlScripts = isHtml ? wu.extractInlineScripts(code) : null;
+                if (htmlScripts && htmlScripts.length === 0) {
+                    if (hasSibling) {
+                        loadFrame(index + 1);
+                        return;
+                    }
+                    processFrame(frameFile, code, htmlScripts);
                     return;
+                }
+                if (hasSibling) {
+                    const scriptCode = htmlScripts ? htmlScripts.join('\n;\n') : code;
+                    let hasStaticStyles = false;
+                    try {
+                        extractStaticStylesheetData(scriptCode);
+                        hasStaticStyles = true;
+                    } catch (error) {
+                        hasStaticStyles = false;
+                    }
+                    if (!hasStaticStyles) {
+                        loadFrame(index + 1);
+                        return;
+                    }
                 }
                 processFrame(frameFile, code, htmlScripts);
             });

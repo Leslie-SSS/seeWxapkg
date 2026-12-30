@@ -458,37 +458,41 @@ function runDoFrame(file) {
     });
 }
 
+function recoverableWxmlScript() {
+    return [
+        'var __WXML_GLOBAL__={ops_cached:{},ops_set:{},ops_init:{}};',
+        'var z=__WXML_GLOBAL__.ops_set.$gwx_XC_0 || [];',
+        'function gz$gwx_XC_0_1(){',
+        'if( __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1)return __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1',
+        '__WXML_GLOBAL__.ops_cached.$gwx_XC_0_1=[];',
+        '(function(z){var a=11;function Z(ops){z.push(ops)}',
+        "Z([3,'card']);",
+        "Z([3,'hello']);",
+        '})(__WXML_GLOBAL__.ops_cached.$gwx_XC_0_1);',
+        'return __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1}',
+        'var d_={};',
+        'd_["./pages/index/index.wxml"]={};',
+        'var e_={};',
+        'e_["./pages/index/index.wxml"]={f:function(e,s,r,gg){',
+        'var z=gz$gwx_XC_0_1()',
+        'var a=_v()',
+        "var b=_n('view')",
+        "_rz(z,b,'class',0,e,s,gg)",
+        "var c=_n('text')",
+        "var d=_oz(z,1,e,s,gg)",
+        '_(b,c)',
+        '_(c,d)',
+        '_(a,b)',
+        'return a',
+        '}};',
+        'if(path&&e_[path]){e_[path].call(null)}'
+    ].join('\n');
+}
+
 test('page-frame.html inline scripts recover grouped opcodes and WXML', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-html-'));
     try {
-        const script = [
-            'var __WXML_GLOBAL__={ops_cached:{},ops_set:{},ops_init:{}};',
-            'var z=__WXML_GLOBAL__.ops_set.$gwx_XC_0 || [];',
-            'function gz$gwx_XC_0_1(){',
-            'if( __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1)return __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1',
-            '__WXML_GLOBAL__.ops_cached.$gwx_XC_0_1=[];',
-            '(function(z){var a=11;function Z(ops){z.push(ops)}',
-            "Z([3,'card']);",
-            "Z([3,'hello']);",
-            '})(__WXML_GLOBAL__.ops_cached.$gwx_XC_0_1);',
-            'return __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1}',
-            'var d_={};',
-            'd_["./pages/index/index.wxml"]={};',
-            'var e_={};',
-            'e_["./pages/index/index.wxml"]={f:function(e,s,r,gg){',
-            'var z=gz$gwx_XC_0_1()',
-            'var a=_v()',
-            "var b=_n('view')",
-            "_rz(z,b,'class',0,e,s,gg)",
-            "var c=_n('text')",
-            "var d=_oz(z,1,e,s,gg)",
-            '_(b,c)',
-            '_(c,d)',
-            '_(a,b)',
-            'return a',
-            '}};',
-            'if(path&&e_[path]){e_[path].call(null)}'
-        ].join('\n');
+        const script = recoverableWxmlScript();
         const frame = path.join(dir, 'page-frame.html');
         fs.writeFileSync(
             frame,
@@ -504,6 +508,66 @@ test('page-frame.html inline scripts recover grouped opcodes and WXML', async ()
         assert.equal(added.includes('fallback.wxml.registry_parse_failed'), false);
         assert.equal(added.includes('fallback.wxml.opcode_parse_failed'), false);
     } finally {
+        fs.rmSync(dir, {recursive: true, force: true});
+    }
+});
+
+
+test('raw JavaScript stored in page-frame.html recovers WXML', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-raw-html-'));
+    try {
+        const frame = path.join(dir, 'page-frame.html');
+        fs.writeFileSync(frame, recoverableWxmlScript());
+        const before = diagnostics.snapshot().diagnostics.length;
+        const result = await runDoFrame(frame);
+        assert.equal(result.empty, undefined);
+        const output = fs.readFileSync(path.join(dir, 'pages/index/index.wxml'), 'utf8');
+        assert.match(output, /<view class="card">/);
+        const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+        assert.equal(added.includes('fallback.wxml.no_static_entries'), false);
+        assert.equal(added.includes('fallback.wxml.registry_parse_failed'), false);
+        assert.equal(added.includes('fallback.wxml.opcode_parse_failed'), false);
+    } finally {
+        fs.rmSync(dir, {recursive: true, force: true});
+    }
+});
+
+test('WXML dispatch falls back from an empty HTML frame to a sibling renderer bundle', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-html-sibling-'));
+    const originalLog = console.log;
+    try {
+        fs.writeFileSync(
+            path.join(dir, 'page-frame.html'),
+            '<html><head><script src="page-frame.js"></script></head></html>'
+        );
+        fs.writeFileSync(path.join(dir, 'page-frame.js'), recoverableWxmlScript());
+        const {frameCandidates, dispatchFrameSources} = require('./wuWxapkg.js');
+        const sources = frameCandidates(dir);
+        assert.deepEqual(sources.map(source => path.basename(source)), ['page-frame.html', 'page-frame.js']);
+        console.log = () => {};
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('sibling WXML fallback timed out')), 2000);
+            dispatchFrameSources(
+                sources,
+                (source, done) => doFrame(source, done, [], null),
+                result => {
+                    if (result && !result.empty) {
+                        const wu = require('./wuLib.js');
+                        wu.addIO(() => {
+                            clearTimeout(timer);
+                            resolve();
+                        });
+                    }
+                }
+            );
+        });
+        console.log = originalLog;
+        const output = fs.readFileSync(path.join(dir, 'pages/index/index.wxml'), 'utf8');
+        assert.match(output, /<view class="card">/);
+        const report = diagnostics.snapshot();
+        assert.equal(report.diagnostics.some(item => item.code === 'fallback.wxml.no_static_entries' && item.file.includes('page-frame.html')), false);
+    } finally {
+        console.log = originalLog;
         fs.rmSync(dir, {recursive: true, force: true});
     }
 });

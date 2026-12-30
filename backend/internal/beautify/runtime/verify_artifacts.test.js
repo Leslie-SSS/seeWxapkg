@@ -156,8 +156,15 @@ test('valid nested @supports condition grouping parses while malformed condition
       '@supports ((selector(a > b)) or (display: flex)) { .a { color: red; } }',
       '@media ((min-width: 1px) or (min-height: 2px)) { .a { color: red; } }',
       '@media ((min-width: 1px) and ((max-width: 3px) or (orientation: landscape))) { .a { color: red; } }',
+      '@media ((min-width: 1px) and (max-width: 2px)) or (height: 3px) { .a { color: red; } }',
       '@media not ((min-width: 1px) and (max-width: 3px)) { .a { color: red; } }',
       '@media screen and ((min-width: 1px) or (max-width: 3px)) { .a { color: red; } }',
+      '@media (/*group*/(min-width: 1px) or (max-width: 2px)) { .a { color: red; } }',
+      '@media screen and /*before*/ ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }',
+      '@media ((min-width: 1px) /* inner */ and (max-width: 2px)) { .a { color: red; } }',
+      '@supports (display: grid) and (not (color: red)) { .a { color: red; } }',
+      '@supports (--theme: dark) { .a { color: red; } }',
+      '@supports (--theme: ) { .a { color: red; } }',
     ];
     valid.forEach((css, index) => {
       const file = join(dir, `valid-${index}.wxss`);
@@ -170,9 +177,19 @@ test('valid nested @supports condition grouping parses while malformed condition
       '@supports ((display: flex) or (display: grid) and (display: block)) { .a { color: red; } }',
       '@supports ((display:) or (color: red)) { .a { color: red; } }',
       '@supports ((display: grid) or (color:)) { .a { color: red; } }',
+      '@supports (display:) { .a { color: red; } }',
+      '@supports (display: ) { .a { color: red; } }',
+      '@supports (display:/* comment */) { .a { color: red; } }',
+      '@supports (display: grid) and (color: red) or (border: 1px) { .a { color: red; } }',
+      '@supports not (display: grid) and (color: red) { .a { color: red; } }',
       '@media ((min-width: 1px) or ) { .a { color: red; } }',
       '@media ((min-width: 1px) and ) { .a { color: red; } }',
       '@media screen and ((min-width: 1px) or ) { .a { color: red; } }',
+      '@media ((min-width: 1px) and (max-width: 2px) or (height: 3px)) { .a { color: red; } }',
+      '@media ((min-width: 1px) or (max-width: 2px) and (height: 3px)) { .a { color: red; } }',
+      '@media (min-width: 1px) and (max-width: 2px) or (height: 3px) { .a { color: red; } }',
+      '@media screen and (min-width: 1px) or (max-width: 2px) { .a { color: red; } }',
+      '@media not (min-width: 1px) and (max-width: 2px) { .a { color: red; } }',
     ];
     invalid.forEach((css, index) => {
       const file = join(dir, `invalid-${index}.wxss`);

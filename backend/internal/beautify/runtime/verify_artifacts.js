@@ -68,8 +68,9 @@ function parseWXSS(file) {
   // critically broken. The leading `;?` handles both `wxcs_x: v;` and the
   // `;wxcs_x: v;` shapes the compiler emits.
   const sanitized = stripWxcsDirectives(content);
+  let ast;
   try {
-    csstree.parse(sanitized, {
+    ast = csstree.parse(sanitized, {
       positions: false,
       parseValue: true,
       parseRulePrelude: true,
@@ -85,10 +86,29 @@ function parseWXSS(file) {
     // such as `@supports ((display: grid) or (display: flex))` or
     // `@media ((min-width: 1px) or (min-height: 2px))` with a recoverable
     // error. Accept only those cases after structurally validating every
-    // supports condition and normalized media query, and proving all parse
-    // errors fall inside those at-rule headers; all other CSS stays strict.
+    // supports condition and media query, and proving all parse errors fall
+    // inside those at-rule headers; all other CSS stays strict.
     if (!hasOnlyRecoverableConditionGrouping(sanitized)) throw error;
+    return;
   }
+  if (!hasValidConditionStructure(ast)) {
+    throw new Error('Invalid conditional rule in WXSS');
+  }
+}
+
+function hasValidConditionStructure(ast) {
+  let valid = true;
+  csstree.walk(ast, node => {
+    if (!valid) return;
+    if (node.type === 'Condition' && node.kind === 'supports') {
+      if (!validateSupportsCondition(node)) valid = false;
+      return;
+    }
+    if (node.type === 'MediaQuery' && node.condition) {
+      if (!validateMediaCondition(node.condition, Boolean(node.mediaType))) valid = false;
+    }
+  });
+  return valid;
 }
 
 function hasOnlyRecoverableConditionGrouping(source) {
@@ -160,37 +180,9 @@ function hasOnlyRecoverableConditionGrouping(source) {
   return true;
 }
 
-function isValidMediaPrelude(header) {
-  const match = String(header).match(/^@media\b/i);
-  if (!match) return false;
-  const normalized = normalizeMediaPrelude(header.slice(match[0].length).trim());
-  if (!normalized) return false;
-  let parsed;
-  try {
-    parsed = csstree.parse('@media ' + normalized + ' { }', {
-      positions: false,
-      parseValue: true,
-      parseRulePrelude: true,
-      onParseError(error) {
-        throw error;
-      },
-    });
-  } catch {
-    return false;
-  }
-  let queries = 0;
-  let valid = true;
-  csstree.walk(parsed, node => {
-    if (node.type !== 'MediaQuery') return;
-    queries += 1;
-    if (node.condition && !validateMediaCondition(node.condition)) valid = false;
-  });
-  return valid && queries > 0;
-}
-
-function normalizeMediaPrelude(text) {
+function collectMediaParenPairs(text) {
   const stack = [];
-  const pairs = [];
+  const pairs = new Map();
   let quote = '';
   let comment = false;
   for (let index = 0; index < text.length; index += 1) {
@@ -226,61 +218,204 @@ function normalizeMediaPrelude(text) {
     if (ch !== ')') continue;
     const open = stack.pop();
     if (open === undefined) return null;
-    pairs.push([open, index]);
+    pairs.set(open, index);
   }
   if (quote || comment || stack.length > 0) return null;
-
-  const skip = new Set();
-  for (const [open, close] of pairs) {
-    let probe = open + 1;
-    while (probe < close && /\s/.test(text[probe])) probe += 1;
-    if (probe >= close) continue;
-    let nestedCondition = text[probe] === '(';
-    if (!nestedCondition && text.slice(probe, probe + 3).toLowerCase() === 'not') {
-      const next = text[probe + 3];
-      nestedCondition = Boolean(next && /[\s(]/.test(next));
-    }
-    if (!nestedCondition) continue;
-    let before = open - 1;
-    while (before >= 0 && /\s/.test(text[before])) before -= 1;
-    let operandPosition = before < 0 || text[before] === '(' || text[before] === ',';
-    if (!operandPosition) {
-      const wordEnd = before;
-      while (before >= 0 && /[A-Za-z-]/.test(text[before])) before -= 1;
-      const word = text.slice(before + 1, wordEnd + 1).toLowerCase();
-      operandPosition = word === 'and' || word === 'or' || word === 'not';
-    }
-    if (!operandPosition) continue;
-    skip.add(open);
-    skip.add(close);
-  }
-  let output = '';
-  for (let index = 0; index < text.length; index += 1) {
-    if (!skip.has(index)) output += text[index];
-  }
-  return output.trim();
+  return pairs;
 }
 
-function validateMediaCondition(node) {
+function skipMediaSpace(text, index, end) {
+  while (index < end) {
+    if (/\s/.test(text[index])) {
+      index += 1;
+      continue;
+    }
+    if (text[index] === '/' && text[index + 1] === '*') {
+      const close = text.indexOf('*/', index + 2);
+      if (close === -1 || close + 2 > end) return -1;
+      index = close + 2;
+      continue;
+    }
+    break;
+  }
+  return index;
+}
+
+function readMediaWord(text, index, end) {
+  const start = index;
+  while (index < end && /[A-Za-z0-9_-]/.test(text[index])) index += 1;
+  return { word: text.slice(start, index), end: index };
+}
+
+function isMediaTypeWord(word) {
+  const lower = String(word).toLowerCase();
+  return /^-?[A-Za-z][A-Za-z0-9-]*$/.test(word) &&
+    lower !== 'and' && lower !== 'or' && lower !== 'not' && lower !== 'only';
+}
+
+function mediaGroupStartsCondition(text, open, close) {
+  const probe = skipMediaSpace(text, open + 1, close);
+  if (probe < 0 || probe >= close) return false;
+  if (text[probe] === '(') return true;
+  if (text.slice(probe, probe + 3).toLowerCase() !== 'not') return false;
+  const next = text[probe + 3];
+  if (next === '(') return true;
+  if (next !== undefined && next < close && /\s/.test(next)) return true;
+  return next === '/' && text[probe + 4] === '*';
+}
+
+function validateMediaFeatureGroup(text, open, close) {
+  const inner = text.slice(open + 1, close);
+  if (!inner.trim()) return false;
+  try {
+    csstree.parse('@media (' + inner + ') { }', {
+      positions: false,
+      parseValue: true,
+      parseRulePrelude: true,
+      onParseError(error) {
+        throw error;
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateMediaGroup(text, open, close, pairs) {
+  if (mediaGroupStartsCondition(text, open, close)) {
+    return validateMediaConditionRange(text, open + 1, close, pairs, false);
+  }
+  return validateMediaFeatureGroup(text, open, close);
+}
+
+function validateMediaConditionRange(text, start, end, pairs, disallowOr) {
+  let index = skipMediaSpace(text, start, end);
+  if (index < 0 || index >= end) return false;
+  const firstWord = readMediaWord(text, index, end);
+  if (firstWord.word.toLowerCase() === 'not') {
+    const next = skipMediaSpace(text, firstWord.end, end);
+    if (next < 0 || next >= end || text[next] !== '(') return false;
+    const close = pairs.get(next);
+    if (close === undefined || close >= end) return false;
+    if (!validateMediaGroup(text, next, close, pairs)) return false;
+    const after = skipMediaSpace(text, close + 1, end);
+    return after === end;
+  }
+  if (text[index] !== '(') return false;
+  let operator = '';
+  while (index < end) {
+    if (text[index] !== '(') return false;
+    const close = pairs.get(index);
+    if (close === undefined || close >= end) return false;
+    if (!validateMediaGroup(text, index, close, pairs)) return false;
+    index = skipMediaSpace(text, close + 1, end);
+    if (index < 0) return false;
+    if (index >= end) return true;
+    const op = readMediaWord(text, index, end);
+    const name = op.word.toLowerCase();
+    if ((name !== 'and' && name !== 'or') || op.end === index) return false;
+    if (disallowOr && name === 'or') return false;
+    if (operator && operator !== name) return false;
+    operator = name;
+    index = skipMediaSpace(text, op.end, end);
+    if (index < 0 || index >= end) return false;
+  }
+  return false;
+}
+
+function validateMediaTypeAndCondition(text, start, end, pairs) {
+  const index = skipMediaSpace(text, start, end);
+  if (index < 0 || index >= end) return false;
+  const typeWord = readMediaWord(text, index, end);
+  if (!isMediaTypeWord(typeWord.word)) return false;
+  const next = skipMediaSpace(text, typeWord.end, end);
+  if (next < 0) return false;
+  if (next >= end) return true;
+  const andWord = readMediaWord(text, next, end);
+  if (andWord.word.toLowerCase() !== 'and') return false;
+  const rest = skipMediaSpace(text, andWord.end, end);
+  if (rest < 0 || rest >= end) return false;
+  return validateMediaConditionRange(text, rest, end, pairs, true);
+}
+
+function validateMediaQuery(text, start, end, pairs) {
+  const index = skipMediaSpace(text, start, end);
+  if (index < 0 || index >= end) return false;
+  if (text[index] === '(') return validateMediaConditionRange(text, start, end, pairs, false);
+  const firstWord = readMediaWord(text, index, end);
+  if (!firstWord.word) return false;
+  const lower = firstWord.word.toLowerCase();
+  if (lower === 'not') {
+    const next = skipMediaSpace(text, firstWord.end, end);
+    if (next < 0) return false;
+    if (next < end && text[next] === '(') {
+      return validateMediaConditionRange(text, start, end, pairs, false);
+    }
+    return validateMediaTypeAndCondition(text, next, end, pairs);
+  }
+  if (lower === 'only') {
+    const next = skipMediaSpace(text, firstWord.end, end);
+    if (next < 0) return false;
+    return validateMediaTypeAndCondition(text, next, end, pairs);
+  }
+  return validateMediaTypeAndCondition(text, start, end, pairs);
+}
+
+function validateMediaQueryList(prelude) {
+  const pairs = collectMediaParenPairs(prelude);
+  if (!pairs) return false;
+  let start = 0;
+  let queries = 0;
+  for (let index = 0; index < prelude.length;) {
+    const ch = prelude[index];
+    if (ch === '/' && prelude[index + 1] === '*') {
+      const close = prelude.indexOf('*/', index + 2);
+      if (close === -1) return false;
+      index = close + 2;
+      continue;
+    }
+    if (ch === '(') {
+      const close = pairs.get(index);
+      if (close === undefined) return false;
+      index = close + 1;
+      continue;
+    }
+    if (ch === ',') {
+      if (!validateMediaQuery(prelude, start, index, pairs)) return false;
+      queries += 1;
+      start = index + 1;
+    }
+    index += 1;
+  }
+  if (!validateMediaQuery(prelude, start, prelude.length, pairs)) return false;
+  return queries >= 0;
+}
+
+function isValidMediaPrelude(header) {
+  const match = String(header).match(/^@media\b/i);
+  if (!match) return false;
+  return validateMediaQueryList(header.slice(match[0].length));
+}
+
+function validateMediaCondition(node, disallowOr = false) {
   if (!node || node.type !== 'Condition' || node.kind !== 'media') return false;
   const children = node.children ? Array.from(node.children) : [];
   if (children.length === 0) return false;
-  let index = 0;
-  if (isSupportsOperator(children[0], 'not')) {
-    if (children.length < 2 || !isMediaOperand(children[1])) return false;
-    index = 2;
-  } else {
-    if (!isMediaOperand(children[0])) return false;
-    index = 1;
+  if (children.length === 2 && isSupportsOperator(children[0], 'not')) {
+    return isMediaOperand(children[1]);
   }
-  while (index < children.length) {
-    const operator = children[index];
-    if (!operator || operator.type !== 'Identifier' || typeof operator.name !== 'string') return false;
-    const name = operator.name.toLowerCase();
+  if (!isMediaOperand(children[0])) return false;
+  let operator = '';
+  for (let index = 1; index < children.length; index += 2) {
+    const current = children[index];
+    if (!current || current.type !== 'Identifier' || typeof current.name !== 'string') return false;
+    const name = current.name.toLowerCase();
     if (name !== 'and' && name !== 'or') return false;
-    index += 1;
-    if (index >= children.length || !isMediaOperand(children[index])) return false;
-    index += 1;
+    if (disallowOr && name === 'or') return false;
+    if (operator && operator !== name) return false;
+    operator = name;
+    if (index + 1 >= children.length || !isMediaOperand(children[index + 1])) return false;
   }
   return true;
 }
@@ -289,7 +424,7 @@ function isMediaOperand(node) {
   if (!node) return false;
   if (node.type === 'Feature' && node.kind === 'media') return true;
   if (node.type === 'FeatureRange' && node.kind === 'media') return true;
-  if (node.type === 'Condition' && node.kind === 'media') return validateMediaCondition(node);
+  if (node.type === 'Condition' && node.kind === 'media') return validateMediaCondition(node, false);
   return false;
 }
 
@@ -327,9 +462,13 @@ function isSupportsOperand(node) {
   if (!node) return false;
   if (node.type === 'SupportsDeclaration') {
     const declaration = node.declaration;
-    if (!declaration || !declaration.property || !declaration.value || declaration.value.type !== 'Value') {
-      return false;
+    if (!declaration || !declaration.property || !declaration.value) return false;
+    if (String(declaration.property).startsWith('--')) {
+      // css-tree represents custom-property values as Raw; an empty value is
+      // valid for custom properties (`--foo: ;`).
+      return declaration.value.type === 'Raw' || declaration.value.type === 'Value';
     }
+    if (declaration.value.type !== 'Value') return false;
     const values = declaration.value.children ? Array.from(declaration.value.children) : [];
     return values.length > 0;
   }

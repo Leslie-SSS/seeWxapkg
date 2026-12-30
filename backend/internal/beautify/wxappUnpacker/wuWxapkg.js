@@ -149,13 +149,11 @@ function saveFile(dir, buf, list) {
 }
 
 function frameCandidates(dir, exists = fs.existsSync) {
-    const html = path.resolve(dir, "page-frame.html");
-    if (exists(html)) return [html];
     const sources = [];
-    const frame = path.resolve(dir, "page-frame.js");
-    const wxss = path.resolve(dir, "app-wxss.js");
-    if (exists(frame)) sources.push(frame);
-    if (exists(wxss)) sources.push(wxss);
+    for (const name of ["page-frame.html", "page-frame.js", "app-wxss.js"]) {
+        const candidate = path.resolve(dir, name);
+        if (exists(candidate)) sources.push(candidate);
+    }
     return sources;
 }
 
