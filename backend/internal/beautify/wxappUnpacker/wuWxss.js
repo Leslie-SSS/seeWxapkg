@@ -467,6 +467,61 @@ function extractStaticStylesheetData(code) {
     return env._C;
 }
 
+function hasRecoverableStyleData(scriptCode) {
+    let table;
+    try {
+        table = extractStaticStylesheetData(scriptCode);
+    } catch (error) {
+        return false;
+    }
+    if (table && Object.keys(table).length > 0) return true;
+    let program;
+    try {
+        program = parseScript(scriptCode);
+    } catch (error) {
+        return false;
+    }
+    const env = Object.create(null);
+    if (table && typeof table === 'object') env._C = table;
+    let found = false;
+    try {
+        walk(program, node => {
+            if (found) return;
+            if (
+                node.type === 'VariableDeclarator' &&
+                node.id && node.id.type === 'Identifier' &&
+                node.id.name && node.init
+            ) {
+                try {
+                    const value = staticEvaluate(node.init, env);
+                    if (value !== undefined) env[node.id.name] = value;
+                } catch (error) {
+                    // Dynamic initializers are intentionally ignored.
+                }
+                return;
+            }
+            if (
+                node.type !== 'CallExpression' ||
+                !node.callee || node.callee.type !== 'Identifier' ||
+                node.callee.name !== 'setCssToHead' ||
+                !node.arguments || node.arguments.length === 0
+            ) return;
+            try {
+                const data = staticEvaluate(node.arguments[0], env);
+                if (
+                    Array.isArray(data) ? data.length > 0 :
+                    Boolean(data && typeof data === 'object' && Object.keys(data).length > 0)
+                ) found = true;
+            } catch (error) {
+                // Non-static calls cannot contribute recoverable styles.
+            }
+        });
+    } catch (error) {
+        return false;
+    }
+    return found;
+}
+
 function baseStylesheetName(id) {
     const key = String(id);
     if (/^(?:0|[1-9]\d*)$/.test(key)) return key + '.wxss';
@@ -911,14 +966,7 @@ function doWxss(dir, cb, mainDir, nowDir) {
                 }
                 if (hasSibling) {
                     const scriptCode = htmlScripts ? htmlScripts.join('\n;\n') : code;
-                    let hasStaticStyles = false;
-                    try {
-                        extractStaticStylesheetData(scriptCode);
-                        hasStaticStyles = true;
-                    } catch (error) {
-                        hasStaticStyles = false;
-                    }
-                    if (!hasStaticStyles) {
+                    if (!hasRecoverableStyleData(scriptCode)) {
                         loadFrame(index + 1);
                         return;
                     }

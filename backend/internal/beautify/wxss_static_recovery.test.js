@@ -474,6 +474,46 @@ test('mixed version-shell HTML frame falls back to sibling app-wxss.js styles', 
   }
 });
 
+
+test('empty static-table HTML shells fall back to sibling app-wxss.js styles', async () => {
+  const shells = [
+    '<html><head><script>window.__wcc_version__=4;var __COMMON_STYLESHEETS__=__COMMON_STYLESHEETS__||{};</script><script src="app-wxss.js"></script></head></html>',
+    '<html><head><script>window.__wcc_version__=4;var _C={};</script><script src="app-wxss.js"></script></head></html>',
+    '<html><head><script>window.__wcc_version__=4;(function(){var __COMMON_STYLESHEETS__=__COMMON_STYLESHEETS__||{};})();</script><script src="app-wxss.js"></script></head></html>',
+  ];
+  for (const [index, shell] of shells.entries()) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-empty-shell-'));
+    fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), shell);
+    fs.writeFileSync(
+      path.join(directory, 'app-wxss.js'),
+      [
+        'var __COMMON_STYLESHEETS__ = {"./unused.wxss": [".", [1], "unused{color:red}"]};',
+        'var setCssToHead = function(file, _xcInvalid, info) { var _C = __COMMON_STYLESHEETS__; return file; };',
+        'var __wxAppCode__ = {};',
+        '__wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "page-c{color:blue}"], undefined, {path: "./pages/c/index.wxss"});',
+      ].join('\n')
+    );
+    const before = diagnostics.snapshot().diagnostics.length;
+    const originalLog = console.log;
+    const originalWarn = console.warn;
+    console.log = () => {};
+    console.warn = () => {};
+    try {
+      await runWxss(directory);
+      const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+      assert.equal(added.includes('fallback.wxss.static_parse_failed'), false, `shell ${index}`);
+      assert.equal(added.includes('fallback.wxss.data_parse_failed'), false, `shell ${index}`);
+      const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+      assert.match(css, /page-c\s*\{/, `shell ${index}`);
+    } finally {
+      console.log = originalLog;
+      console.warn = originalWarn;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
 test('4.x HTML guide scaffolds do not trigger WXSS static parse failures', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html.'));
   fs.mkdirSync(path.join(directory, 'pages', 'a'), { recursive: true });

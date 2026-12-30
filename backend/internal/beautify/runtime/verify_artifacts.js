@@ -128,14 +128,9 @@ function hasOnlyRecoverableConditionGrouping(source) {
   }
   if (parseErrors.length === 0) return false;
 
-  let hasRawNode = false;
   let conditionsValid = true;
   const conditionHeaders = [];
   csstree.walk(ast, node => {
-    if (node.type === 'Raw') {
-      hasRawNode = true;
-      return;
-    }
     if (node.type !== 'Atrule') return;
     const name = String(node.name).toLowerCase();
     if (name !== 'supports' && name !== 'media') return;
@@ -161,7 +156,7 @@ function hasOnlyRecoverableConditionGrouping(source) {
       conditionsValid = false;
     }
   });
-  if (hasRawNode || !conditionsValid || conditionHeaders.length === 0) return false;
+  if (!conditionsValid || conditionHeaders.length === 0) return false;
   const errorOffsets = [];
   for (const error of parseErrors) {
     if (typeof error.offset !== 'number') return false;
@@ -178,6 +173,46 @@ function hasOnlyRecoverableConditionGrouping(source) {
     if (!header || offset < header[0]) return false;
   }
   return true;
+}
+
+function decodeCssIdentifier(value) {
+  const text = String(value);
+  let output = '';
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] !== '\\') {
+      output += text[index];
+      continue;
+    }
+    if (index + 1 >= text.length) break;
+    let cursor = index + 1;
+    if (/[0-9A-Fa-f]/.test(text[cursor])) {
+      let hex = '';
+      while (cursor < text.length && hex.length < 6 && /[0-9A-Fa-f]/.test(text[cursor])) {
+        hex += text[cursor];
+        cursor += 1;
+      }
+      if (cursor < text.length && /[ \t\r\n\f]/.test(text[cursor])) {
+        if (text[cursor] === '\r' && text[cursor + 1] === '\n') cursor += 2;
+        else cursor += 1;
+      }
+      const code = parseInt(hex, 16);
+      if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) output += '\uFFFD';
+      else output += String.fromCodePoint(code);
+      index = cursor - 1;
+      continue;
+    }
+    if (text[cursor] === '\n' || text[cursor] === '\r' || text[cursor] === '\f') {
+      index = cursor;
+      continue;
+    }
+    output += text[cursor];
+    index = cursor;
+  }
+  return output;
+}
+
+function normalizeCssIdentifier(value) {
+  return decodeCssIdentifier(value).toLowerCase();
 }
 
 function collectMediaParenPairs(text) {
@@ -241,27 +276,60 @@ function skipMediaSpace(text, index, end) {
   return index;
 }
 
-function readMediaWord(text, index, end) {
-  const start = index;
-  while (index < end && /[A-Za-z0-9_-]/.test(text[index])) index += 1;
-  return { word: text.slice(start, index), end: index };
+function skipMediaEscape(text, index, end) {
+  let cursor = index + 1;
+  if (cursor >= end) return -1;
+  if (/[0-9A-Fa-f]/.test(text[cursor])) {
+    let count = 0;
+    while (cursor < end && count < 6 && /[0-9A-Fa-f]/.test(text[cursor])) {
+      cursor += 1;
+      count += 1;
+    }
+    if (cursor < end && /[ \t\r\n\f]/.test(text[cursor])) {
+      if (text[cursor] === '\r' && text[cursor + 1] === '\n') cursor += 2;
+      else cursor += 1;
+    }
+    return cursor;
+  }
+  if (text[cursor] === '\n' || text[cursor] === '\r' || text[cursor] === '\f') return -1;
+  return cursor + 1;
 }
 
-function isMediaTypeWord(word) {
-  const lower = String(word).toLowerCase();
-  return /^-?[A-Za-z][A-Za-z0-9-]*$/.test(word) &&
-    lower !== 'and' && lower !== 'or' && lower !== 'not' && lower !== 'only';
+function readMediaWord(text, index, end) {
+  const start = index;
+  while (index < end) {
+    const ch = text[index];
+    if (/[A-Za-z0-9_-]/.test(ch) || ch.charCodeAt(0) >= 0x80) {
+      index += 1;
+      continue;
+    }
+    if (ch === '\\') {
+      const next = skipMediaEscape(text, index, end);
+      if (next < 0) break;
+      index = next;
+      continue;
+    }
+    break;
+  }
+  const raw = text.slice(start, index);
+  return { raw, word: decodeCssIdentifier(raw), end: index };
+}
+
+function isMediaTypeWord(word, raw = word) {
+  const lower = normalizeCssIdentifier(word);
+  if (!word || lower === 'and' || lower === 'or' || lower === 'not' || lower === 'only') return false;
+  if (/^[0-9]/.test(raw) || /^-[0-9]/.test(raw)) return false;
+  return true;
 }
 
 function mediaGroupStartsCondition(text, open, close) {
   const probe = skipMediaSpace(text, open + 1, close);
   if (probe < 0 || probe >= close) return false;
   if (text[probe] === '(') return true;
-  if (text.slice(probe, probe + 3).toLowerCase() !== 'not') return false;
-  const next = text[probe + 3];
-  if (next === '(') return true;
-  if (next !== undefined && next < close && /\s/.test(next)) return true;
-  return next === '/' && text[probe + 4] === '*';
+  const word = readMediaWord(text, probe, close);
+  if (word.word.toLowerCase() !== 'not') return false;
+  const next = skipMediaSpace(text, word.end, close);
+  return next >= 0 && next < close && text[next] === '(';
 }
 
 function validateMediaFeatureGroup(text, open, close) {
@@ -328,7 +396,7 @@ function validateMediaTypeAndCondition(text, start, end, pairs) {
   const index = skipMediaSpace(text, start, end);
   if (index < 0 || index >= end) return false;
   const typeWord = readMediaWord(text, index, end);
-  if (!isMediaTypeWord(typeWord.word)) return false;
+  if (!isMediaTypeWord(typeWord.word, typeWord.raw)) return false;
   const next = skipMediaSpace(text, typeWord.end, end);
   if (next < 0) return false;
   if (next >= end) return true;
@@ -410,7 +478,7 @@ function validateMediaCondition(node, disallowOr = false) {
   for (let index = 1; index < children.length; index += 2) {
     const current = children[index];
     if (!current || current.type !== 'Identifier' || typeof current.name !== 'string') return false;
-    const name = current.name.toLowerCase();
+    const name = normalizeCssIdentifier(current.name);
     if (name !== 'and' && name !== 'or') return false;
     if (disallowOr && name === 'or') return false;
     if (operator && operator !== name) return false;
@@ -445,7 +513,7 @@ function validateSupportsCondition(node) {
     }
     const current = children[index];
     if (!current || current.type !== 'Identifier' || typeof current.name !== 'string') return false;
-    const name = current.name.toLowerCase();
+    const name = normalizeCssIdentifier(current.name);
     if (name !== 'and' && name !== 'or') return false;
     if (operator && operator !== name) return false;
     operator = name;
@@ -455,7 +523,7 @@ function validateSupportsCondition(node) {
 
 function isSupportsOperator(node, name) {
   return Boolean(node) && node.type === 'Identifier' && typeof node.name === 'string' &&
-    node.name.toLowerCase() === name;
+    normalizeCssIdentifier(node.name) === name;
 }
 
 function isSupportsOperand(node) {
@@ -473,7 +541,17 @@ function isSupportsOperand(node) {
     return values.length > 0;
   }
   if (node.type === 'FeatureFunction' && node.kind === 'supports') return true;
-  if (node.type === 'Condition' && node.kind === 'supports') return validateSupportsCondition(node);
+  if (node.type === 'GeneralEnclosed' && node.kind === 'supports') {
+    const name = node.function ? normalizeCssIdentifier(node.function) : '';
+    const children = node.children ? Array.from(node.children) : [];
+    if (name === 'font-tech' || name === 'font-format') return children.length > 0;
+    return true;
+  }
+  if (node.type === 'Condition' && node.kind === 'supports') {
+    if (validateSupportsCondition(node)) return true;
+    const children = node.children ? Array.from(node.children) : [];
+    return children.length > 0 && children.every(child => child && child.type === 'Identifier');
+  }
   return false;
 }
 

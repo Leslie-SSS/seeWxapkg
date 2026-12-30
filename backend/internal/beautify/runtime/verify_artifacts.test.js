@@ -201,6 +201,45 @@ test('valid nested @supports condition grouping parses while malformed condition
   }
 });
 
+test('escaped identifiers, raw legacy values, and general-enclosed supports parse', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxss-condition-variants-'));
+  try {
+    const valid = [
+      '.a { --brand: red; color: var(--brand); } @supports ((display: grid) or (display: flex)) { .b { color: red; } }',
+      '@supports ((--theme: dark) or (display: grid)) { .a { color: red; } }',
+      '@supports ((--x: ) or (display: grid)) { .a { color: red; } }',
+      '@supports ((display: grid) or (display: flex)) { .a { filter: alpha(opacity=50); } }',
+      String.raw`@media n\6ft (color) { .a { color: red; } }`,
+      String.raw`@media \73 creen and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
+      String.raw`@media s\63reen and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
+      String.raw`@media (color) a\6e d (hover) { .a { color: red; } }`,
+      '@supports (unknown syntax) { .a { color: red; } }',
+      '@supports font-tech(color-COLRv1) { .a { color: red; } }',
+      '@supports font-format(woff2) { .a { color: red; } }',
+      '@supports (foo 1px) { .a { color: red; } }',
+      '@supports font-tech(color-COLRv1) and (display: grid) { .a { color: red; } }',
+    ];
+    valid.forEach((css, index) => {
+      const file = join(dir, `valid-${index}.wxss`);
+      writeFileSync(file, css);
+      assert.doesNotThrow(() => parseWXSS(file), `valid condition variant ${index} must parse`);
+    });
+    const invalid = [
+      '@supports font-tech() { .a { color: red; } }',
+      '@supports font-format() { .a { color: red; } }',
+      String.raw`@media ((min-width: 1px) a\6e d (max-width: 2px) or (height: 3px)) { .a { color: red; } }`,
+      String.raw`@media n\6ft (min-width: 1px) and (max-width: 2px) { .a { color: red; } }`,
+    ];
+    invalid.forEach((css, index) => {
+      const file = join(dir, `invalid-${index}.wxss`);
+      writeFileSync(file, css);
+      assert.throws(() => parseWXSS(file), undefined, `invalid condition variant ${index} must fail`);
+    });
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
 test('legacy IE-only filter declarations are tolerated during WXSS verification', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wxss-legacy-ie-'));
   const file = join(dir, 'legacy.wxss');
