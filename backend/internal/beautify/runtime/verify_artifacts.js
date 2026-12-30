@@ -1308,7 +1308,7 @@ function scanWxmlTags(content) {
     for (let pos = cursor; pos < content.length; pos += 1) {
       const char = content[pos];
       if (quote) {
-        if (char === quote && content[pos - 1] !== '\\') quote = '';
+        if (char === quote) quote = '';
         continue;
       }
       if (char === '"' || char === "'") {

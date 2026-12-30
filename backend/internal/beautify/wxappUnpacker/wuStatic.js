@@ -98,7 +98,7 @@ function sanitizeModernScript(code) {
                             : code.slice(property.key.start, property.key.end);
                         const value = sanitizeExpression(property.value);
                         if (value === null) return null;
-                        return key + ':' + value;
+                        return key + ':' + wrapExpression(value);
                     }
                     return null;
                 });
@@ -237,11 +237,22 @@ function sanitizeModernScript(code) {
             }
             if (node.type === 'ForStatement') {
                 if (!node.body) return ';';
-                const init = node.init
-                    ? (node.init.type === 'VariableDeclaration'
-                        ? sanitizeNode(node.init).replace(/;\s*$/, '')
-                        : (sanitizeExpression(node.init) || modernPlaceholder))
-                    : '';
+                let init = '';
+                if (node.init) {
+                    if (node.init.type === 'VariableDeclaration') {
+                        const parts = (node.init.declarations || []).map(declaration => {
+                            const text = sanitizeDeclarator(declaration);
+                            if (text !== null) return text;
+                            if (declaration.id && declaration.id.type === 'Identifier') {
+                                return declaration.id.name + '=' + modernPlaceholder;
+                            }
+                            return modernPlaceholder;
+                        });
+                        init = node.init.kind + ' ' + parts.join(', ');
+                    } else {
+                        init = sanitizeExpression(node.init) || modernPlaceholder;
+                    }
+                }
                 const test = node.test ? (sanitizeExpression(node.test) || modernPlaceholder) : '';
                 const update = node.update ? (sanitizeExpression(node.update) || modernPlaceholder) : '';
                 return 'for (' + init + ';' + test + ';' + update + ') ' + sanitizeNode(node.body);

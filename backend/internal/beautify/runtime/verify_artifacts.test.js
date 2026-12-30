@@ -378,6 +378,8 @@ test('WXML WXS close, text moustache, and src attribute references are parsed st
       '<view>{{ a < b && b > c ? 1 : 2 }}</view>',
       '<view>{{ "}}" < x ? "a" : "b" }}</view>',
       '<view>{{ "{{" }}</view>',
+      '<view data-v="a\\"></view>',
+      '<view data-v="a\\\\"></view>',
     ];
     valid.forEach((content, index) => {
       const file = join(dir, `valid-${index}.wxml`);
