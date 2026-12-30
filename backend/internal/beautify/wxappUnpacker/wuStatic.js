@@ -17,74 +17,80 @@ function parseScript(code) {
 }
 
 function sanitizeModernScript(code) {
-    let output = '';
-    let index = 0;
-    while (index < code.length) {
-        const ch = code[index];
-        if (ch === '/' && code[index + 1] === '*') {
-            const end = code.indexOf('*/', index + 2);
-            if (end < 0) return output + code.slice(index);
-            output += code.slice(index, end + 2);
-            index = end + 2;
-            continue;
-        }
-        if (ch === '/' && code[index + 1] === '/') {
-            const end = code.indexOf('\n', index + 2);
-            if (end < 0) return output + code.slice(index);
-            output += code.slice(index, end + 1);
-            index = end + 1;
-            continue;
-        }
-        if (ch === '"' || ch === "'" || ch === '`') {
-            const quote = ch;
-            let cursor = index + 1;
-            while (cursor < code.length) {
-                if (code[cursor] === '\\') {
-                    cursor += 2;
-                    continue;
-                }
-                if (code[cursor] === quote) {
-                    cursor += 1;
-                    break;
-                }
-                cursor += 1;
-            }
-            output += code.slice(index, cursor);
-            index = cursor;
-            continue;
-        }
-        if (ch === '?' && code[index + 1] === '.') {
-            const next = code[index + 2];
-            if (next === '[' || next === '(') {
-                output += next;
-                index += 3;
-            } else {
-                output += '.';
-                index += 2;
-            }
-            continue;
-        }
-        if (ch === '?' && code[index + 1] === '?') {
-            if (code[index + 2] === '=') {
-                output += '=';
-                index += 3;
-            } else {
-                output += '||';
-                index += 2;
-            }
-            continue;
-        }
-        if (
-            (ch === '|' && code[index + 1] === '|' && code[index + 2] === '=') ||
-            (ch === '&' && code[index + 1] === '&' && code[index + 2] === '=')
-        ) {
-            output += '=';
-            index += 3;
-            continue;
-        }
-        output += ch;
-        index += 1;
+    let tokens;
+    try {
+        tokens = esprima.tokenize(code, { range: true });
+    } catch (error) {
+        return code;
     }
+    if (tokens.length === 0) return code;
+    const modernTokens = new Set();
+    for (let index = 0; index < tokens.length; index += 1) {
+        const token = tokens[index];
+        const next = tokens[index + 1];
+        if (token.type !== 'Punctuator' || !next || token.range[1] !== next.range[0]) continue;
+        if (token.value === '?' && next.type === 'Punctuator' && (next.value === '.' || next.value === '?')) {
+            modernTokens.add(token);
+            modernTokens.add(next);
+            continue;
+        }
+        if ((token.value === '||' || token.value === '&&') && next.value === '=') {
+            modernTokens.add(token);
+            modernTokens.add(next);
+        }
+    }
+    if (modernTokens.size === 0) return code;
+
+    const chunks = [];
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    let chunkStart = 0;
+    let chunkTokenStart = 0;
+    const pushChunk = endIndex => {
+        chunks.push({
+            tokens: tokens.slice(chunkTokenStart, endIndex + 1),
+            start: tokens[chunkTokenStart].range[0],
+            end: tokens[endIndex].range[1],
+        });
+        chunkTokenStart = endIndex + 1;
+    };
+    for (let index = 0; index < tokens.length; index += 1) {
+        const token = tokens[index];
+        const value = token.value;
+        if (token.type === 'Punctuator') {
+            if (value === '(') parenDepth += 1;
+            else if (value === ')' && parenDepth > 0) parenDepth -= 1;
+            else if (value === '[') bracketDepth += 1;
+            else if (value === ']' && bracketDepth > 0) bracketDepth -= 1;
+            else if (value === '{') braceDepth += 1;
+            else if (value === '}' && braceDepth > 0) braceDepth -= 1;
+        }
+        if (parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0) continue;
+        let endChunk = false;
+        if (token.type === 'Punctuator' && value === ';') {
+            endChunk = true;
+        } else if (token.type === 'Punctuator' && value === '}') {
+            const next = tokens[index + 1];
+            const continues = next && (
+                next.value === ';' ||
+                (next.type === 'Keyword' && ['else', 'catch', 'finally', 'while'].includes(next.value))
+            );
+            if (!continues) endChunk = true;
+        }
+        if (endChunk) pushChunk(index);
+    }
+    if (chunkTokenStart < tokens.length) pushChunk(tokens.length - 1);
+
+    let output = '';
+    let cursor = 0;
+    for (const chunk of chunks) {
+        output += code.slice(cursor, chunk.start);
+        if (chunk.tokens.some(token => modernTokens.has(token))) output += ';';
+        else output += code.slice(chunk.start, chunk.end);
+        cursor = chunk.end;
+    }
+    output += code.slice(cursor);
     return output;
 }
 

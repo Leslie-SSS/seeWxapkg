@@ -276,22 +276,10 @@ function isJavaScriptScriptType(type, language) {
 function extractInlineScripts(code) {
     const scripts = [];
     const tagAt = (index, length, expected) => code.slice(index, index + length).toLowerCase() === expected;
-    let position = 0;
-    while (position < code.length) {
-        const open = code.indexOf('<', position);
-        if (open === -1) break;
-        if (!tagAt(open, 7, '<script')) {
-            position = open + 1;
-            continue;
-        }
-        const boundary = code[open + 7];
-        if (boundary && !/[\s/>]/.test(boundary)) {
-            position = open + 7;
-            continue;
-        }
-        let cursor = open + 7;
+    const rawTextTags = ['style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes'];
+    const findTagEnd = open => {
         let quote = null;
-        for (; cursor < code.length; cursor += 1) {
+        for (let cursor = open + 1; cursor < code.length; cursor += 1) {
             const ch = code[cursor];
             if (quote) {
                 if (ch === quote) quote = null;
@@ -301,51 +289,122 @@ function extractInlineScripts(code) {
                 quote = ch;
                 continue;
             }
-            if (ch === '>') break;
+            if (ch === '>') return cursor;
         }
-        if (cursor >= code.length) break;
-        const attributes = parseScriptAttributes(code.slice(open + 7, cursor));
-        const inlineExecutable = attributes.src === undefined &&
-            isJavaScriptScriptType(attributes.type, attributes.language);
-        const contentStart = cursor + 1;
-        let closeStart = -1;
-        let closeEnd = -1;
-        let probe = code.indexOf('<', contentStart);
+        return -1;
+    };
+    const findRawTextEnd = (start, name) => {
+        let probe = code.indexOf('<', start);
         while (probe !== -1) {
-            if (tagAt(probe, 8, '</script')) {
-                let end = probe + 8;
-                const closeBoundary = code[end];
-                if (!closeBoundary || /[\s/>]/.test(closeBoundary)) {
-                    let closeQuote = null;
-                    for (; end < code.length; end += 1) {
-                        const ch = code[end];
-                        if (closeQuote) {
-                            if (ch === closeQuote) closeQuote = null;
-                            continue;
-                        }
-                        if (ch === '"' || ch === "'") {
-                            closeQuote = ch;
-                            continue;
-                        }
-                        if (ch === '>') break;
-                    }
-                    if (end < code.length && code[end] === '>') {
-                        closeStart = probe;
-                        closeEnd = end;
-                        break;
-                    }
-                    // No `>` exists anywhere after this candidate, so no later
-                    // closing tag can complete either. Stop instead of
-                    // rescanning the remaining input for every `<` candidate.
-                    break;
+            if (tagAt(probe + 1, name.length + 1, '/' + name)) {
+                const boundary = code[probe + 2 + name.length];
+                if (!boundary || /[\s/>]/.test(boundary)) {
+                    const end = findTagEnd(probe);
+                    if (end >= 0) return end + 1;
                 }
             }
             probe = code.indexOf('<', probe + 1);
         }
-        if (closeStart === -1) break;
-        const body = code.slice(contentStart, closeStart);
-        if (body.trim() && inlineExecutable) scripts.push(body);
-        position = closeEnd + 1;
+        return -1;
+    };
+    let position = 0;
+    while (position < code.length) {
+        const open = code.indexOf('<', position);
+        if (open === -1) break;
+        if (code.startsWith('<!--', open)) {
+            const close = code.indexOf('-->', open + 4);
+            if (close === -1) break;
+            position = close + 3;
+            continue;
+        }
+        const next = code[open + 1];
+        if (next === '!' || next === '?' || next === '/') {
+            const end = findTagEnd(open);
+            if (end === -1) break;
+            position = end + 1;
+            continue;
+        }
+        if (tagAt(open + 1, 6, 'script')) {
+            const boundary = code[open + 7];
+            if (boundary && !/[\s/>]/.test(boundary)) {
+                position = open + 1;
+                continue;
+            }
+            let cursor = open + 7;
+            let quote = null;
+            for (; cursor < code.length; cursor += 1) {
+                const ch = code[cursor];
+                if (quote) {
+                    if (ch === quote) quote = null;
+                    continue;
+                }
+                if (ch === '"' || ch === "'") {
+                    quote = ch;
+                    continue;
+                }
+                if (ch === '>') break;
+            }
+            if (cursor >= code.length) break;
+            const attributes = parseScriptAttributes(code.slice(open + 7, cursor));
+            const inlineExecutable = attributes.src === undefined &&
+                isJavaScriptScriptType(attributes.type, attributes.language);
+            const contentStart = cursor + 1;
+            let closeStart = -1;
+            let closeEnd = -1;
+            let probe = code.indexOf('<', contentStart);
+            while (probe !== -1) {
+                if (tagAt(probe, 8, '</script')) {
+                    let end = probe + 8;
+                    const closeBoundary = code[end];
+                    if (!closeBoundary || /[\s/>]/.test(closeBoundary)) {
+                        let closeQuote = null;
+                        for (; end < code.length; end += 1) {
+                            const ch = code[end];
+                            if (closeQuote) {
+                                if (ch === closeQuote) closeQuote = null;
+                                continue;
+                            }
+                            if (ch === '"' || ch === "'") {
+                                closeQuote = ch;
+                                continue;
+                            }
+                            if (ch === '>') break;
+                        }
+                        if (end < code.length && code[end] === '>') {
+                            closeStart = probe;
+                            closeEnd = end;
+                            break;
+                        }
+                        // No `>` exists anywhere after this candidate, so no later
+                        // closing tag can complete either. Stop instead of
+                        // rescanning the remaining input for every `<` candidate.
+                        break;
+                    }
+                }
+                probe = code.indexOf('<', probe + 1);
+            }
+            if (closeStart === -1) break;
+            const body = code.slice(contentStart, closeStart);
+            if (body.trim() && inlineExecutable) scripts.push(body);
+            position = closeEnd + 1;
+            continue;
+        }
+        if (next && /[A-Za-z]/.test(next)) {
+            let nameEnd = open + 1;
+            while (nameEnd < code.length && /[A-Za-z0-9-]/.test(code[nameEnd])) nameEnd += 1;
+            const tagName = code.slice(open + 1, nameEnd).toLowerCase();
+            const end = findTagEnd(open);
+            if (end === -1) break;
+            if (rawTextTags.includes(tagName)) {
+                const rawEnd = findRawTextEnd(end + 1, tagName);
+                if (rawEnd === -1) break;
+                position = rawEnd;
+            } else {
+                position = end + 1;
+            }
+            continue;
+        }
+        position = open + 1;
     }
     return scripts;
 }

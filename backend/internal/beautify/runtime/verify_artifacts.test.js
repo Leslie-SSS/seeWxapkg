@@ -232,6 +232,12 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@media (unknown syntax) { .a { color: red; } }',
       '@media ((foo 1px) or (bar)) { .a { color: red; } }',
       '@media ((foo var(--x)) or (color)) { .a { color: red; } }',
+      '@media font-tech() { .a { color: red; } }',
+      '@media font-format() { .a { color: red; } }',
+      '@media font-tech(a b) { .a { color: red; } }',
+      '@media foo(a:b) { .a { color: red; } }',
+      '@supports selector(.a > .b) { .a { color: red; } }',
+      '@supports selector(:is(.a, .b)) { .a { color: red; } }',
       String.raw`@media screen\( and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@media screen\,and and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@\6d edia ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
@@ -291,6 +297,15 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@media foo(;) and (color) { }',
       '@media ( /* comment */ ) { }',
       '@supports ( /* comment */ ) and (display: grid) { }',
+      '@supports selector() { }',
+      '@supports selector(,) { }',
+      '@supports selector(>>) { }',
+      '@supports (foo, and) { }',
+      '@supports (foo/and) { }',
+      '@supports (foo 1px and 2px) { }',
+      '@media foo(;) { }',
+      '@media foo(!important) { }',
+      '@media foo(}) { }',
     ];
     invalid.forEach((css, index) => {
       const file = join(dir, `invalid-${index}.wxss`);

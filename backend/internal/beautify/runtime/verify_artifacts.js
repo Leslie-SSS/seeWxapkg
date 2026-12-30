@@ -369,8 +369,58 @@ function mediaOperandClose(text, index, end, pairs) {
   if (!isMediaFunctionToken(text, word, end)) return -1;
   const close = pairs.get(word.end);
   if (close === undefined || close >= end) return -1;
-  if (!isValidSupportsPrelude('@supports ' + text.slice(index, close + 1))) return -1;
+  if (!isValidMediaFunctionContent(text, word.end, close)) return -1;
   return close;
+}
+
+function isValidMediaFunctionContent(text, open, close) {
+  let depth = 0;
+  let quote = '';
+  let comment = false;
+  for (let index = open + 1; index < close; index += 1) {
+    const ch = text[index];
+    if (comment) {
+      if (ch === '*' && text[index + 1] === '/') {
+        comment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') {
+        index += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '/' && text[index + 1] === '*') {
+      comment = true;
+      index += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '\\') {
+      const next = skipMediaEscape(text, index, close);
+      if (next < 0) return false;
+      index = next - 1;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) return false;
+      depth -= 1;
+      continue;
+    }
+    if (depth === 0 && (ch === ';' || ch === '!')) return false;
+  }
+  return depth === 0 && !quote && !comment;
 }
 
 function mediaGroupStartsCondition(text, open, close) {
@@ -653,7 +703,10 @@ function isValidGeneralEnclosed(node) {
   if (!node || node.type !== 'GeneralEnclosed' || node.kind !== 'supports') return false;
   const children = node.children ? Array.from(node.children) : [];
   const name = node.function ? normalizeCssIdentifier(node.function) : '';
-  if (!name) return children.length > 0 && children.every(isValidGeneralToken);
+  if (!name) {
+    return children.length > 0 && children.every(isValidGeneralToken) &&
+      !containsSupportsOperator(children);
+  }
   if (name === 'font-tech' || name === 'font-format') {
     if (children.length === 0 || children.length % 2 === 0) return false;
     for (let index = 0; index < children.length; index += 1) {
@@ -667,6 +720,34 @@ function isValidGeneralEnclosed(node) {
     return true;
   }
   return children.every(isValidGeneralToken);
+}
+
+function isValidSelectorSupport(value) {
+  if (!value || (value.type !== 'Selector' && value.type !== 'SelectorList')) return false;
+  let valid = true;
+  csstree.walk(value, node => {
+    if (!valid) return;
+    if (node.type === 'Raw') {
+      valid = false;
+      return;
+    }
+    if (node.type !== 'Selector') return;
+    const children = node.children ? Array.from(node.children) : [];
+    if (children.length === 0) {
+      valid = false;
+      return;
+    }
+    let previousCombinator = false;
+    for (let index = 0; index < children.length; index += 1) {
+      const combinator = Boolean(children[index] && children[index].type === 'Combinator');
+      if (combinator && (index === 0 || index === children.length - 1 || previousCombinator)) {
+        valid = false;
+        return;
+      }
+      previousCombinator = combinator;
+    }
+  });
+  return valid;
 }
 
 function isSupportsOperand(node) {
@@ -683,7 +764,11 @@ function isSupportsOperand(node) {
     const values = declaration.value.children ? Array.from(declaration.value.children) : [];
     return values.length > 0;
   }
-  if (node.type === 'FeatureFunction' && node.kind === 'supports') return true;
+  if (node.type === 'FeatureFunction' && node.kind === 'supports') {
+    const feature = normalizeCssIdentifier(node.feature || '');
+    if (feature === 'selector') return isValidSelectorSupport(node.value);
+    return Boolean(node.value);
+  }
   if (node.type === 'GeneralEnclosed' && node.kind === 'supports') {
     return isValidGeneralEnclosed(node);
   }

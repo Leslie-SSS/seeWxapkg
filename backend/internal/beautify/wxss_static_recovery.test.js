@@ -684,6 +684,66 @@ test('reachable function and .call styles survive while dead branches fall back'
       expect: /page-c/,
       reject: /sibling/,
     },
+    {
+      name: 'parameter-shadows-function',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};function apply(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}function wrapper(apply){apply();}wrapper(function(){});</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'reassigned-function-binding',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};function apply(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}apply=function(){};apply();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'shadowed-setCssToHead',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};(function(setCssToHead){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);})(function(){});</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'spread-argument-binding',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};var extra=[1,2];function apply(a,styles){__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);}apply(...extra,[".",[1],"decoy{color:red}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'zero-argument-apply-default',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};function apply(styles=[".",[1],"real{color:blue}"]){__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);}apply.apply(null);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /sibling/,
+    },
+    {
+      name: 'modern-or-assignment',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};var styles=[".",[1],"real{color:blue}"];styles||=[".",[1],"decoy{color:red}"];__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /decoy|sibling/,
+    },
+    {
+      name: 'modern-nullish-operator',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};var flag=0;var styles=flag??[".",[1],"decoy{color:red}"];__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'modern-optional-chain-with-regex',
+      frame: '<html><head><script>window.__wcc_version__=4;var re=/[\'"]/;const x=window?.x;var _C={};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{color:blue}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /sibling/,
+    },
+    {
+      name: 'modern-optional-chain-in-template',
+      frame: '<html><head><script>window.__wcc_version__=4;const s=`${window?.x}`;var _C={};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{color:blue}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /sibling/,
+    },
+    {
+      name: 'ternary-with-number-token',
+      frame: '<html><head><script>window.__wcc_version__=4;var y=cond?.5:2;const z=window?.x;var _C={};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{color:blue}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /sibling/,
+    },
   ];
   for (const testCase of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), `seewx-wxss-${testCase.name}-`));
@@ -735,6 +795,44 @@ test('repeated helper invocations recover multiple page styles', async () => {
   } finally {
     console.log = originalLog;
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('repeated helper call graph recovers a style once without exponential work', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-call-graph-'));
+  const depth = 18;
+  let functions = '';
+  for (let index = 0; index < depth; index += 1) {
+    functions += `function f${index}(){f${index + 1}();f${index + 1}();}`;
+  }
+  functions += `function f${depth}(){setCssToHead([".",[1],"x{y:1}"]);}`;
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    `<html><head><script>window.__wcc_version__=4;${functions}f0();</script></head></html>`
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const css = fs.readFileSync(path.join(directory, 'app.wxss'), 'utf8');
+    assert.equal((css.match(/x\{y:1\}/g) || []).length, 1);
+    assert.ok(css.length < 200, `deduplicated output should stay small, got ${css.length}`);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('static table extraction enters .call/.apply wrappers and local helpers', () => {
+  const expected = Object.assign(Object.create(null), { './shared.wxss': ['.', [1], 'shared{color:red}'] });
+  const wrappers = [
+    '(function(){var _C={"./shared.wxss":[".",[1],"shared{color:red}"]};}).call(this);',
+    '(function(){var _C={"./shared.wxss":[".",[1],"shared{color:red}"]};}).apply(this, []);',
+    '(function(){function fill(){var _C={"./shared.wxss":[".",[1],"shared{color:red}"]};}fill();})();',
+    '(function(){var fill=function(){var _C={"./shared.wxss":[".",[1],"shared{color:red}"]};};fill();})();',
+  ];
+  for (const code of wrappers) {
+    assert.deepEqual(_internals.extractStaticStylesheetData(code), expected);
   }
 });
 

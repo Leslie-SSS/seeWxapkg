@@ -210,6 +210,8 @@ function extractStaticStylesheetData(code) {
 
     const env = Object.create(null);
     const localScopes = [];
+    const localFunctionScopes = [];
+    const activeExtractFunctions = new Set();
 
     function trackedKind(name) {
         for (let index = localScopes.length - 1; index >= 0; index -= 1) {
@@ -333,32 +335,74 @@ function extractStaticStylesheetData(code) {
         return Boolean(node) && (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression');
     }
 
+    function resolveInlineFunction(expression) {
+        if (!expression) return null;
+        if (isInlineFunction(expression)) return expression;
+        if (expression.type === 'Identifier') {
+            for (let index = localFunctionScopes.length - 1; index >= 0; index -= 1) {
+                if (localFunctionScopes[index].has(expression.name)) {
+                    return localFunctionScopes[index].get(expression.name);
+                }
+            }
+            return null;
+        }
+        if (
+            expression.type === 'MemberExpression' &&
+            expression.property && expression.property.type === 'Identifier' &&
+            (expression.property.name === 'call' || expression.property.name === 'apply')
+        ) {
+            return resolveInlineFunction(expression.object);
+        }
+        return null;
+    }
+
     function processFunctionExpression(fn, shadowed) {
-        if (!isInlineFunction(fn) || !fn.body || fn.body.type !== 'BlockStatement') return;
+        if (
+            !fn ||
+            (fn.type !== 'FunctionExpression' && fn.type !== 'ArrowFunctionExpression' && fn.type !== 'FunctionDeclaration') ||
+            !fn.body || fn.body.type !== 'BlockStatement'
+        ) return;
+        if (activeExtractFunctions.has(fn)) return;
+        activeExtractFunctions.add(fn);
+        const localFunctions = new Map();
+        for (const child of fn.body.body) {
+            if (child.type === 'FunctionDeclaration' && child.id && child.id.name) {
+                localFunctions.set(child.id.name, child);
+            } else if (child.type === 'VariableDeclaration') {
+                for (const declaration of child.declarations) {
+                    if (
+                        declaration.id && declaration.id.type === 'Identifier' &&
+                        declaration.init && isInlineFunction(declaration.init)
+                    ) localFunctions.set(declaration.id.name, declaration.init);
+                }
+            }
+        }
         const innerShadowed = new Set(shadowed);
         for (const param of fn.params || []) {
             if (param.type === 'Identifier' && isTracked(param.name)) innerShadowed.add(param.name);
         }
         localScopes.push({kind: 'function', aliases: new Set(), shadows: new Set()});
+        localFunctionScopes.push(localFunctions);
         try {
             for (const child of fn.body.body) processStatement(child, innerShadowed);
         } finally {
+            localFunctionScopes.pop();
             localScopes.pop();
+            activeExtractFunctions.delete(fn);
         }
     }
 
     function processIIFE(expression, shadowed) {
         if (!expression) return;
         let callee = null;
-        if (expression.type === 'CallExpression' && isInlineFunction(expression.callee)) {
-            callee = expression.callee;
+        if (expression.type === 'CallExpression') {
+            callee = resolveInlineFunction(expression.callee);
         } else if (
             expression.type === 'AssignmentExpression' &&
             expression.operator === '=' &&
-            expression.right.type === 'CallExpression' &&
-            isInlineFunction(expression.right.callee)
+            expression.right.type === 'CallExpression'
         ) {
-            callee = expression.right.callee;
+            callee = resolveInlineFunction(expression.right.callee);
         }
         if (callee) processFunctionExpression(callee, shadowed);
     }
@@ -478,6 +522,7 @@ function scanStaticStyleCalls(code, options = {}) {
     const warnDynamic = Boolean(options.warnDynamic);
     const UNKNOWN = Symbol('unknown-wxss-value');
     const activeFunctions = new Set();
+    const invocationCache = new WeakMap();
     let found = false;
 
     const hasStylePayload = data => {
@@ -515,20 +560,67 @@ function scanStaticStyleCalls(code, options = {}) {
             return { known: false };
         }
     };
+    const stableSerialize = (value, seen = new Set()) => {
+        if (value === UNKNOWN) return '?';
+        if (value === undefined) return 'undefined';
+        if (value === null) return 'null';
+        if (typeof value === 'string') return JSON.stringify(value);
+        if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+        if (Array.isArray(value)) {
+            if (seen.has(value)) return '[cycle]';
+            seen.add(value);
+            const result = '[' + value.map(item => stableSerialize(item, seen)).join(',') + ']';
+            seen.delete(value);
+            return result;
+        }
+        if (typeof value === 'object') {
+            if (seen.has(value)) return '[cycle]';
+            seen.add(value);
+            const result = '{' + Object.keys(value).sort()
+                .map(key => `${key}:${stableSerialize(value[key], seen)}`)
+                .join(',') + '}';
+            seen.delete(value);
+            return result.slice(0, 4096);
+        }
+        return '?';
+    };
+    const scopeSnapshot = scope => {
+        const resolved = new Map();
+        const chain = [];
+        for (let current = scope; current; current = current.parent) chain.push(current);
+        for (let index = chain.length - 1; index >= 0; index -= 1) {
+            const vars = chain[index].vars;
+            for (const key of Object.keys(vars)) {
+                if (key === '_C' || key === '__COMMON_STYLESHEETS__') continue;
+                resolved.set(key, vars[key]);
+            }
+        }
+        return [...resolved].map(([key, value]) => `${key}=${stableSerialize(value)}`).join(';');
+    };
     const lookupFunction = (scope, name) => {
         for (let current = scope; current; current = current.parent) {
+            if (Object.prototype.hasOwnProperty.call(current.vars, name)) return null;
             if (current.functions.has(name)) return current.functions.get(name);
         }
         return null;
     };
+    const isMarkerSetCssToHead = scope => {
+        for (let current = scope; current && current !== rootScope; current = current.parent) {
+            if (Object.prototype.hasOwnProperty.call(current.vars, 'setCssToHead')) return false;
+            if (current.functions.has('setCssToHead')) return false;
+        }
+        return true;
+    };
     const setAssignedValue = (scope, name, value) => {
         for (let current = scope; current; current = current.parent) {
-            if (Object.prototype.hasOwnProperty.call(current.vars, name)) {
+            if (Object.prototype.hasOwnProperty.call(current.vars, name) || current.functions.has(name)) {
                 current.vars[name] = value;
+                current.functions.delete(name);
                 return;
             }
         }
         rootScope.vars[name] = value;
+        rootScope.functions.delete(name);
     };
     const hoistVariables = (node, varScope) => {
         if (!node || typeof node !== 'object') return;
@@ -564,6 +656,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 statement.id && statement.id.name
             ) {
                 scope.functions.set(statement.id.name, { fn: statement, scope });
+                delete scope.vars[statement.id.name];
                 continue;
             }
             if (
@@ -580,11 +673,27 @@ function scanStaticStyleCalls(code, options = {}) {
         }
     };
     const evaluateArguments = (args, scope) => {
-        if (!Array.isArray(args)) return [];
-        return args.map(arg => {
-            if (!arg || arg.type === 'SpreadElement') return {known: false};
-            return tryEvaluate(arg, scope);
-        });
+        const entries = [];
+        if (!Array.isArray(args)) {
+            entries.unknownAll = true;
+            return entries;
+        }
+        let unknownSpread = false;
+        for (const arg of args) {
+            if (!arg) continue;
+            if (arg.type === 'SpreadElement') {
+                const spread = tryEvaluate(arg.argument, scope);
+                if (spread.known && Array.isArray(spread.value)) {
+                    for (const item of spread.value) entries.push({ known: true, value: item });
+                } else {
+                    unknownSpread = true;
+                }
+                continue;
+            }
+            entries.push(tryEvaluate(arg, scope));
+        }
+        if (unknownSpread) entries.unknownAll = true;
+        return entries;
     };
     const bindParameters = (fn, argEntries, scope) => {
         const params = Array.isArray(fn.params) ? fn.params : [];
@@ -598,6 +707,7 @@ function scanStaticStyleCalls(code, options = {}) {
             const value = unknownAll ? UNKNOWN : (provided ? (known ? entry.value : UNKNOWN) : undefined);
             if (param.type === 'Identifier') {
                 scope.vars[param.name] = value;
+                scope.functions.delete(param.name);
                 continue;
             }
             if (param.type === 'AssignmentPattern' && param.left && param.left.type === 'Identifier') {
@@ -607,6 +717,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     assigned = defaultValue.known ? defaultValue.value : UNKNOWN;
                 }
                 scope.vars[param.left.name] = assigned;
+                scope.functions.delete(param.left.name);
                 continue;
             }
             if (param.type === 'RestElement' && param.argument && param.argument.type === 'Identifier') {
@@ -644,6 +755,18 @@ function scanStaticStyleCalls(code, options = {}) {
     const scanFunction = (record, argEntries, cssFile) => {
         if (!record || !record.fn || !record.fn.body || activeFunctions.has(record.fn)) return;
         const fn = record.fn;
+        const argKey = argEntries
+            ? (argEntries.unknownAll ? 'unknown' : '[' + argEntries.map(entry =>
+                entry.known ? stableSerialize(entry.value) : '?').join(',') + ']')
+            : '[]';
+        const invocationKey = `${cssFile}|${argKey}|${scopeSnapshot(record.scope)}`;
+        let seen = invocationCache.get(fn);
+        if (!seen) {
+            seen = new Set();
+            invocationCache.set(fn, seen);
+        }
+        if (seen.has(invocationKey)) return;
+        seen.add(invocationKey);
         activeFunctions.add(fn);
         try {
             const fnScope = createScope(record.scope);
@@ -662,7 +785,10 @@ function scanStaticStyleCalls(code, options = {}) {
     const scanCall = (node, scope, varScope, cssFile) => {
         const callee = node.callee;
         const args = Array.isArray(node.arguments) ? node.arguments : [];
-        if (callee && callee.type === 'Identifier' && callee.name === 'setCssToHead') {
+        if (
+            callee && callee.type === 'Identifier' && callee.name === 'setCssToHead' &&
+            isMarkerSetCssToHead(scope)
+        ) {
             recordCall(node, scope, cssFile);
             for (const arg of args) scan(arg, scope, varScope, cssFile);
             return;
@@ -686,7 +812,9 @@ function scanStaticStyleCalls(code, options = {}) {
             if (callee.property.name === 'call') {
                 memberArgEntries = evaluateArguments(args.slice(1), scope);
             } else {
-                const applied = args.length > 1 ? evaluateArguments([args[1]], scope)[0] : {known: false};
+                const applied = args.length > 1
+                    ? evaluateArguments([args[1]], scope)[0]
+                    : { known: true, value: [] };
                 if (applied.known && Array.isArray(applied.value)) {
                     memberArgEntries = applied.value.map(entry => ({known: true, value: entry}));
                 } else {
@@ -707,18 +835,20 @@ function scanStaticStyleCalls(code, options = {}) {
         const init = declaration.init;
         if (id && id.type === 'Identifier') {
             if (!init) {
-                if (!Object.prototype.hasOwnProperty.call(targetScope.vars, id.name)) {
+                if (!targetScope.functions.has(id.name) &&
+                    !Object.prototype.hasOwnProperty.call(targetScope.vars, id.name)) {
                     targetScope.vars[id.name] = undefined;
                 }
                 return;
             }
             if (init.type === 'FunctionExpression' || init.type === 'ArrowFunctionExpression') {
                 targetScope.functions.set(id.name, { fn: init, scope });
-                targetScope.vars[id.name] = UNKNOWN;
+                delete targetScope.vars[id.name];
                 return;
             }
             const result = tryEvaluate(init, scope);
             targetScope.vars[id.name] = result.known ? result.value : UNKNOWN;
+            targetScope.functions.delete(id.name);
             scan(init, scope, varScope, cssFile);
             return;
         }
