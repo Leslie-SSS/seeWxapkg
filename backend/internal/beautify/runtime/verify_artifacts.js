@@ -1255,6 +1255,14 @@ function isEscapedQuote(content, index) {
   return backslashes % 2 === 1;
 }
 
+function quickQuoteCloser(content, index) {
+  if (!isEscapedQuote(content, index)) return true;
+  const rest = content.slice(index + 1);
+  if (/^\s*\/?>/.test(rest)) return true;
+  if (/^\s*$/.test(rest)) return true;
+  return /^\s+[A-Za-z_:][\w:.-]*\s*=/.test(rest);
+}
+
 function attributesRemainderValid(text) {
   let cursor = 0;
   while (cursor < text.length) {
@@ -1273,7 +1281,7 @@ function attributesRemainderValid(text) {
         cursor += 1;
         let closed = false;
         while (cursor < text.length) {
-          if (text[cursor] === quote && isAttributeQuoteCloser(text, cursor)) {
+          if (text[cursor] === quote && quickQuoteCloser(text, cursor)) {
             closed = true;
             cursor += 1;
             break;
@@ -1300,7 +1308,7 @@ function findTagEndIndex(text) {
   while (cursor < text.length) {
     const char = text[cursor];
     if (quote) {
-      if (char === quote && isAttributeQuoteCloser(text, cursor)) quote = '';
+      if (char === quote && quickQuoteCloser(text, cursor)) quote = '';
       cursor += 1;
       continue;
     }

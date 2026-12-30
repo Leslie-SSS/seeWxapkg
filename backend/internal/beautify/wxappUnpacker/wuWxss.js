@@ -239,6 +239,7 @@ function extractStaticStylesheetData(code) {
     const activeExtractFunctions = new Set();
     const extractInvocationCache = new Map();
     const extractObjectIds = new WeakMap();
+    const invalidatedTableNames = new Set();
     let nextExtractObjectId = 1;
     function extractObjectId(value) {
         if (!value || typeof value !== 'object') return String(value);
@@ -389,43 +390,74 @@ function extractStaticStylesheetData(code) {
             rootLocalValues.set(name, UNKNOWN_LOCAL);
         }
     }
-    function collectAssignedInto(node, names, lexicalNames) {
+    function collectDeclaredNames(declaration, names) {
+        for (const name of collectPatternNames(declaration.id)) names.add(name);
+    }
+    function collectAssignedScoped(node, names, lexicalScope) {
         if (!node || typeof node !== 'object') return;
         if (Array.isArray(node)) {
-            for (const item of node) collectAssignedInto(item, names, lexicalNames);
+            for (const item of node) collectAssignedScoped(item, names, lexicalScope);
             return;
         }
         if (
             node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
             node.type === 'ArrowFunctionExpression'
         ) return;
+        if (node.type === 'BlockStatement') {
+            const blockLexical = new Set(lexicalScope);
+            for (const statement of node.body || []) {
+                if (statement && statement.type === 'VariableDeclaration' &&
+                    (statement.kind === 'let' || statement.kind === 'const')) {
+                    for (const declaration of statement.declarations || []) {
+                        collectDeclaredNames(declaration, blockLexical);
+                    }
+                }
+            }
+            for (const statement of node.body || []) collectAssignedScoped(statement, names, blockLexical);
+            return;
+        }
+        if (node.type === 'ForStatement' || node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+            const loopLexical = new Set(lexicalScope);
+            const head = node.type === 'ForStatement' ? node.init : node.left;
+            if (head && head.type === 'VariableDeclaration' &&
+                (head.kind === 'let' || head.kind === 'const')) {
+                for (const declaration of head.declarations || []) {
+                    collectDeclaredNames(declaration, loopLexical);
+                }
+            }
+            for (const key of Object.keys(node)) {
+                if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+                const value = node[key];
+                if (value && typeof value === 'object') collectAssignedScoped(value, names, loopLexical);
+            }
+            return;
+        }
         if (node.type === 'AssignmentExpression') {
-            if (node.left && node.left.type === 'Identifier') names.add(node.left.name);
-            else if (node.left && (node.left.type === 'ObjectPattern' || node.left.type === 'ArrayPattern')) {
-                for (const name of collectPatternNames(node.left)) names.add(name);
+            if (node.left && node.left.type === 'Identifier') {
+                if (!lexicalScope.has(node.left.name)) names.add(node.left.name);
+            } else if (node.left && (node.left.type === 'ObjectPattern' || node.left.type === 'ArrayPattern')) {
+                for (const name of collectPatternNames(node.left)) {
+                    if (!lexicalScope.has(name)) names.add(name);
+                }
             }
         } else if (node.type === 'UpdateExpression' && node.argument && node.argument.type === 'Identifier') {
-            names.add(node.argument.name);
-        } else if (node.type === 'VariableDeclaration') {
-            const lexical = node.kind === 'let' || node.kind === 'const';
+            if (!lexicalScope.has(node.argument.name)) names.add(node.argument.name);
+        } else if (node.type === 'VariableDeclaration' && node.kind !== 'let' && node.kind !== 'const') {
             for (const declaration of node.declarations || []) {
                 for (const name of collectPatternNames(declaration.id)) {
-                    if (lexical) lexicalNames.add(name);
-                    else names.add(name);
+                    if (!lexicalScope.has(name)) names.add(name);
                 }
             }
         }
         for (const key of Object.keys(node)) {
             if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
             const value = node[key];
-            if (value && typeof value === 'object') collectAssignedInto(value, names, lexicalNames);
+            if (value && typeof value === 'object') collectAssignedScoped(value, names, lexicalScope);
         }
     }
     function collectAssignedIdentifierNames(node) {
         const names = new Set();
-        const lexicalNames = new Set();
-        collectAssignedInto(node, names, lexicalNames);
-        for (const name of lexicalNames) names.delete(name);
+        collectAssignedScoped(node, names, new Set());
         return names;
     }
     function invalidateLocalAssignments(node) {
@@ -503,11 +535,21 @@ function extractStaticStylesheetData(code) {
         top.shadows.add(name);
     }
 
+    function restoreScopeEnvBinding(scope, name) {
+        if (!scope || !scope.savedEnv || !scope.savedEnv.has(name)) return false;
+        const binding = scope.savedEnv.get(name);
+        if (binding.had) env[name] = binding.value;
+        else delete env[name];
+        scope.savedEnv.delete(name);
+        return true;
+    }
+
     function demoteLocalAlias(name) {
         for (let index = localScopes.length - 1; index >= 0; index -= 1) {
             const scope = localScopes[index];
             if (scope.aliases.delete(name)) {
                 scope.shadows.add(name);
+                if (!restoreScopeEnvBinding(scope, name)) delete env[name];
                 return;
             }
             if (scope.shadows.has(name)) return;
@@ -515,7 +557,11 @@ function extractStaticStylesheetData(code) {
     }
 
     function mergeTrackedValue(name, value) {
-        if (!Array.isArray(value) && (!value || typeof value !== 'object')) return;
+        if (!Array.isArray(value) && (!value || typeof value !== 'object')) {
+            invalidatedTableNames.add(name);
+            return;
+        }
+        invalidatedTableNames.delete(name);
         const existing = hasOwn(env, name) ? env[name] : undefined;
         if (
             !Array.isArray(value) &&
@@ -618,12 +664,17 @@ function extractStaticStylesheetData(code) {
                 }
                 return;
             }
-            const value = evaluateStylesheetInitializer(assignment.right, name, localValueEnv());
-            mergeTrackedValue(name, value);
+            try {
+                const value = evaluateStylesheetInitializer(assignment.right, name, localValueEnv());
+                mergeTrackedValue(name, value);
+            } catch (error) {
+                invalidatedTableNames.add(name);
+            }
             return;
         }
         if (assignment.left.type !== 'MemberExpression' || assignment.left.object.type !== 'Identifier') return;
         const tableName = assignment.left.object.name;
+        if (invalidatedTableNames.has(tableName)) return;
         if (!isTracked(tableName) || (shadowed.has(tableName) && trackedKind(tableName) === 'none') || !hasOwn(env, tableName)) return;
         const target = env[tableName];
         if (!target || typeof target !== 'object') return;
@@ -1230,7 +1281,14 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const MAX_STATIC_CALL_DEPTH = 128;
     const MAX_SCAN_INVOCATIONS_PER_FUNCTION = 64;
-    const MAX_STATIC_LOOP_ITERATIONS = 4096;
+    const MAX_STATIC_LOOP_ITERATIONS = 512;
+    const MAX_TOTAL_LOOP_ITERATIONS = 10000;
+    let totalLoopIterations = 0;
+    const consumeLoopIteration = () => {
+        if (totalLoopIterations >= MAX_TOTAL_LOOP_ITERATIONS) return false;
+        totalLoopIterations += 1;
+        return true;
+    };
     let activeCallDepth = 0;
     let speculativeCallDepth = 0;
     let markerInvalidated = false;
@@ -1577,9 +1635,11 @@ function scanStaticStyleCalls(code, options = {}) {
             invocationCache.set(fn, seen);
         }
         if (seen.has(invocationKey)) return;
-        if (seen.size >= MAX_SCAN_INVOCATIONS_PER_FUNCTION) return;
+        if (speculativeCallDepth === 0) {
+            if (seen.size >= MAX_SCAN_INVOCATIONS_PER_FUNCTION) return;
+            seen.add(invocationKey);
+        }
         if (activeCallDepth >= MAX_STATIC_CALL_DEPTH) return;
-        seen.add(invocationKey);
         const fnScope = createScope(record.scope);
         hoistVariables(fn.body, fnScope);
         bindParameters(fn, argEntries || [], fnScope);
@@ -1992,10 +2052,15 @@ function scanStaticStyleCalls(code, options = {}) {
                 const loopState = snapshotScopeState(scope);
                 scanSpeculative(node.body, scope, varScope, cssFile);
                 restoreScopeState(loopState);
+                invalidateSpeculativeWrites(node.body, scope);
                 return false;
             }
             let iterations = 0;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
+                if (!consumeLoopIteration()) {
+                    invalidateSpeculativeWrites(node.body, scope);
+                    return false;
+                }
                 const bodyResult = scan(node.body, scope, varScope, cssFile);
                 if (bodyResult === 'break') return false;
                 if (bodyResult && bodyResult !== 'continue') return bodyResult;
@@ -2007,6 +2072,7 @@ function scanStaticStyleCalls(code, options = {}) {
             return false;
         }
         if (node.type === 'DoWhileStatement') {
+            if (!consumeLoopIteration()) return false;
             const bodyResult = scan(node.body, scope, varScope, cssFile);
             if (bodyResult === 'break') return false;
             if (bodyResult && bodyResult !== 'continue') return bodyResult;
@@ -2016,6 +2082,10 @@ function scanStaticStyleCalls(code, options = {}) {
             if (!condition.known) return false;
             let iterations = 1;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
+                if (!consumeLoopIteration()) {
+                    invalidateSpeculativeWrites(node.body, scope);
+                    return false;
+                }
                 const repeated = scan(node.body, scope, varScope, cssFile);
                 if (repeated === 'break') return false;
                 if (repeated && repeated !== 'continue') return repeated;
@@ -2049,11 +2119,18 @@ function scanStaticStyleCalls(code, options = {}) {
                     : {known: true, value: true};
                 if (condition.known && !condition.value) return false;
                 if (!condition.known) {
+                    if (!consumeLoopIteration()) return false;
                     const loopState = snapshotScopeState(loopScope);
                     scanSpeculative(node.body, loopScope, varScope, cssFile);
                     restoreScopeState(loopState);
                     scanSpeculative(node.update, loopScope, varScope, cssFile);
                     restoreScopeState(loopState);
+                    invalidateSpeculativeWrites(node.body, loopScope);
+                    if (node.update) invalidateSpeculativeWrites(node.update, loopScope);
+                    return false;
+                }
+                if (!consumeLoopIteration()) {
+                    invalidateSpeculativeWrites(node.body, loopScope);
                     if (node.update) invalidateSpeculativeWrites(node.update, loopScope);
                     return false;
                 }
@@ -2073,28 +2150,36 @@ function scanStaticStyleCalls(code, options = {}) {
                 const iterable = tryEvaluate(node.right, scope);
                 if (iterable.known) {
                     const value = iterable.value;
-                    if (value === null || value === undefined) {
-                        definitelyEmpty = true;
-                    } else if (Array.isArray(value)) {
-                        definitelyEmpty = value.length === 0;
-                        definitelyNonEmpty = value.length > 0;
-                        knownItems = value;
-                    } else if (typeof value === 'string') {
-                        definitelyEmpty = value.length === 0;
-                        definitelyNonEmpty = value.length > 0;
-                        knownItems = Array.from(value);
-                    } else if (node.type === 'ForInStatement') {
-                        definitelyEmpty = typeof value !== 'object' && typeof value !== 'function';
-                        if (typeof value === 'object') {
+                    if (node.type === 'ForInStatement') {
+                        if (value === null || value === undefined) {
+                            definitelyEmpty = true;
+                        } else if (typeof value === 'string') {
+                            knownItems = Array.from({length: value.length}, (_, index) => String(index));
+                        } else if (typeof value === 'object' || typeof value === 'function') {
                             knownItems = Object.keys(value);
+                        } else {
+                            definitelyEmpty = true;
+                        }
+                        if (knownItems) {
                             definitelyEmpty = knownItems.length === 0;
                             definitelyNonEmpty = knownItems.length > 0;
                         }
-                    } else if (node.type === 'ForOfStatement') {
+                    } else if (value === null || value === undefined) {
+                        definitelyEmpty = true;
+                    } else if (Array.isArray(value)) {
+                        knownItems = value;
+                        definitelyEmpty = value.length === 0;
+                        definitelyNonEmpty = value.length > 0;
+                    } else if (typeof value === 'string') {
+                        knownItems = Array.from(value);
+                        definitelyEmpty = knownItems.length === 0;
+                        definitelyNonEmpty = knownItems.length > 0;
+                    } else if (typeof value !== 'object') {
+                        definitelyEmpty = true;
+                    } else {
                         // Non-iterable plain objects throw before the body executes.
                         const iterableTag = Object.prototype.toString.call(value);
-                        definitelyEmpty = typeof value !== 'object' ||
-                            (iterableTag === '[object Object]');
+                        definitelyEmpty = iterableTag === '[object Object]';
                     }
                 }
             }
@@ -2153,6 +2238,10 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                 };
                 for (const item of knownItems) {
+                    if (!consumeLoopIteration()) {
+                        invalidateSpeculativeWrites(node.body, loopScope);
+                        return false;
+                    }
                     bindLoopValue(item);
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
                     if (bodyResult === 'break') return false;
@@ -2160,9 +2249,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 return false;
             }
+            if (!consumeLoopIteration()) return false;
             const loopState = snapshotScopeState(scope);
             scanSpeculative(node.body, loopScope, varScope, cssFile);
             restoreScopeState(loopState);
+            invalidateSpeculativeWrites(node.body, loopScope);
             return false;
         }
         if (node.type === 'CatchClause') return false;

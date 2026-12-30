@@ -76,11 +76,22 @@ function sanitizeModernScript(code) {
                 return modernPlaceholder;
             }
             if (node.type === 'AssignmentExpression') {
-                if (/^(?:\|\||&&|\?\?)=$/.test(node.operator)) return modernPlaceholder;
                 const left = sanitizeExpression(node.left);
                 if (!left) return null;
                 const right = sanitizeExpression(node.right) || modernPlaceholder;
-                return wrapExpression('(' + left + ') ' + node.operator + ' ' + wrapExpression(right));
+                const leftText = wrapExpression(left);
+                const rightText = wrapExpression(right);
+                if (node.operator === '||=') {
+                    return wrapExpression('(' + leftText + ' = ' + wrapExpression('(' + leftText + ' || ' + rightText + ')') + ')');
+                }
+                if (node.operator === '&&=') {
+                    return wrapExpression('(' + leftText + ' = ' + wrapExpression('(' + leftText + ' && ' + rightText + ')') + ')');
+                }
+                if (node.operator === '??=') {
+                    const condition = '((' + leftText + ' !== null && ' + leftText + ' !== undefined) ? ' + leftText + ' : ' + rightText + ')';
+                    return wrapExpression('(' + leftText + ' = ' + wrapExpression(condition) + ')');
+                }
+                return wrapExpression('(' + leftText + ') ' + node.operator + ' ' + wrapExpression(rightText));
             }
             if (node.type === 'ObjectExpression') {
                 const entries = node.properties || [];
