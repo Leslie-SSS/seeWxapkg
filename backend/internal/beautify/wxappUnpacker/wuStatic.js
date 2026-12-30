@@ -29,26 +29,63 @@ function sanitizeModernScript(code) {
         ast = null;
     }
     if (ast && ast.program && Array.isArray(ast.program.body)) {
+        const canParse = text => {
+            try {
+                parseScript(text);
+                return true;
+            } catch (error) {
+                return false;
+            }
+        };
+        const sanitizeNode = node => {
+            if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return '';
+            const piece = code.slice(node.start, node.end);
+            if (canParse(piece)) return piece;
+            if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') {
+                if (canParse('function __seewx__(){' + piece + '}')) return piece;
+            }
+            if (node.type === 'VariableDeclaration' && Array.isArray(node.declarations) && node.declarations.length > 1) {
+                let output = '';
+                for (const declaration of node.declarations) {
+                    const text = node.kind + ' ' + code.slice(declaration.start, declaration.end) + ';';
+                    output += canParse(text) ? text : ';';
+                }
+                return output;
+            }
+            if (node.type === 'FunctionDeclaration' && node.body && node.body.type === 'BlockStatement') {
+                const header = code.slice(node.start, node.body.start);
+                let inner = '';
+                for (const statement of node.body.body) inner += sanitizeNode(statement) + '\n';
+                return header + '{\n' + inner + '}';
+            }
+            return ';';
+        };
         let output = '';
         let cursor = 0;
-        let changed = false;
+        let anyChanged = false;
         for (const node of ast.program.body) {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') continue;
             if (node.start < cursor) continue;
-            const piece = code.slice(node.start, node.end);
-            let compatible = true;
-            try {
-                parseScript(piece);
-            } catch (error) {
-                compatible = false;
-            }
-            if (compatible) continue;
-            output += code.slice(cursor, node.start) + ';';
+            const original = code.slice(node.start, node.end);
+            const replacement = sanitizeNode(node);
+            output += code.slice(cursor, node.start) + replacement;
+            if (replacement !== original) anyChanged = true;
             cursor = node.end;
-            changed = true;
         }
-        if (!changed) return code;
-        return output + code.slice(cursor);
+        if (!anyChanged) return code;
+        const candidate = output + code.slice(cursor);
+        if (canParse(candidate)) return candidate;
+        // Last resort: preserve the legacy statement-dropping behavior.
+        let fallback = '';
+        let fallbackCursor = 0;
+        for (const node of ast.program.body) {
+            if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') continue;
+            if (node.start < fallbackCursor) continue;
+            const piece = code.slice(node.start, node.end);
+            fallback += code.slice(fallbackCursor, node.start) + (canParse(piece) ? piece : ';');
+            fallbackCursor = node.end;
+        }
+        return fallback + code.slice(fallbackCursor);
     }
     return sanitizeModernScriptTokens(code);
 }

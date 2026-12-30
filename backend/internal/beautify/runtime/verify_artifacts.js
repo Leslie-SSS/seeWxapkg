@@ -734,8 +734,9 @@ function isValidGeneralEnclosed(node) {
 function isValidPartPseudoRaw(raw) {
   const value = String(raw || '').trim();
   if (!value) return false;
-  // `::part()` accepts a whitespace-separated list of CSS identifiers (with escapes).
-  return /^(?:(?:-?(?:[A-Za-z_]|[^\x00-\x7f])|\\.)(?:[A-Za-z0-9_-]|[^\x00-\x7f]|\\.)*)(?:\s+(?:-?(?:[A-Za-z_]|[^\x00-\x7f])|\\.)(?:[A-Za-z0-9_-]|[^\x00-\x7f]|\\.)*)*$/.test(value);
+  // `::part()` accepts a whitespace-separated list of CSS identifiers (with escapes),
+  // including double-dash custom identifiers such as `--foo`.
+  return /^(?:(?:--[A-Za-z0-9_-]+|-?(?:[A-Za-z_]|[^\x00-\x7f])|\\.)(?:[A-Za-z0-9_-]|[^\x00-\x7f]|\\.)*)(?:\s+(?:(?:--[A-Za-z0-9_-]+|-?(?:[A-Za-z_]|[^\x00-\x7f])|\\.)(?:[A-Za-z0-9_-]|[^\x00-\x7f]|\\.)*))*$/.test(value);
 }
 
 function isValidNthPseudo(child, allowOfSelector) {
@@ -767,6 +768,16 @@ function validatePseudoChildren(node, children) {
       if (children.length !== 1 || children[0].type !== 'Raw') return false;
       return isValidPartPseudoRaw(children[0].value);
     }
+    const functionalPseudoElements = new Set([
+      'highlight', 'view-transition-group', 'view-transition-image-pair',
+      'view-transition-old', 'view-transition-new', 'picker', 'scroll-button', 'checkmark',
+    ]);
+    if (!functionalPseudoElements.has(name)) return false;
+    return children.every(child => child && (
+      child.type === 'Identifier' ||
+      child.type === 'String' ||
+      (child.type === 'Raw' && String(child.value || '').trim().length > 0)
+    ));
   } else if (node.type === 'PseudoClassSelector') {
     const name = normalizeCssIdentifier(node.name || '');
     if (name === 'has') {
@@ -785,8 +796,22 @@ function validatePseudoChildren(node, children) {
       if (children.length !== 1) return false;
       return isValidNthPseudo(children[0], false);
     }
-    if (name === 'lang' || name === 'dir' || name === 'state') {
-      return children.every(child => child && (child.type === 'Identifier' || child.type === 'String' || child.type === 'Raw'));
+    if (name === 'lang' || name === 'dir') {
+      let expectIdentifier = true;
+      for (const child of children) {
+        if (!child) return false;
+        if (expectIdentifier) {
+          if (child.type !== 'Identifier' && child.type !== 'String') return false;
+        } else if (child.type !== 'Operator' || child.value !== ',') {
+          return false;
+        }
+        expectIdentifier = !expectIdentifier;
+      }
+      return !expectIdentifier;
+    }
+    if (name === 'state') {
+      if (children.length !== 1 || children[0].type !== 'Raw') return false;
+      return /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z_][A-Za-z0-9_-]*)$/.test(String(children[0].value || '').trim());
     }
   }
   return children.every(child => {

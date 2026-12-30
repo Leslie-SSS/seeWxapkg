@@ -278,18 +278,33 @@ function extractInlineScripts(code) {
     const tagAt = (index, length, expected) => code.slice(index, index + length).toLowerCase() === expected;
     const rawTextTags = ['style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes'];
     const findTagEnd = open => {
-        let quote = null;
-        for (let cursor = open + 1; cursor < code.length; cursor += 1) {
+        let cursor = open + 1;
+        if (code[cursor] === '/') cursor += 1;
+        while (cursor < code.length && !/[\s/>]/.test(code[cursor])) cursor += 1;
+        while (cursor < code.length) {
+            while (cursor < code.length && /\s/.test(code[cursor])) cursor += 1;
+            if (cursor >= code.length) return -1;
             const ch = code[cursor];
-            if (quote) {
-                if (ch === quote) quote = null;
-                continue;
-            }
-            if (ch === '"' || ch === "'") {
-                quote = ch;
-                continue;
-            }
             if (ch === '>') return cursor;
+            if (ch === '/') {
+                cursor += 1;
+                continue;
+            }
+            while (cursor < code.length && !/[\s=/>]/.test(code[cursor])) cursor += 1;
+            while (cursor < code.length && /\s/.test(code[cursor])) cursor += 1;
+            if (code[cursor] !== '=') continue;
+            cursor += 1;
+            while (cursor < code.length && /\s/.test(code[cursor])) cursor += 1;
+            if (cursor >= code.length) return -1;
+            const quote = code[cursor];
+            if (quote === '"' || quote === "'") {
+                cursor += 1;
+                while (cursor < code.length && code[cursor] !== quote) cursor += 1;
+                if (cursor >= code.length) return -1;
+                cursor += 1;
+            } else {
+                while (cursor < code.length && !/[\s>]/.test(code[cursor])) cursor += 1;
+            }
         }
         return -1;
     };
@@ -333,21 +348,8 @@ function extractInlineScripts(code) {
                 position = open + 1;
                 continue;
             }
-            let cursor = open + 7;
-            let quote = null;
-            for (; cursor < code.length; cursor += 1) {
-                const ch = code[cursor];
-                if (quote) {
-                    if (ch === quote) quote = null;
-                    continue;
-                }
-                if (ch === '"' || ch === "'") {
-                    quote = ch;
-                    continue;
-                }
-                if (ch === '>') break;
-            }
-            if (cursor >= code.length) break;
+            const cursor = findTagEnd(open);
+            if (cursor === -1) break;
             const attributes = parseScriptAttributes(code.slice(open + 7, cursor));
             const inlineExecutable = attributes.src === undefined &&
                 isJavaScriptScriptType(attributes.type, attributes.language);
@@ -360,20 +362,8 @@ function extractInlineScripts(code) {
                     let end = probe + 8;
                     const closeBoundary = code[end];
                     if (!closeBoundary || /[\s/>]/.test(closeBoundary)) {
-                        let closeQuote = null;
-                        for (; end < code.length; end += 1) {
-                            const ch = code[end];
-                            if (closeQuote) {
-                                if (ch === closeQuote) closeQuote = null;
-                                continue;
-                            }
-                            if (ch === '"' || ch === "'") {
-                                closeQuote = ch;
-                                continue;
-                            }
-                            if (ch === '>') break;
-                        }
-                        if (end < code.length && code[end] === '>') {
+                        const end = findTagEnd(probe);
+                        if (end !== -1) {
                             closeStart = probe;
                             closeEnd = end;
                             break;
