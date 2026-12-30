@@ -913,6 +913,30 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /mystery|decoy/,
     },
     {
+      name: 'while-break-stops-before-unreachable-body-code',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var styles=[".",[1],"real{}"]; while(true){break; styles=[".",[1],"decoy{}"];} __wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /decoy|sibling/,
+    },
+    {
+      name: 'for-known-two-iterations-final-state',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var styles=[".",[1],"real{}"];for(var i=0;i<2;i++){styles=[".",[1],"iter"+i+"{}"];}__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.iter1\{\}/,
+      reject: /iter0|real|sibling/,
+    },
+    {
+      name: 'finally-throw-reaches-guaranteed-catch',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};try{try{throw 0;}finally{throw 1;}}catch(e){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"caught{}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.caught\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'for-of-var-loop-variable-not-undefined',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};for(var x of ["a"]){__wxAppCode__[x+".wxss"]=setCssToHead([".",[1],"loop{}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /undefined|loop/,
+    },
+    {
       name: 'certain-throw-catch-style-recovered',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};try { throw 0; } catch(e) { __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".",[1],"catch{}"]); }</script><script src="app-wxss.js"></script></head></html>',
       expect: /\.catch\{\}/,
@@ -1383,6 +1407,33 @@ test('static table extraction tracks mutable outer state and known switch branch
     'var _C={};var key="./a.wxss";{let key;key="./decoy.wxss";}_C[key]=[".",[1],"real{}"];',
   ].join('\n'));
   assert.deepEqual(Object.keys(blockLet), ['./a.wxss']);
+
+  assert.deepEqual(_internals.extractStaticStylesheetData([
+    'var _C={}; var p="./pages/"; p += "a.wxss"; _C[p]=[".",[1],"real{}"];',
+  ].join('\n'))['./pages/a.wxss'], ['.', [1], 'real{}']);
+  assert.deepEqual(_internals.extractStaticStylesheetData([
+    'var _C={}; var n=1; n++; _C["a"]=[".",[1],"w:"+n+"px"];',
+  ].join('\n'))['a'], ['.', [1], 'w:2px']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    'var _C={}; var s=0; for(var i=0;i<2;i++){s=s+i;} _C["a"]=[s];',
+  ].join('\n'))), []);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    'var _C={}; var p="a"; if(String(1)==="1") p="b"; _C[p]=[".",[1],"real{}"];',
+  ].join('\n'))), []);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    'var _C={}; switch("b"){case String("b"): _C["a"]=[1]; break; default: _C["d"]=[2];}',
+  ].join('\n'))), []);
+
+  const aliasAfterUninitialized = _internals.extractStaticStylesheetData([
+    'var _C={"./a.wxss":[".",[1],"real{}"]}; var alias; alias=_C;',
+    'var data=alias["./a.wxss"]; _C["./b.wxss"]=data;',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(aliasAfterUninitialized).sort(), ['./a.wxss', './b.wxss']);
+  assert.deepEqual(aliasAfterUninitialized['./b.wxss'], ['.', [1], 'real{}']);
+
+  assert.deepEqual(_internals.extractStaticStylesheetData([
+    'var _C={}; var color="red"; var color; _C["./a.wxss"]=[".",[1],color];',
+  ].join('\n'))['./a.wxss'], ['.', [1], 'red']);
 });
 
 test('scanner cache keys include full tracked table state', async () => {

@@ -383,6 +383,7 @@ test('WXML WXS close, text moustache, and src attribute references are parsed st
       '<view data-title="a\\""></view>',
       '<view data-title="a\\\"\"></view>',
       '<view title="a\\"b=c"></view>',
+      '<view title="a\\" b=c"></view>',
     ];
     valid.forEach((content, index) => {
       const file = join(dir, `valid-${index}.wxml`);
@@ -403,6 +404,24 @@ test('wxcs directives terminated by a block brace are stripped before parsing', 
     const file = join(dir, 'brace.wxss');
     writeFileSync(file, '.a { color: red; wxcs_fileinfo: ./x }');
     assert.doesNotThrow(() => parseWXSS(file));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WeChat deep descendant selectors remain parseable', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxss-deep-selector-'));
+  try {
+    for (const css of ['page .a >>> .b{color:red}', '.a>>>.b{color:red}']) {
+      const file = join(dir, 'deep.wxss');
+      writeFileSync(file, css);
+      assert.doesNotThrow(() => parseWXSS(file));
+    }
+    for (const css of ['.a >> .b{color:red}', '.a > {color:red}']) {
+      const file = join(dir, 'invalid-deep.wxss');
+      writeFileSync(file, css);
+      assert.throws(() => parseWXSS(file));
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

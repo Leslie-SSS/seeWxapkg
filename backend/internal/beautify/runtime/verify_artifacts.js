@@ -969,6 +969,17 @@ function validateSelectorNode(node, options) {
       if (!child) return false;
       if (child.type === 'Combinator') {
         if (options.compoundOnly) return false;
+        let runEnd = index;
+        while (runEnd + 1 < children.length && children[runEnd + 1] &&
+          children[runEnd + 1].type === 'Combinator') runEnd += 1;
+        const run = children.slice(index, runEnd + 1);
+        if (run.length === 3 && run.every(item => item.name && item.name.trim() === '>')) {
+          if (runEnd === children.length - 1 || previousCombinator) return false;
+          if (index === 0 && !options.relative) return false;
+          previousCombinator = true;
+          index = runEnd;
+          continue;
+        }
         if (index === children.length - 1 || previousCombinator) return false;
         if (index === 0 && !options.relative) return false;
         previousCombinator = true;
@@ -1244,10 +1255,54 @@ function isEscapedQuote(content, index) {
   return backslashes % 2 === 1;
 }
 
+function attributesRemainderValid(text) {
+  let cursor = 0;
+  while (cursor < text.length) {
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+    if (cursor >= text.length) return true;
+    if (text[cursor] === '/') return /^\s*$/.test(text.slice(cursor + 1));
+    const name = text.slice(cursor).match(/^[A-Za-z_:][\w:.-]*/);
+    if (!name) return false;
+    cursor += name[0].length;
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+    if (text[cursor] === '=') {
+      cursor += 1;
+      while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+      const quote = text[cursor];
+      if (quote === '"' || quote === "'") {
+        cursor += 1;
+        let closed = false;
+        while (cursor < text.length) {
+          if (text[cursor] === quote && isAttributeQuoteCloser(text, cursor)) {
+            closed = true;
+            cursor += 1;
+            break;
+          }
+          cursor += 1;
+        }
+        if (!closed) return false;
+      } else {
+        const start = cursor;
+        while (cursor < text.length && !/\s/.test(text[cursor]) && text[cursor] !== '/') {
+          if (text[cursor] === '"' || text[cursor] === "'") return false;
+          cursor += 1;
+        }
+        if (cursor === start) return false;
+      }
+    }
+  }
+  return true;
+}
+
 function isAttributeQuoteCloser(content, index) {
   if (!isEscapedQuote(content, index)) return true;
   const rest = content.slice(index + 1);
-  return /^(?:\s*\/?>|\s+[A-Za-z_:][\w:.-]*\s*=|\s*$)/.test(rest);
+  if (/^\s*\/?>/.test(rest)) return true;
+  if (/^\s*$/.test(rest)) return true;
+  if (!/^\s+[A-Za-z_:][\w:.-]*\s*=/.test(rest)) return false;
+  const tagEnd = rest.indexOf('>');
+  const segment = tagEnd >= 0 ? rest.slice(0, tagEnd) : rest;
+  return attributesRemainderValid(segment);
 }
 
 function scanWxmlTags(content) {
