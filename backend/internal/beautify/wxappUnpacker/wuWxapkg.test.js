@@ -104,3 +104,25 @@ test('addIO runs an idle callback instead of dropping it', () => {
     wu.addIO(() => { calls += 1; });
     if (calls !== 1) throw new Error(`idle addIO callback ran ${calls} times`);
 });
+
+
+test('inline HTML script extraction respects quoted attributes and ignores empty external scripts', () => {
+    const {extractInlineScripts} = require('./wuLib.js');
+    assert.deepEqual(
+        extractInlineScripts('<script data-x="a>b">var d_={};var e_={};</script>'),
+        ['var d_={};var e_={};']
+    );
+    assert.deepEqual(extractInlineScripts('<script src="x.js"></script>'), []);
+    assert.deepEqual(
+        extractInlineScripts("<SCRIPT type='text/javascript'>var a=1;</SCRIPT ><script src=x></script><SCRIPT>var b=2;</SCRIPT>"),
+        ['var a=1;', 'var b=2;']
+    );
+    assert.deepEqual(extractInlineScripts('<scripture>not a script</script>'), []);
+});
+
+test('inline HTML script extraction stays linear on repeated unclosed tags', () => {
+    const {extractInlineScripts} = require('./wuLib.js');
+    const started = Date.now();
+    assert.deepEqual(extractInlineScripts('<script'.repeat(20000)), []);
+    assert.ok(Date.now() - started < 1000, 'extraction should not backtrack quadratically');
+});

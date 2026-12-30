@@ -291,7 +291,9 @@ const DIAGNOSTIC_COPY: Array<{
   {
     matches: (diagnostic) =>
       diagnostic.code === 'fallback.wxml.no_static_entries' ||
-      diagnostic.code === 'fallback.wxml.registry_parse_failed',
+      diagnostic.code === 'fallback.wxml.registry_parse_failed' ||
+      diagnostic.code === 'fallback.wxml.opcode_parse_failed' ||
+      diagnostic.code === 'fallback.wxml.group_opcode_parse_failed',
     key: 'fallback-structure',
     label: '页面结构未能静态还原',
     description:

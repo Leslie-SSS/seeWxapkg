@@ -87,7 +87,7 @@ func isSubPackagePath(name string) bool {
 	if strings.HasPrefix(name, "__APP__/") || strings.Contains(name, "/__APP__") {
 		return true
 	}
-	return strings.HasPrefix(name, "subpackages/") || strings.Contains(name, "/subpackages/")
+	return strings.HasPrefix(name, "subpackages/")
 }
 
 func countIndexedFiles(data []byte) int {

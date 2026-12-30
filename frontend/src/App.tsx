@@ -316,7 +316,7 @@ function getRecoveryErrorMessage(error?: string, errorCode?: string) {
   if (!error) return '反编译遇到问题，请检查设置后重试。'
 
   if (errorCode === 'app_id_invalid' || /AppID 格式错误/.test(error)) {
-    return 'AppID 格式不正确，应为 wx 开头加 16 位十六进制字符（共 18 位）。'
+    return 'AppID 格式不正确，应为 wx 开头加 16 位小写十六进制字符（共 18 位）。'
   }
 
   if (

@@ -218,13 +218,64 @@ function addIO(cb, ...attach) {
 }
 
 // Legacy page-frame.html files are HTML documents that embed the renderer
-// compiler output in inline <script> blocks. Return the script bodies so
-// callers parse JavaScript instead of the surrounding markup.
+// compiler output in inline <script> blocks. Return non-empty script bodies so
+// callers parse JavaScript instead of the surrounding markup. The scanner is
+// linear and respects quoted attribute values containing `>`.
 function extractInlineScripts(code) {
     const scripts = [];
-    const pattern = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi;
-    let match;
-    while ((match = pattern.exec(code)) !== null) scripts.push(match[1]);
+    const tagAt = (index, length, expected) => code.slice(index, index + length).toLowerCase() === expected;
+    let position = 0;
+    while (position < code.length) {
+        const open = code.indexOf('<', position);
+        if (open === -1) break;
+        if (!tagAt(open, 7, '<script')) {
+            position = open + 1;
+            continue;
+        }
+        const boundary = code[open + 7];
+        if (boundary && !/[\s/>]/.test(boundary)) {
+            position = open + 7;
+            continue;
+        }
+        let cursor = open + 7;
+        let quote = null;
+        for (; cursor < code.length; cursor += 1) {
+            const ch = code[cursor];
+            if (quote) {
+                if (ch === quote) quote = null;
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                quote = ch;
+                continue;
+            }
+            if (ch === '>') break;
+        }
+        if (cursor >= code.length) break;
+        const contentStart = cursor + 1;
+        let closeStart = -1;
+        let closeEnd = -1;
+        let probe = code.indexOf('<', contentStart);
+        while (probe !== -1) {
+            if (tagAt(probe, 8, '</script')) {
+                let end = probe + 8;
+                const closeBoundary = code[end];
+                if (!closeBoundary || /[\s/>]/.test(closeBoundary)) {
+                    while (end < code.length && /\s/.test(code[end])) end += 1;
+                    if (code[end] === '>') {
+                        closeStart = probe;
+                        closeEnd = end;
+                        break;
+                    }
+                }
+            }
+            probe = code.indexOf('<', probe + 1);
+        }
+        if (closeStart === -1) break;
+        const body = code.slice(contentStart, closeStart);
+        if (body.trim()) scripts.push(body);
+        position = closeEnd + 1;
+    }
     return scripts;
 }
 

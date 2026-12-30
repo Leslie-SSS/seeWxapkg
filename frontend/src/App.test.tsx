@@ -214,7 +214,7 @@ describe('App connection recovery notice', () => {
     })
     rerender(<App />)
     expect(
-      screen.getByText('AppID 格式不正确，应为 wx 开头加 16 位十六进制字符（共 18 位）。')
+      screen.getByText('AppID 格式不正确，应为 wx 开头加 16 位小写十六进制字符（共 18 位）。')
     ).toBeInTheDocument()
   })
 

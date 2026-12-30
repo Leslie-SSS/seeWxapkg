@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const {execFileSync} = require('node:child_process');
+const path = require('node:path');
 const test = require('node:test');
 const babelParser = require('@babel/parser');
 
@@ -10,7 +12,16 @@ const {
 } = require('./core');
 
 test('default formatter worker heap is sized for large bundles', () => {
-  assert.ok(getRuntimeConfig().workerMemoryMb >= 1024);
+  const value = execFileSync(
+    process.execPath,
+    ['-e', "process.stdout.write(String(require('./core').getRuntimeConfig().workerMemoryMb))"],
+    {
+      cwd: path.resolve(__dirname),
+      env: {...process.env, BEAUTIFY_WORKER_MEMORY_MB: ''},
+      encoding: 'utf8',
+    }
+  );
+  assert.equal(value, '1024');
 });
 
 test('beautifyJS applies WeChat comments and conservative renames', async () => {
