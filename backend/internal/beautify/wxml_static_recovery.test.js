@@ -229,3 +229,17 @@ test('propertyName rejects prototype-polluting non-computed names', () => {
   const extracted = _internals.extractWxmlRegistries("var e_={};e_.__proto__={f:function(){return 'x'}};");
   assert.deepEqual(Object.keys(extracted.registries.e_), []);
 });
+
+
+test('WXML registry extraction enters arrow IIFEs and call/apply wrappers', () => {
+  const cases = [
+    ['arrow-iife', 'var pageA = (() => { return function () { var e_={},d_={},f_={}; var m=function(){}; e_["pages/a/index.wxml"]={f:m}; }; })();'],
+    ['call-wrapper', '(function(){var e_={},d_={},f_={};var m=function(){};e_["pages/a/index.wxml"]={f:m};}).call(this);'],
+    ['apply-wrapper', '(function(){var e_={},d_={},f_={};var m=function(){};e_["pages/a/index.wxml"]={f:m};}).apply(null, []);'],
+    ['returned-arrow', 'var pageB = (function(){ return () => { var e_={},d_={},f_={}; var m=function(){}; e_["pages/a/index.wxml"]={f:m}; }; })();'],
+  ];
+  for (const [name, code] of cases) {
+    const extracted = _internals.extractWxmlRegistries(code, {});
+    assert.deepEqual(Object.keys(extracted.registries.e_), ['pages/a/index.wxml'], name);
+  }
+});

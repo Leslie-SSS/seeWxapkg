@@ -1244,6 +1244,12 @@ function isEscapedQuote(content, index) {
   return backslashes % 2 === 1;
 }
 
+function isAttributeQuoteCloser(content, index) {
+  if (!isEscapedQuote(content, index)) return true;
+  const rest = content.slice(index + 1);
+  return /^\s*(?:\/?>|$|[A-Za-z_:][\w:.-]*\s*=)/.test(rest);
+}
+
 function scanWxmlTags(content) {
   const tags = [];
   for (let index = 0; index < content.length; index += 1) {
@@ -1308,7 +1314,7 @@ function scanWxmlTags(content) {
     for (let pos = cursor; pos < content.length; pos += 1) {
       const char = content[pos];
       if (quote) {
-        if (char === quote) quote = '';
+        if (char === quote && isAttributeQuoteCloser(content, pos)) quote = '';
         continue;
       }
       if (char === '"' || char === "'") {
@@ -1389,7 +1395,10 @@ function parseWxmlAttributes(text) {
       if (quote === '"' || quote === "'") {
         cursor += 1;
         const start = cursor;
-        while (cursor < text.length && text[cursor] !== quote) cursor += 1;
+        while (cursor < text.length &&
+          !(text[cursor] === quote && isAttributeQuoteCloser(text, cursor))) {
+          cursor += 1;
+        }
         value = text.slice(start, cursor);
         if (cursor < text.length) cursor += 1;
       } else {

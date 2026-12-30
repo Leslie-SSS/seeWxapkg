@@ -913,6 +913,18 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /mystery|decoy/,
     },
     {
+      name: 'compound-assignment-updates-dynamic-registry-key',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var key="pages/c/index";key+=".wxss";__wxAppCode__[key]=setCssToHead([".",[1],"real{}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'update-expression-updates-dynamic-registry-key',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var n=0;n++;var target=n===1?"pages/c/index.wxss":"pages/c/wrong.wxss";__wxAppCode__[target]=setCssToHead([".",[1],"v1{}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.v1\{\}/,
+      reject: /sibling/,
+    },
+    {
       name: 'unknown-branch-style-call-does-not-leak',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};if(window.flag){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{}"]);}else{__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"other{}"]);}</script><script src="app-wxss.js"></script></head></html>',
       expect: /sibling/,
@@ -1318,6 +1330,26 @@ test('static table extraction tracks mutable outer state and known switch branch
     '(function(){var alias={"./decoy.wxss":[".",[1],"decoy{}"]};})();',
   ].join('\n'));
   assert.deepEqual(Object.keys(shadowedAlias), ['./real.wxss']);
+
+  assert.deepEqual(_internals.extractStaticStylesheetData([
+    'var _C={};var color="red";function set(){color="blue";}set();_C["./a.wxss"]=[".",[1],color];',
+  ].join('\n'))['./a.wxss'], ['.', [1], 'blue']);
+
+  const blockKey = _internals.extractStaticStylesheetData([
+    'var _C={};var key="./a.wxss";if(true){key="./b.wxss";}_C[key]=[".",[1],"x{}"];',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(blockKey), ['./b.wxss']);
+
+  const blockVar = _internals.extractStaticStylesheetData([
+    'var _C={};(function(){if(true){var key="./b.wxss";}_C[key]=[".",[1],"x{}"];})();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(blockVar), ['./b.wxss']);
+
+  const afterReturn = _internals.extractStaticStylesheetData([
+    'var _C={"./x.wxss":[".",[1],"real{}"]};',
+    'function fill(){return;_C["./x.wxss"]=[".",[1],"decoy{}"];}fill();',
+  ].join('\n'));
+  assert.deepEqual(afterReturn['./x.wxss'], ['.', [1], 'real{}']);
 });
 
 test('scanner cache keys include full tracked table state', async () => {
@@ -1395,6 +1427,7 @@ test('modern syntax sanitizer preserves compound constructs around modern syntax
     ['function emit(){ throw (window?.x); }', /throw \(__seewx_modern__\)/],
     ['var o={k:(c,d), m:window?.x};', /\{k:\(c,d\),m:\(__seewx_modern__\)\}/],
     ['for (let i=0, n=window?.x; i<1; i++) { foo(); }', /for \(let i=0, n=__seewx_modern__;i<1;i\+\+\)/],
+    ['(function(){var s={...base};var _C={"./a.wxss":[".",[1],"a{}"]};})();', /_C=/],
     ['switch(1){case 1:var y=window?.y;var _C={"./a.wxss":[".",[1],"a{}"]};break;case 2:var z=1;break;}', /break/],
   ];
   for (const [input, expected] of cases) {

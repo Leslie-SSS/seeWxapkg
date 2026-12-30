@@ -226,15 +226,22 @@ function extractWxmlRegistries(code, initialEnv) {
         processStatements(fn.body.body, localEnv, true);
     }
 
+    function functionExpressionOf(node) {
+        if (!node) return null;
+        if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return node;
+        return null;
+    }
+
     function maybeProcessIIFE(expression, scopeEnv) {
-        if (
-            expression &&
-            expression.type === 'CallExpression' &&
-            expression.callee &&
-            expression.callee.type === 'FunctionExpression'
-        ) {
-            processFunctionBody(expression.callee, scopeEnv);
+        if (!expression || expression.type !== 'CallExpression') return;
+        const callee = expression.callee;
+        let fn = functionExpressionOf(callee);
+        if (!fn && callee && callee.type === 'MemberExpression' &&
+            callee.object && callee.property && callee.property.type === 'Identifier' &&
+            (callee.property.name === 'call' || callee.property.name === 'apply')) {
+            fn = functionExpressionOf(callee.object);
         }
+        if (fn) processFunctionBody(fn, scopeEnv);
     }
 
     function processStatements(statements, scopeEnv, tolerateUnknown = false) {
@@ -269,8 +276,9 @@ function extractWxmlRegistries(code, initialEnv) {
                 continue;
             }
             if (statement.type === 'ReturnStatement') {
-                if (statement.argument && statement.argument.type === 'FunctionExpression') {
-                    processFunctionBody(statement.argument, scopeEnv);
+                const returnedFunction = functionExpressionOf(statement.argument);
+                if (returnedFunction) {
+                    processFunctionBody(returnedFunction, scopeEnv);
                 } else if (statement.argument) {
                     maybeProcessIIFE(statement.argument, scopeEnv);
                 }

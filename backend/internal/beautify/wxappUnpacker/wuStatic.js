@@ -83,24 +83,21 @@ function sanitizeModernScript(code) {
                 return wrapExpression('(' + left + ') ' + node.operator + ' ' + wrapExpression(right));
             }
             if (node.type === 'ObjectExpression') {
-                const properties = (node.properties || []).map(property => {
-                    if (!property) return '';
-                    if (property.type === 'SpreadElement') {
-                        return '...' + wrapExpression(sanitizeExpression(property.argument) || modernPlaceholder);
+                const entries = node.properties || [];
+                if (entries.some(property => !property || property.type !== 'ObjectProperty')) {
+                    return modernPlaceholder;
+                }
+                const properties = entries.map(property => {
+                    if (!property.computed && property.shorthand && property.value &&
+                        property.value.type === 'Identifier') {
+                        return property.key && property.key.name ? property.key.name : code.slice(property.key.start, property.key.end);
                     }
-                    if (property.type === 'ObjectProperty') {
-                        if (!property.computed && property.shorthand && property.value &&
-                            property.value.type === 'Identifier') {
-                            return property.key && property.key.name ? property.key.name : code.slice(property.key.start, property.key.end);
-                        }
-                        const key = property.computed
-                            ? '[' + wrapExpression(sanitizeExpression(property.key) || modernPlaceholder) + ']'
-                            : code.slice(property.key.start, property.key.end);
-                        const value = sanitizeExpression(property.value);
-                        if (value === null) return null;
-                        return key + ':' + wrapExpression(value);
-                    }
-                    return null;
+                    const key = property.computed
+                        ? '[' + wrapExpression(sanitizeExpression(property.key) || modernPlaceholder) + ']'
+                        : code.slice(property.key.start, property.key.end);
+                    const value = sanitizeExpression(property.value);
+                    if (value === null) return null;
+                    return key + ':' + wrapExpression(value);
                 });
                 if (properties.some(property => property === null)) return null;
                 return '{' + properties.join(',') + '}';

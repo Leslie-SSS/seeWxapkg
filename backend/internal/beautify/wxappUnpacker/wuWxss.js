@@ -287,14 +287,39 @@ function extractStaticStylesheetData(code) {
         }
         return resolved;
     }
-    function setLocalValue(name, value) {
-        const top = localScopes[localScopes.length - 1];
-        if (top) {
-            if (!top.values) top.values = new Map();
-            top.values.set(name, value);
-        } else {
+    function setLocalValue(name, value, location = 'assign') {
+        const scopeValueMap = scope => {
+            if (!scope.values) scope.values = new Map();
+            return scope.values;
+        };
+        if (location === 'assign') {
+            for (let index = localScopes.length - 1; index >= 0; index -= 1) {
+                const values = localScopes[index].values;
+                if (values && values.has(name)) {
+                    values.set(name, value);
+                    return;
+                }
+            }
+            if (rootLocalValues.has(name)) {
+                rootLocalValues.set(name, value);
+                return;
+            }
             rootLocalValues.set(name, value);
+            return;
         }
+        if (location === 'var' || location === 'function') {
+            for (let index = localScopes.length - 1; index >= 0; index -= 1) {
+                if (localScopes[index].kind === 'function') {
+                    scopeValueMap(localScopes[index]).set(name, value);
+                    return;
+                }
+            }
+            rootLocalValues.set(name, value);
+            return;
+        }
+        const top = localScopes[localScopes.length - 1];
+        if (top) scopeValueMap(top).set(name, value);
+        else rootLocalValues.set(name, value);
     }
     function localValuesSignature() {
         const parts = [];
@@ -335,8 +360,8 @@ function extractStaticStylesheetData(code) {
         }
         return parts.join('|');
     }
-    function setUnknownLocal(name) {
-        setLocalValue(name, UNKNOWN_LOCAL);
+    function setUnknownLocal(name, location = 'assign') {
+        setLocalValue(name, UNKNOWN_LOCAL, location);
     }
     function getLocalValue(name) {
         for (let index = localScopes.length - 1; index >= 0; index -= 1) {
@@ -663,7 +688,7 @@ function extractStaticStylesheetData(code) {
             const argument = args[index];
             if (!target || target.type !== 'Identifier') {
                 for (const name of collectPatternNames(param)) {
-                    if (!parameterAliases.has(name)) setUnknownLocal(name);
+                    if (!parameterAliases.has(name)) setUnknownLocal(name, 'function');
                 }
                 continue;
             }
@@ -673,7 +698,7 @@ function extractStaticStylesheetData(code) {
             if (argument) {
                 try {
                     const staticArg = staticEvaluate(argument, localValueEnv());
-                    setLocalValue(name, staticArg === undefined ? undefined : staticArg);
+                    setLocalValue(name, staticArg === undefined ? undefined : staticArg, 'function');
                     bound = true;
                 } catch (error) {
                     // Dynamic arguments shadow any outer local value.
@@ -682,17 +707,19 @@ function extractStaticStylesheetData(code) {
             if (!bound && param.type === 'AssignmentPattern') {
                 try {
                     const fallback = staticEvaluate(param.right, localValueEnv());
-                    setLocalValue(name, fallback === undefined ? undefined : fallback);
+                    setLocalValue(name, fallback === undefined ? undefined : fallback, 'function');
                     bound = true;
                 } catch (error) {
                     // Dynamic defaults remain unknown.
                 }
             }
-            if (!bound) setUnknownLocal(name);
+            if (!bound) setUnknownLocal(name, 'function');
         }
         localFunctionScopes.push(localFunctions);
         try {
-            for (const child of fn.body.body) processStatement(child, innerShadowed);
+            for (const child of fn.body.body) {
+                if (processStatement(child, innerShadowed)) break;
+            }
         } finally {
             for (const [name, binding] of savedEnvBindings) {
                 if (binding.had) env[name] = binding.value;
@@ -822,12 +849,13 @@ function extractStaticStylesheetData(code) {
                             }
                             continue;
                         }
+                        const valueLocation = statement.kind === 'var' ? 'var' : 'block';
                         try {
                             const value = staticEvaluate(declaration.init, localValueEnv());
-                            if (value !== undefined) setLocalValue(name, value);
-                            else setUnknownLocal(name);
+                            if (value !== undefined) setLocalValue(name, value, valueLocation);
+                            else setUnknownLocal(name, valueLocation);
                         } catch (error) {
-                            setUnknownLocal(name);
+                            setUnknownLocal(name, valueLocation);
                         }
                         markLocalShadow(name);
                         continue;
@@ -881,6 +909,10 @@ function extractStaticStylesheetData(code) {
                 } else if (statement.argument) {
                     processIIFE(statement.argument, shadowed);
                 }
+                return true;
+            } else if (statement.type === 'ThrowStatement') {
+                if (statement.argument) processIIFE(statement.argument, shadowed);
+                return true;
             } else if (statement.type === 'IfStatement') {
                 const condition = evaluateKnownCondition(statement.test, localValueEnv());
                 if (!condition.known) return;
@@ -909,7 +941,7 @@ function extractStaticStylesheetData(code) {
                 for (let index = startIndex; index < cases.length; index += 1) {
                     for (const child of cases[index].consequent || []) {
                         if (child.type === 'BreakStatement') return;
-                        processStatement(child, shadowed);
+                        if (processStatement(child, shadowed)) return true;
                     }
                 }
             } else if (statement.type === 'BlockStatement') {
@@ -950,7 +982,9 @@ function extractStaticStylesheetData(code) {
                 localScopes.push({kind: 'block', aliases: new Set(), shadows: blockShadows, values: new Map()});
                 localFunctionScopes.push(blockFunctions);
                 try {
-                    for (const child of statement.body) processStatement(child, nestedShadowed);
+                    for (const child of statement.body) {
+                        if (processStatement(child, nestedShadowed)) return true;
+                    }
                 } finally {
                     localFunctionScopes.pop();
                     localScopes.pop();
@@ -1498,7 +1532,48 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             return false;
         }
+        if (node.type === 'UpdateExpression' && node.argument && node.argument.type === 'Identifier') {
+            const name = node.argument.name;
+            const target = assignmentTargetScope(scope, name);
+            if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
+            const previous = tryEvaluate(node.argument, scope);
+            target.vars[name] = previous.known && typeof previous.value === 'number'
+                ? previous.value + (node.operator === '++' ? 1 : -1)
+                : UNKNOWN;
+            target.functions.delete(name);
+            return false;
+        }
         if (node.type === 'AssignmentExpression') {
+            if (node.operator !== '=' && node.left && node.left.type === 'Identifier') {
+                const name = node.left.name;
+                const target = assignmentTargetScope(scope, name);
+                if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
+                const previous = tryEvaluate(node.left, scope);
+                const right = tryEvaluate(node.right, scope);
+                let next = UNKNOWN;
+                if (previous.known && right.known) {
+                    const leftValue = previous.value;
+                    const rightValue = right.value;
+                    if (node.operator === '+=' &&
+                        (typeof leftValue === 'string' || typeof rightValue === 'string')) {
+                        next = String(leftValue) + String(rightValue);
+                    } else if ((node.operator === '+=' || node.operator === '-=' ||
+                        node.operator === '*=' || node.operator === '/=' ||
+                        node.operator === '%=' || node.operator === '**=') &&
+                        typeof leftValue === 'number' && typeof rightValue === 'number') {
+                        if (node.operator === '+=') next = leftValue + rightValue;
+                        else if (node.operator === '-=') next = leftValue - rightValue;
+                        else if (node.operator === '*=') next = leftValue * rightValue;
+                        else if (node.operator === '/=') next = leftValue / rightValue;
+                        else if (node.operator === '%=') next = leftValue % rightValue;
+                        else next = leftValue ** rightValue;
+                    }
+                }
+                target.vars[name] = next;
+                target.functions.delete(name);
+                scan(node.right, scope, varScope, cssFile);
+                return false;
+            }
             if (node.operator === '=' && node.left && node.left.type === 'Identifier') {
                 const name = node.left.name;
                 const target = assignmentTargetScope(scope, name);
