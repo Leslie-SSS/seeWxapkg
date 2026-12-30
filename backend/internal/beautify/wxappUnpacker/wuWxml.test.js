@@ -490,7 +490,10 @@ test('page-frame.html inline scripts recover grouped opcodes and WXML', async ()
             'if(path&&e_[path]){e_[path].call(null)}'
         ].join('\n');
         const frame = path.join(dir, 'page-frame.html');
-        fs.writeFileSync(frame, `<!DOCTYPE html><html><head><script>${script}</script></head><body></body></html>`);
+        fs.writeFileSync(
+            frame,
+            `<!DOCTYPE html><html><head><script>var __wcc_version__=4</script><script>${script}</script></head><body></body></html>`
+        );
         const before = diagnostics.snapshot().diagnostics.length;
         const result = await runDoFrame(frame);
         assert.equal(result.empty, undefined);
@@ -505,12 +508,32 @@ test('page-frame.html inline scripts recover grouped opcodes and WXML', async ()
     }
 });
 
+test('HTML frames with only external scripts do not report JS parse failures', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-html-external-'));
+    try {
+        const frame = path.join(dir, 'page-frame.html');
+        fs.writeFileSync(frame, '<html><head><script src="page-frame.js"></script></head></html>');
+        const before = diagnostics.snapshot().diagnostics.length;
+        const result = await runDoFrame(frame);
+        assert.equal(result.empty, true);
+        const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+        assert.equal(added.includes('fallback.wxml.no_static_entries'), true);
+        assert.equal(added.includes('fallback.wxml.registry_parse_failed'), false);
+        assert.equal(added.includes('fallback.wxml.opcode_parse_failed'), false);
+    } finally {
+        fs.rmSync(dir, {recursive: true, force: true});
+    }
+});
+
 test('HTML frames without WXML registries report only the empty source diagnostic', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-html-empty-'));
     try {
         const script = "var __WXML_GLOBAL__={ops_cached:{},ops_set:{},ops_init:{}};setCssToHead(['.',[1],'body{color:red}']);";
         const frame = path.join(dir, 'page-frame.html');
-        fs.writeFileSync(frame, `<!DOCTYPE html><html><head><script>${script}</script></head><body></body></html>`);
+        fs.writeFileSync(
+            frame,
+            `<!DOCTYPE html><html><head><script>var __wcc_version__=4</script><script>${script}</script></head><body></body></html>`
+        );
         const before = diagnostics.snapshot().diagnostics.length;
         const result = await runDoFrame(frame);
         assert.equal(result.empty, true);

@@ -893,8 +893,7 @@ function cutRequireBootstrap(code, searchFrom) {
 
 function frameScriptSource(name, code) {
     if (!/\.html?$/i.test(name) && !code.trimStart().startsWith('<')) return code;
-    const scripts = wu.extractInlineScripts(code);
-    return scripts.length > 0 ? scripts.join('\n') : code;
+    return wu.extractInlineScripts(code).join('\n;\n');
 }
 
 function doFrame(name, cb, order, mainDir) {

@@ -360,6 +360,26 @@ test('nested at-rules in recovered WXSS remain parseable', async () => {
   }
 });
 
+test('HTML frame with only external scripts produces no WXSS parse-failure diagnostics', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html-external-'));
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    '<html><head><script src="page-frame.js"></script></head></html>'
+  );
+  const before = diagnostics.snapshot().diagnostics.length;
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+    assert.equal(added.includes('fallback.wxss.data_parse_failed'), false);
+    assert.equal(added.includes('fallback.wxss.static_parse_failed'), false);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});
+
 test('4.x HTML guide scaffolds do not trigger WXSS static parse failures', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html.'));
   fs.mkdirSync(path.join(directory, 'pages', 'a'), { recursive: true });

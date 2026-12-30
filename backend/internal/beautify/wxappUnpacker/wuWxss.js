@@ -783,10 +783,12 @@ function doWxss(dir, cb, mainDir, nowDir) {
         wu.get(frameFile, code => {
             code = code.replace(/display:-webkit-box;display:-webkit-flex;/gm, '');
             let scriptCode = code;
+            let hasHtmlScripts = true;
             //extract script content from html
             if (frameFile.endsWith(".html")) {
                 const scripts = wu.extractInlineScripts(code);
-                if (scripts.length > 0) scriptCode = scripts.join('\n');
+                hasHtmlScripts = scripts.length > 0;
+                scriptCode = scripts.join('\n;\n');
             }
 
             let window = {
@@ -830,11 +832,15 @@ function doWxss(dir, cb, mainDir, nowDir) {
             //remove setCssToHead function
             mainCode = mainCode.replace('var setCssToHead = function', 'var setCssToHead2 = function');
 
-            try {
-                pureData = extractStaticStylesheetData(scriptCode);
-            } catch (err) {
-                diagnostics.partial('fallback.wxss.data_parse_failed', `WXSS _C data could not be parsed statically: ${err.message}`, frameFile);
-                console.error("WXSS extraction failed to parse _C statically. Defaulting to empty pureData.");
+            if (hasHtmlScripts) {
+                try {
+                    pureData = extractStaticStylesheetData(scriptCode);
+                } catch (err) {
+                    diagnostics.partial('fallback.wxss.data_parse_failed', `WXSS _C data could not be parsed statically: ${err.message}`, frameFile);
+                    console.error("WXSS extraction failed to parse _C statically. Defaulting to empty pureData.");
+                    pureData = Object.create(null);
+                }
+            } else {
                 pureData = Object.create(null);
             }
 

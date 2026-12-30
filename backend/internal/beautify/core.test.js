@@ -24,6 +24,19 @@ test('default formatter worker heap is sized for large bundles', () => {
   assert.equal(value, '1024');
 });
 
+test('default formatter job timeout matches the production timeout budget', () => {
+  const value = execFileSync(
+    process.execPath,
+    ['-e', "process.stdout.write(String(require('./core').getRuntimeConfig().jobTimeoutMs))"],
+    {
+      cwd: path.resolve(__dirname),
+      env: {...process.env, BEAUTIFY_JOB_TIMEOUT_MS: ''},
+      encoding: 'utf8',
+    }
+  );
+  assert.equal(value, '45000');
+});
+
 test('beautifyJS applies WeChat comments and conservative renames', async () => {
   const input = 'Page({data:{list:[]},onLoad:function(e){var t=this;e.a.forEach(function(e){console.log(e)})}})';
   const result = await beautifyJS(input, 'index.js', getRuntimeConfig({ deobfuscateEnabled: true }));

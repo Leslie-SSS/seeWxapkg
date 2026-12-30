@@ -261,8 +261,20 @@ function extractInlineScripts(code) {
                 let end = probe + 8;
                 const closeBoundary = code[end];
                 if (!closeBoundary || /[\s/>]/.test(closeBoundary)) {
-                    while (end < code.length && /\s/.test(code[end])) end += 1;
-                    if (code[end] === '>') {
+                    let closeQuote = null;
+                    for (; end < code.length; end += 1) {
+                        const ch = code[end];
+                        if (closeQuote) {
+                            if (ch === closeQuote) closeQuote = null;
+                            continue;
+                        }
+                        if (ch === '"' || ch === "'") {
+                            closeQuote = ch;
+                            continue;
+                        }
+                        if (ch === '>') break;
+                    }
+                    if (end < code.length && code[end] === '>') {
                         closeStart = probe;
                         closeEnd = end;
                         break;
