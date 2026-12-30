@@ -76,6 +76,7 @@ function sanitizeModernScript(code) {
                 if (canParse('function __seewx__(){' + piece + '}')) return piece;
                 return ';';
             }
+            if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') return piece;
             if (node.type === 'VariableDeclaration') {
                 if (Array.isArray(node.declarations) && node.declarations.length > 1) {
                     let output = '';

@@ -330,6 +330,9 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '.a:nth-child() { color: red; }',
       '.a { color: ; }',
       '.a { color: red; } .b > { width: 1px; }',
+      '@supports ((display: grid) or (display: flex)) { .b { color: blue; } } .a > { color: red; }',
+      '@supports ((display: grid) or (display: flex)) { .b { color: blue; } } .a { color: ; }',
+      '@media ((min-width: 1px) or (min-height: 2px)) { .x { color: red; } } .a:nth-child() { color: red; }',
       '.a { --x: "bad\nstring"; }',
       '.a { color: var(--x, url(bad"quote)); }',
       '@supports (foo, and) { }',
@@ -346,6 +349,19 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       writeFileSync(file, css);
       assert.throws(() => parseWXSS(file), undefined, `invalid condition variant ${index} must fail`);
     });
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('truncated WXML tag at EOF is rejected', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxml-truncated-'));
+  try {
+    for (const content of ['<view', '<view a="1"', 'text<view></view><view']) {
+      const file = join(dir, 'truncated.wxml');
+      writeFileSync(file, content);
+      assert.throws(() => parseWXML(file, dir), undefined, `truncated WXML must fail: ${content}`);
+    }
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }

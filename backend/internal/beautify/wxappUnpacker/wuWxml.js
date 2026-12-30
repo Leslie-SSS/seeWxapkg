@@ -892,7 +892,16 @@ function cutRequireBootstrap(code, searchFrom) {
 }
 
 function frameScriptSource(code) {
-    if (!code.trimStart().startsWith('<')) return code;
+    if (!code.trimStart().startsWith('<')) {
+        try {
+            parseScript(code);
+            return code;
+        } catch (error) {
+            // Fall through to the compatibility rewrite for modern-only syntax.
+        }
+        const sanitized = combineParseableScripts([code]);
+        return sanitized || code;
+    }
     return combineParseableScripts(wu.extractInlineScripts(code));
 }
 
@@ -1065,7 +1074,8 @@ module.exports = {
         sourceFunction,
         cutRequireBootstrap,
         stripLeadingBraceStatement,
-        collectTopLevelFunctions
+        collectTopLevelFunctions,
+        frameScriptSource
     }
 };
 if (require.main === module) {

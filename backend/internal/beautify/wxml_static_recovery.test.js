@@ -191,3 +191,13 @@ test('valid moustache event binding is preserved without a partial diagnostic', 
   const report = diagnostics.snapshot();
   assert.equal(report.diagnostics.some(item => item.file === 'pages/dynamic/index.wxml'), false);
 });
+
+
+test('raw page-frame.js modern syntax is sanitized before registry extraction', () => {
+  const source = "var nnm={'pages/a/index.wxml':function(){}};const x=window?.x;var e_={};e_['pages/a/index.wxml']={f:function(){return 'ok'}};";
+  const sanitized = _internals.frameScriptSource(source);
+  assert.notEqual(sanitized, source);
+  assert.doesNotThrow(() => parseScript(sanitized));
+  const extracted = _internals.extractWxmlRegistries(sanitized, {});
+  assert.deepEqual(Object.keys(extracted.registries.e_), ['pages/a/index.wxml']);
+});

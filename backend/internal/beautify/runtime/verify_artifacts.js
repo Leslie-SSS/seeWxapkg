@@ -182,6 +182,22 @@ function hasOnlyRecoverableConditionGrouping(source) {
   let conditionsValid = true;
   const conditionHeaders = [];
   csstree.walk(ast, node => {
+    if (node.type === 'Rule') {
+      if (!node.prelude || !validateSelectorNode(node.prelude, {relative: false, compoundOnly: false})) {
+        conditionsValid = false;
+      }
+      return;
+    }
+    if (node.type === 'Declaration') {
+      const property = typeof node.property === 'string' ? node.property : '';
+      if (property && !property.startsWith('--')) {
+        const value = node.value;
+        if (!value || value.type !== 'Value' || !value.children || !Array.from(value.children).length) {
+          conditionsValid = false;
+        }
+      }
+      return;
+    }
     if (node.type !== 'Atrule') return;
     const name = normalizeCssIdentifier(node.name);
     if (name !== 'supports' && name !== 'media') return;
@@ -1248,7 +1264,8 @@ function scanWxmlTags(content) {
     if (!nameMatch) continue;
     const name = nameMatch[1].toLowerCase();
     cursor += nameMatch[1].length;
-    if (!/[\s/>]/.test(content[cursor] || '')) continue;
+    if (content[cursor] === undefined) throw new Error(`unterminated tag <${name}>`);
+    if (!/[\s/>]/.test(content[cursor])) continue;
 
     let quote = '';
     let moustacheDepth = 0;

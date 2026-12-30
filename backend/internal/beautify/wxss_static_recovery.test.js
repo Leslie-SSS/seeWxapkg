@@ -883,6 +883,18 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /Unresolved static WXSS import/,
     },
     {
+      name: 'scanner-table-mutation-updates-cache',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={"./x.wxss":[".",[1],"a{}"]};var setCssToHead=function(f){return f;};var __wxAppCode__={};function emit(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead(_C["./x.wxss"]);}emit();_C["./x.wxss"]=[".",[1],"b{}"];emit();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /a\{\}[\s\S]*b\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'switch-sanitized-break-stops-fallthrough',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};switch(1){case 1:var y=window?.y;__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);break;case 2:__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{}"]);break;}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /decoy|sibling/,
+    },
+    {
       name: 'scanner-mutable-outer-state-updates-cache',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};var color="red";function fill(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],color+"{}"]);}fill();color="blue";fill();</script><script src="app-wxss.js"></script></head></html>',
       expect: /red\{\}[\s\S]*blue\{\}/,
@@ -1220,6 +1232,13 @@ test('static table extraction tracks mutable outer state and known switch branch
   ].join('\n'));
   assert.deepEqual(memo['./a.wxss'], ['.', [1], 'blue']);
 
+  const sharedTable = _internals.extractStaticStylesheetData([
+    'var _C={"./x.wxss":[".",[1],"a{}"]};',
+    'function emit(){_C["./y.wxss"]=_C["./x.wxss"];}',
+    'emit();_C["./x.wxss"]=[".",[1],"b{}"];emit();',
+  ].join('\n'));
+  assert.deepEqual(sharedTable['./y.wxss'], ['.', [1], 'b{}']);
+
   const branch = _internals.extractStaticStylesheetData([
     'var _C={};',
     'switch(1){case 2:_C["./decoy.wxss"]=[".",[1],"decoy{}"];break;case 1:_C["./real.wxss"]=[".",[1],"real{}"];break;}',
@@ -1270,7 +1289,7 @@ test('modern syntax sanitizer preserves compound constructs around modern syntax
     ['{var _C={"./a.wxss":[".",[1],"a{}"]};var x=window?.x;}', /_C=/],
     ['if(true){var _C={"./a.wxss":[".",[1],"a{}"]};var x=window?.x;}', /if\(true\)/],
     ['try { var y=window?.y; var _C={"./a.wxss":[".",[1],"a{}"]}; } catch(e){}', /_C=/],
-    ['switch(1){case 1:var y=window?.y;var _C={"./a.wxss":[".",[1],"a{}"]};break;}', /_C=/],
+    ['switch(1){case 1:var y=window?.y;var _C={"./a.wxss":[".",[1],"a{}"]};break;case 2:var z=1;break;}', /break/],
   ];
   for (const [input, expected] of cases) {
     const output = combineParseableScripts([input]);
@@ -1304,6 +1323,30 @@ test('modern syntax sanitizer preserves compatible declarators and function rout
     assert.equal(added.includes('fallback.wxss.unresolved_import'), false);
     const pageCss = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
     assert.match(pageCss, /shared\s*\{/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('raw JavaScript frame with modern syntax recovers WXSS like inline scripts', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-raw-modern-'));
+  fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'app-wxss.js'),
+    [
+      'window.__wcc_version__=4;',
+      'const x=window?.x;',
+      'var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      '__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"page-a{color:red}"]);',
+    ].join('\n')
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+    assert.match(css, /page-a/);
   } finally {
     console.log = originalLog;
     fs.rmSync(directory, { recursive: true, force: true });

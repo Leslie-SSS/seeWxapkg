@@ -298,12 +298,31 @@ function extractStaticStylesheetData(code) {
     }
     function localValuesSignature() {
         const parts = [];
-        const append = (name, value) => {
+        const valueSignature = (value, seen) => {
+            if (value === null) return 'null';
+            if (typeof value !== 'object') return typeof value + ':' + String(value);
+            if (seen.has(value)) return 'cycle#' + extractObjectId(value);
+            seen.add(value);
+            let result;
+            if (Array.isArray(value)) {
+                result = '[' + value.map(item => valueSignature(item, seen)).join(',') + ']';
+            } else {
+                result = '{' + Object.keys(value).sort()
+                    .map(key => JSON.stringify(key) + ':' + valueSignature(value[key], seen)).join(',') + '}';
+            }
+            seen.delete(value);
+            return result;
+        };
+        const append = (name, value, content = false) => {
             if (value === UNKNOWN_LOCAL) parts.push(name + '=?');
             else if (value === null) parts.push(name + '=null');
-            else if (typeof value === 'object') parts.push(name + '=obj#' + extractObjectId(value));
-            else parts.push(name + '=' + typeof value + ':' + String(value));
+            else if (typeof value === 'object') {
+                parts.push(content
+                    ? name + '=' + valueSignature(value, new Set())
+                    : name + '=obj#' + extractObjectId(value));
+            } else parts.push(name + '=' + typeof value + ':' + String(value));
         };
+        for (const key of Object.keys(env)) append(key, env[key], true);
         for (const [name, value] of rootLocalValues) append(name, value);
         for (const scope of localScopes) {
             if (!scope.values) continue;
@@ -1088,7 +1107,6 @@ function scanStaticStyleCalls(code, options = {}) {
             const vars = chain[index].vars;
             for (const key of Object.keys(vars)) {
                 resolvedFunctions.delete(key);
-                if (key === '_C' || key === '__COMMON_STYLESHEETS__') continue;
                 resolved.set(key, vars[key]);
             }
             for (const [key, record] of chain[index].functions) {
@@ -1481,6 +1499,32 @@ function scanStaticStyleCalls(code, options = {}) {
                     const safeEntry = resolveCssFile(entry);
                     if (safeEntry) scan(node.right, scope, varScope, safeEntry);
                     return false;
+                }
+            }
+            if (
+                node.operator === '=' && node.left &&
+                node.left.type === 'MemberExpression' &&
+                node.left.object && node.left.object.type === 'Identifier'
+            ) {
+                let container = null;
+                try {
+                    const currentEnv = scopeEnv(scope);
+                    container = currentEnv[node.left.object.name];
+                    if (container && typeof container === 'object') {
+                        const key = propertyName(node.left, currentEnv);
+                        const assigned = tryEvaluate(node.right, scope);
+                        if (assigned.known) {
+                            if (Array.isArray(container)) {
+                                if (/^(?:0|[1-9]\d*)$/.test(key)) container[Number(key)] = assigned.value;
+                            } else {
+                                container[key] = assigned.value;
+                            }
+                            scan(node.right, scope, varScope, cssFile);
+                            return false;
+                        }
+                    }
+                } catch (error) {
+                    // Dynamic member assignments cannot update static state safely.
                 }
             }
             scan(node.left, scope, varScope, cssFile);
@@ -2101,6 +2145,10 @@ function doWxss(dir, cb, mainDir, nowDir) {
                     const candidate = scriptCode.slice(compilerStart);
                     if (parsesAsScript(candidate)) scriptCode = candidate;
                 }
+            }
+            if (!parsesAsScript(scriptCode)) {
+                const sanitized = combineParseableScripts([scriptCode]);
+                if (sanitized && parsesAsScript(sanitized)) scriptCode = sanitized;
             }
             let mainCode = 'window= ' + JSON.stringify(window) +
                 ';\nnavigator=' + JSON.stringify(navigator) +
