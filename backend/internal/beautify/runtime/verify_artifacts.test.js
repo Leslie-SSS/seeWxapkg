@@ -218,6 +218,16 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@supports font-format(woff2) { .a { color: red; } }',
       '@supports (foo 1px) { .a { color: red; } }',
       '@supports font-tech(color-COLRv1) and (display: grid) { .a { color: red; } }',
+      '@supports (foo (bar)) { .a { color: red; } }',
+      '@supports (foo var(--x)) { .a { color: red; } }',
+      '@supports (foo calc(1px)) { .a { color: red; } }',
+      '@supports ((color: red) or (foo (bar))) { .a { color: red; } }',
+      '@supports (foo var(--x, (bar))) { .a { color: red; } }',
+      '@supports (foo [bar]) { .a { color: red; } }',
+      String.raw`@media screen\( and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
+      String.raw`@media screen\,and and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
+      String.raw`@\6d edia ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
+      String.raw`@\73 upports ((display: grid) or (display: flex)) { .a { color: red; } }`,
     ];
     valid.forEach((css, index) => {
       const file = join(dir, `valid-${index}.wxss`);
@@ -227,6 +237,21 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
     const invalid = [
       '@supports font-tech() { .a { color: red; } }',
       '@supports font-format() { .a { color: red; } }',
+      '@supports font-tech(,) { .a { color: red; } }',
+      '@supports font-format(,) { .a { color: red; } }',
+      '@supports font-tech(foo,) { .a { color: red; } }',
+      '@supports font-tech(,foo) { .a { color: red; } }',
+      '@supports font-tech(foo,,bar) { .a { color: red; } }',
+      '@supports (foo !important) { .a { color: red; } }',
+      '@supports (foo;) { .a { color: red; } }',
+      '@supports (foo } bar) { .a { color: red; } }',
+      '@supports (foo ]) { .a { color: red; } }',
+      '@supports (foo url(bad"url)) { .a { color: red; } }',
+      '@media - { .a { color: red; } }',
+      '@media - and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }',
+      String.raw`@media n\6ft and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
+      String.raw`@\6d edia screen and { .a { color: red; } }`,
+      String.raw`@\73 upports foo bar { .a { color: red; } }`,
       String.raw`@media ((min-width: 1px) a\6e d (max-width: 2px) or (height: 3px)) { .a { color: red; } }`,
       String.raw`@media n\6ft (min-width: 1px) and (max-width: 2px) { .a { color: red; } }`,
     ];

@@ -468,13 +468,12 @@ function extractStaticStylesheetData(code) {
 }
 
 function hasRecoverableStyleData(scriptCode) {
-    let table;
+    let table = null;
     try {
         table = extractStaticStylesheetData(scriptCode);
     } catch (error) {
-        return false;
+        table = null;
     }
-    if (table && Object.keys(table).length > 0) return true;
     let program;
     try {
         program = parseScript(scriptCode);
@@ -483,42 +482,79 @@ function hasRecoverableStyleData(scriptCode) {
     }
     const env = Object.create(null);
     if (table && typeof table === 'object') env._C = table;
+    const namedFunctions = new Map();
+    const scannedFunctions = new Set();
     let found = false;
-    try {
-        walk(program, node => {
-            if (found) return;
-            if (
-                node.type === 'VariableDeclarator' &&
-                node.id && node.id.type === 'Identifier' &&
-                node.id.name && node.init
-            ) {
-                try {
-                    const value = staticEvaluate(node.init, env);
-                    if (value !== undefined) env[node.id.name] = value;
-                } catch (error) {
-                    // Dynamic initializers are intentionally ignored.
-                }
+    const hasStylePayload = data => {
+        if (Array.isArray(data)) return data.length > 0;
+        return Boolean(data && typeof data === 'object' && Object.keys(data).length > 0);
+    };
+    const scanFunction = fn => {
+        if (found || !fn || !fn.body || scannedFunctions.has(fn)) return;
+        scannedFunctions.add(fn);
+        scan(fn.body);
+    };
+    const scan = node => {
+        if (found || !node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+            for (const item of node) scan(item);
+            return;
+        }
+        if (node.type === 'FunctionDeclaration') {
+            if (node.id && node.id.name) namedFunctions.set(node.id.name, node);
+            return;
+        }
+        if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return;
+        if (
+            node.type === 'VariableDeclarator' &&
+            node.id && node.id.type === 'Identifier' &&
+            node.id.name && node.init
+        ) {
+            if (node.init.type === 'FunctionExpression' || node.init.type === 'ArrowFunctionExpression') {
+                namedFunctions.set(node.id.name, node.init);
                 return;
             }
-            if (
-                node.type !== 'CallExpression' ||
-                !node.callee || node.callee.type !== 'Identifier' ||
-                node.callee.name !== 'setCssToHead' ||
-                !node.arguments || node.arguments.length === 0
-            ) return;
             try {
-                const data = staticEvaluate(node.arguments[0], env);
-                if (
-                    Array.isArray(data) ? data.length > 0 :
-                    Boolean(data && typeof data === 'object' && Object.keys(data).length > 0)
-                ) found = true;
+                const value = staticEvaluate(node.init, env);
+                if (value !== undefined) env[node.id.name] = value;
             } catch (error) {
-                // Non-static calls cannot contribute recoverable styles.
+                // Dynamic initializers are intentionally ignored.
             }
-        });
-    } catch (error) {
-        return false;
-    }
+            scan(node.init);
+            return;
+        }
+        if (node.type === 'CallExpression') {
+            if (
+                node.callee && node.callee.type === 'Identifier' &&
+                node.callee.name === 'setCssToHead' &&
+                node.arguments && node.arguments.length > 0
+            ) {
+                try {
+                    if (hasStylePayload(staticEvaluate(node.arguments[0], env))) found = true;
+                } catch (error) {
+                    // Non-static calls cannot contribute recoverable styles.
+                }
+            }
+            if (node.callee && node.callee.type === 'Identifier' && namedFunctions.has(node.callee.name)) {
+                scanFunction(namedFunctions.get(node.callee.name));
+            } else if (
+                node.callee &&
+                (node.callee.type === 'FunctionExpression' || node.callee.type === 'ArrowFunctionExpression')
+            ) {
+                scanFunction(node.callee);
+            } else {
+                scan(node.callee);
+            }
+            scan(node.arguments);
+            return;
+        }
+        for (const key of Object.keys(node)) {
+            if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+            const value = node[key];
+            if (value && typeof value === 'object') scan(value);
+        }
+    };
+    for (const statement of program.body) scan(statement);
     return found;
 }
 

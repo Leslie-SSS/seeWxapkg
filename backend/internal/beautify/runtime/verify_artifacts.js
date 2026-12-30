@@ -100,12 +100,34 @@ function hasValidConditionStructure(ast) {
   let valid = true;
   csstree.walk(ast, node => {
     if (!valid) return;
+    if (node.type === 'Atrule') {
+      const name = normalizeCssIdentifier(node.name);
+      const children = node.prelude && node.prelude.children ? Array.from(node.prelude.children) : [];
+      if (name === 'supports') {
+        if (children.length !== 1 || children[0].type !== 'Condition' || children[0].kind !== 'supports') {
+          valid = false;
+        }
+        return;
+      }
+      if (name === 'media') {
+        if (children.length !== 1 || children[0].type !== 'MediaQueryList' ||
+            !children[0].children || children[0].children.size === 0) {
+          valid = false;
+        }
+        return;
+      }
+      return;
+    }
     if (node.type === 'Condition' && node.kind === 'supports') {
       if (!validateSupportsCondition(node)) valid = false;
       return;
     }
-    if (node.type === 'MediaQuery' && node.condition) {
-      if (!validateMediaCondition(node.condition, Boolean(node.mediaType))) valid = false;
+    if (node.type === 'MediaQuery') {
+      if (node.mediaType && !isMediaTypeWord(decodeCssIdentifier(node.mediaType), node.mediaType)) {
+        valid = false;
+        return;
+      }
+      if (node.condition && !validateMediaCondition(node.condition, Boolean(node.mediaType))) valid = false;
     }
   });
   return valid;
@@ -132,7 +154,7 @@ function hasOnlyRecoverableConditionGrouping(source) {
   const conditionHeaders = [];
   csstree.walk(ast, node => {
     if (node.type !== 'Atrule') return;
-    const name = String(node.name).toLowerCase();
+    const name = normalizeCssIdentifier(node.name);
     if (name !== 'supports' && name !== 'media') return;
     if (!node.block || !node.loc || !node.block.loc) {
       conditionsValid = false;
@@ -142,12 +164,7 @@ function hasOnlyRecoverableConditionGrouping(source) {
     const end = node.block.loc.start.offset;
     conditionHeaders.push([start, end]);
     if (name === 'supports') {
-      if (!node.prelude) {
-        conditionsValid = false;
-        return;
-      }
-      const children = node.prelude.children ? Array.from(node.prelude.children) : [];
-      if (children.length !== 1 || !validateSupportsCondition(children[0])) {
+      if (!isValidSupportsPrelude(source.slice(start, end))) {
         conditionsValid = false;
       }
       return;
@@ -246,6 +263,12 @@ function collectMediaParenPairs(text) {
       index += 1;
       continue;
     }
+    if (ch === '\\') {
+      const next = skipMediaEscape(text, index, text.length);
+      if (next < 0) return null;
+      index = next - 1;
+      continue;
+    }
     if (ch === '(') {
       stack.push(index);
       continue;
@@ -316,10 +339,16 @@ function readMediaWord(text, index, end) {
 }
 
 function isMediaTypeWord(word, raw = word) {
-  const lower = normalizeCssIdentifier(word);
-  if (!word || lower === 'and' || lower === 'or' || lower === 'not' || lower === 'only') return false;
-  if (/^[0-9]/.test(raw) || /^-[0-9]/.test(raw)) return false;
-  return true;
+  const lower = String(word || '').toLowerCase();
+  if (!lower || lower === 'and' || lower === 'or' || lower === 'not' || lower === 'only') return false;
+  const rawText = String(raw || '');
+  if (!rawText) return false;
+  if (rawText[0] === '-') {
+    if (rawText.length === 1) return false;
+    if (/[0-9]/.test(rawText[1])) return false;
+    return !(rawText[1] === '-' && rawText.length === 2);
+  }
+  return !/[0-9]/.test(rawText[0]);
 }
 
 function mediaGroupStartsCondition(text, open, close) {
@@ -443,6 +472,12 @@ function validateMediaQueryList(prelude) {
       index = close + 2;
       continue;
     }
+    if (ch === '\\') {
+      const next = skipMediaEscape(prelude, index, prelude.length);
+      if (next < 0) return false;
+      index = next;
+      continue;
+    }
     if (ch === '(') {
       const close = pairs.get(index);
       if (close === undefined) return false;
@@ -460,10 +495,47 @@ function validateMediaQueryList(prelude) {
   return queries >= 0;
 }
 
+function parseAtRuleHeader(header) {
+  const text = String(header);
+  if (text[0] !== '@') return null;
+  const word = readMediaWord(text, 1, text.length);
+  if (!word.raw) return null;
+  return { name: word.word.toLowerCase(), preludeStart: word.end };
+}
+
+function isValidSupportsPrelude(header) {
+  const text = String(header);
+  const parsed = parseAtRuleHeader(text);
+  if (!parsed || parsed.name !== 'supports') return false;
+  const prelude = text.slice(parsed.preludeStart);
+  if (!prelude.trim()) return false;
+  let ast;
+  try {
+    ast = csstree.parse('@supports ' + prelude + ' { }', {
+      positions: false,
+      parseValue: true,
+      parseRulePrelude: true,
+      onParseError() {},
+    });
+  } catch {
+    return false;
+  }
+  let condition = null;
+  csstree.walk(ast, node => {
+    if (node.type !== 'Atrule' || normalizeCssIdentifier(node.name) !== 'supports') return;
+    const children = node.prelude && node.prelude.children ? Array.from(node.prelude.children) : [];
+    if (children.length === 1 && children[0].type === 'Condition' && children[0].kind === 'supports') {
+      condition = children[0];
+    }
+  });
+  return Boolean(condition && validateSupportsCondition(condition));
+}
+
 function isValidMediaPrelude(header) {
-  const match = String(header).match(/^@media\b/i);
-  if (!match) return false;
-  return validateMediaQueryList(header.slice(match[0].length));
+  const text = String(header);
+  const parsed = parseAtRuleHeader(text);
+  if (!parsed || parsed.name !== 'media') return false;
+  return validateMediaQueryList(text.slice(parsed.preludeStart));
 }
 
 function validateMediaCondition(node, disallowOr = false) {
@@ -526,6 +598,42 @@ function isSupportsOperator(node, name) {
     normalizeCssIdentifier(node.name) === name;
 }
 
+function isValidGeneralToken(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.type === 'Raw') return false;
+  if (node.type === 'Condition' && node.kind === 'supports') {
+    const children = node.children ? Array.from(node.children) : [];
+    return children.length > 0 && children.every(isValidGeneralToken);
+  }
+  if (node.type === 'GeneralEnclosed' && node.kind === 'supports') {
+    return isValidGeneralEnclosed(node);
+  }
+  if (node.type === 'Parentheses' || node.type === 'Brackets') {
+    const children = node.children ? Array.from(node.children) : [];
+    return children.every(isValidGeneralToken);
+  }
+  return ['Identifier', 'Dimension', 'Percentage', 'Number', 'String', 'Operator', 'Hash', 'Url'].includes(node.type);
+}
+
+function isValidGeneralEnclosed(node) {
+  if (!node || node.type !== 'GeneralEnclosed' || node.kind !== 'supports') return false;
+  const children = node.children ? Array.from(node.children) : [];
+  const name = node.function ? normalizeCssIdentifier(node.function) : '';
+  if (name === 'font-tech' || name === 'font-format') {
+    if (children.length === 0 || children.length % 2 === 0) return false;
+    for (let index = 0; index < children.length; index += 1) {
+      const child = children[index];
+      if (index % 2 === 0) {
+        if (!child || (child.type !== 'Identifier' && child.type !== 'String')) return false;
+      } else if (!child || child.type !== 'Operator' || child.value !== ',') {
+        return false;
+      }
+    }
+    return true;
+  }
+  return children.every(isValidGeneralToken);
+}
+
 function isSupportsOperand(node) {
   if (!node) return false;
   if (node.type === 'SupportsDeclaration') {
@@ -542,15 +650,12 @@ function isSupportsOperand(node) {
   }
   if (node.type === 'FeatureFunction' && node.kind === 'supports') return true;
   if (node.type === 'GeneralEnclosed' && node.kind === 'supports') {
-    const name = node.function ? normalizeCssIdentifier(node.function) : '';
-    const children = node.children ? Array.from(node.children) : [];
-    if (name === 'font-tech' || name === 'font-format') return children.length > 0;
-    return true;
+    return isValidGeneralEnclosed(node);
   }
   if (node.type === 'Condition' && node.kind === 'supports') {
     if (validateSupportsCondition(node)) return true;
     const children = node.children ? Array.from(node.children) : [];
-    return children.length > 0 && children.every(child => child && child.type === 'Identifier');
+    return children.length > 0 && children.every(isValidGeneralToken);
   }
   return false;
 }

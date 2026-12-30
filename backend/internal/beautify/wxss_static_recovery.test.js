@@ -514,6 +514,74 @@ test('empty static-table HTML shells fall back to sibling app-wxss.js styles', a
   }
 });
 
+
+test('unusable shell style data and uncalled helpers fall back to sibling app-wxss.js', async () => {
+  const shells = [
+    '<html><head><script>window.__wcc_version__=4;var _C={"./unused.wxss":[]};</script><script src="app-wxss.js"></script></head></html>',
+    '<html><head><script>window.__wcc_version__=4;var _C={"./unused.wxss":null};</script><script src="app-wxss.js"></script></head></html>',
+    '<html><head><script>window.__wcc_version__=4;var _C={};function unused(){setCssToHead([".",[1],"decoy{color:red}"]);}</script><script src="app-wxss.js"></script></head></html>',
+  ];
+  for (const [index, shell] of shells.entries()) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-unusable-shell-'));
+    fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), shell);
+    fs.writeFileSync(
+      path.join(directory, 'app-wxss.js'),
+      [
+        'var _C = {};',
+        'var setCssToHead = function(file, _xcInvalid, info) { return file; };',
+        'var __wxAppCode__ = {};',
+        '__wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "page-c{color:blue}"], undefined, {path: "./pages/c/index.wxss"});',
+      ].join('\n')
+    );
+    const before = diagnostics.snapshot().diagnostics.length;
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+      assert.equal(added.includes('fallback.wxss.data_parse_failed'), false, `shell ${index}`);
+      const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+      assert.match(css, /page-c\s*\{/, `shell ${index}`);
+      assert.doesNotMatch(css, /decoy/, `shell ${index}`);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test('HTML page styles without a static table survive when a sibling is present', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-no-table-html-'));
+  fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    [
+      '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};',
+      '__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"page-c{color:blue}"]);',
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join('')
+  );
+  fs.writeFileSync(
+    path.join(directory, 'app-wxss.js'),
+    [
+      'var _C = {};',
+      'var setCssToHead = function(file, _xcInvalid, info) { return file; };',
+      'var __wxAppCode__ = {};',
+    ].join('\n')
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+    assert.match(css, /page-c\s*\{/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('4.x HTML guide scaffolds do not trigger WXSS static parse failures', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html.'));
   fs.mkdirSync(path.join(directory, 'pages', 'a'), { recursive: true });
