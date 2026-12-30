@@ -131,6 +131,18 @@ function hasValidConditionStructure(ast, source) {
       }
       return;
     }
+    if (node.type === 'Rule') {
+      if (!node.prelude || !validateSelectorNode(node.prelude, {relative: false, compoundOnly: false})) valid = false;
+      return;
+    }
+    if (node.type === 'Declaration') {
+      const property = typeof node.property === 'string' ? node.property : '';
+      if (property && !property.startsWith('--')) {
+        const value = node.value;
+        if (!value || value.type !== 'Value' || !value.children || !Array.from(value.children).length) valid = false;
+      }
+      return;
+    }
     if (node.type === 'Condition' && node.kind === 'supports') {
       if (!validateSupportsCondition(node)) valid = false;
       return;

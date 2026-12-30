@@ -119,6 +119,38 @@ function sanitizeModernScript(code) {
                 if (!node.body) return ';';
                 return code.slice(node.start, node.body.start) + sanitizeNode(node.body);
             }
+            if (node.type === 'TryStatement') {
+                if (!node.block) return ';';
+                let output = code.slice(node.start, node.block.start) + sanitizeNode(node.block);
+                let cursor = node.block.end;
+                if (node.handler && node.handler.body) {
+                    output += code.slice(cursor, node.handler.body.start) + sanitizeNode(node.handler.body);
+                    cursor = node.handler.body.end;
+                }
+                if (node.finalizer) {
+                    output += code.slice(cursor, node.finalizer.start) + sanitizeNode(node.finalizer);
+                }
+                return output;
+            }
+            if (node.type === 'SwitchStatement') {
+                if (!node.discriminant) return ';';
+                const discriminant = sanitizeExpression(node.discriminant);
+                if (discriminant === null) return ';';
+                let output = 'switch (' + discriminant + ') {\n';
+                for (const switchCase of node.cases || []) {
+                    if (switchCase.test) {
+                        const test = sanitizeExpression(switchCase.test);
+                        if (test === null) continue;
+                        output += 'case ' + test + ':\n';
+                    } else {
+                        output += 'default:\n';
+                    }
+                    for (const statement of switchCase.consequent || []) {
+                        output += sanitizeNode(statement) + '\n';
+                    }
+                }
+                return output + '}';
+            }
             return ';';
         };
         let output = '';

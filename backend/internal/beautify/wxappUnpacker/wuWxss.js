@@ -234,6 +234,7 @@ function extractStaticStylesheetData(code) {
     const localFunctionScopes = [];
     const rootFunctionScope = new Map();
     const UNKNOWN_LOCAL = Symbol('unknown-local-value');
+    const MAX_EXTRACT_INVOCATIONS_PER_FUNCTION = 64;
     const rootLocalValues = new Map();
     const activeExtractFunctions = new Set();
     const extractInvocationCache = new Map();
@@ -294,6 +295,21 @@ function extractStaticStylesheetData(code) {
         } else {
             rootLocalValues.set(name, value);
         }
+    }
+    function localValuesSignature() {
+        const parts = [];
+        const append = (name, value) => {
+            if (value === UNKNOWN_LOCAL) parts.push(name + '=?');
+            else if (value === null) parts.push(name + '=null');
+            else if (typeof value === 'object') parts.push(name + '=obj#' + extractObjectId(value));
+            else parts.push(name + '=' + typeof value + ':' + String(value));
+        };
+        for (const [name, value] of rootLocalValues) append(name, value);
+        for (const scope of localScopes) {
+            if (!scope.values) continue;
+            for (const [name, value] of scope.values) append(name, value);
+        }
+        return parts.join('|');
     }
     function setUnknownLocal(name) {
         setLocalValue(name, UNKNOWN_LOCAL);
@@ -557,8 +573,9 @@ function extractStaticStylesheetData(code) {
             seen = new Set();
             extractInvocationCache.set(fn, seen);
         }
-        const invocationKey = extractInvocationSignature(args);
+        const invocationKey = extractInvocationSignature(args) + '|' + localValuesSignature();
         if (seen.has(invocationKey)) return;
+        if (seen.size >= MAX_EXTRACT_INVOCATIONS_PER_FUNCTION) return;
         seen.add(invocationKey);
         activeExtractFunctions.add(fn);
         const localFunctions = new Map();
@@ -836,6 +853,32 @@ function extractStaticStylesheetData(code) {
                 if (!condition.known) return;
                 const selected = condition.value ? statement.consequent : statement.alternate;
                 if (selected) processStatement(selected, shadowed);
+            } else if (statement.type === 'SwitchStatement') {
+                const discriminant = staticEvaluate(statement.discriminant, localValueEnv());
+                const cases = statement.cases || [];
+                let startIndex = -1;
+                for (let index = 0; index < cases.length; index += 1) {
+                    const test = cases[index].test;
+                    if (!test) continue;
+                    try {
+                        if (staticEvaluate(test, localValueEnv()) === discriminant) {
+                            startIndex = index;
+                            break;
+                        }
+                    } catch (error) {
+                        // A dynamic case cannot match statically.
+                    }
+                }
+                if (startIndex === -1) {
+                    startIndex = cases.findIndex(item => !item.test);
+                }
+                if (startIndex === -1) return;
+                for (let index = startIndex; index < cases.length; index += 1) {
+                    for (const child of cases[index].consequent || []) {
+                        if (child.type === 'BreakStatement') return;
+                        processStatement(child, shadowed);
+                    }
+                }
             } else if (statement.type === 'BlockStatement') {
                 const nestedShadowed = new Set(shadowed);
                 const blockShadows = new Set();
@@ -951,6 +994,7 @@ function scanStaticStyleCalls(code, options = {}) {
         return scanFunctionIds.get(fn);
     };
     const MAX_STATIC_CALL_DEPTH = 128;
+    const MAX_SCAN_INVOCATIONS_PER_FUNCTION = 64;
     let activeCallDepth = 0;
     let markerInvalidated = false;
     let found = false;
@@ -1241,6 +1285,7 @@ function scanStaticStyleCalls(code, options = {}) {
             invocationCache.set(fn, seen);
         }
         if (seen.has(invocationKey)) return;
+        if (seen.size >= MAX_SCAN_INVOCATIONS_PER_FUNCTION) return;
         if (activeCallDepth >= MAX_STATIC_CALL_DEPTH) return;
         seen.add(invocationKey);
         const fnScope = createScope(record.scope);
@@ -1488,6 +1533,43 @@ function scanStaticStyleCalls(code, options = {}) {
             scan(node.right, scope, varScope, cssFile);
             return false;
         }
+        if (node.type === 'SwitchStatement') {
+            const discriminant = tryEvaluate(node.discriminant, scope);
+            const cases = Array.isArray(node.cases) ? node.cases : [];
+            scan(node.discriminant, scope, varScope, cssFile);
+            if (discriminant.known) {
+                let startIndex = -1;
+                for (let index = 0; index < cases.length; index += 1) {
+                    if (!cases[index].test) continue;
+                    const testValue = tryEvaluate(cases[index].test, scope);
+                    if (testValue.known && testValue.value === discriminant.value) {
+                        startIndex = index;
+                        break;
+                    }
+                }
+                if (startIndex === -1) startIndex = cases.findIndex(item => !item.test);
+                if (startIndex === -1) return false;
+                for (let index = startIndex; index < cases.length; index += 1) {
+                    const consequent = cases[index].consequent || [];
+                    let broke = false;
+                    for (const statement of consequent) {
+                        if (statement.type === 'BreakStatement') { broke = true; break; }
+                        if (scan(statement, scope, varScope, cssFile)) return true;
+                    }
+                    if (broke) break;
+                }
+                return false;
+            }
+            for (const switchCase of cases) {
+                const caseState = snapshotScopeState(scope);
+                for (const statement of switchCase.consequent || []) {
+                    if (statement.type === 'BreakStatement') break;
+                    scan(statement, scope, varScope, cssFile);
+                }
+                restoreScopeState(caseState);
+            }
+            return false;
+        }
         if (node.type === 'TryStatement') {
             const blockResult = scan(node.block, scope, varScope, cssFile);
             const blockTerminal = Boolean(blockResult);
@@ -1509,7 +1591,9 @@ function scanStaticStyleCalls(code, options = {}) {
                 return node.handler ? handlerResult : 'throw';
             }
             if (blockTerminal) return true;
-            return handlerResult;
+            // A non-terminal try block completes normally; a return inside catch
+            // only applies when an exception actually occurred.
+            return false;
         }
         if (node.type === 'WhileStatement' || node.type === 'DoWhileStatement') {
             const condition = evaluateKnownCondition(node.test, scopeEnv(scope));
@@ -1562,10 +1646,23 @@ function scanStaticStyleCalls(code, options = {}) {
             let definitelyEmpty = false;
             if (node.right) {
                 const iterable = tryEvaluate(node.right, scope);
-                if (iterable.known && iterable.value && typeof iterable.value === 'object') {
-                    definitelyEmpty = Array.isArray(iterable.value)
-                        ? iterable.value.length === 0
-                        : Object.keys(iterable.value).length === 0;
+                if (iterable.known) {
+                    const value = iterable.value;
+                    if (value === null || value === undefined) {
+                        definitelyEmpty = true;
+                    } else if (Array.isArray(value)) {
+                        definitelyEmpty = value.length === 0;
+                    } else if (typeof value === 'string') {
+                        definitelyEmpty = value.length === 0;
+                    } else if (node.type === 'ForInStatement') {
+                        definitelyEmpty = typeof value !== 'object' && typeof value !== 'function';
+                        if (typeof value === 'object') definitelyEmpty = Object.keys(value).length === 0;
+                    } else if (node.type === 'ForOfStatement') {
+                        // Non-iterable plain objects throw before the body executes.
+                        const iterableTag = Object.prototype.toString.call(value);
+                        definitelyEmpty = typeof value !== 'object' ||
+                            (iterableTag === '[object Object]');
+                    }
                 }
             }
             const loopScope = createScope(scope);
@@ -1626,8 +1723,8 @@ function hasRecoverableStylePayload(data, table) {
         }
         if (value === null || value === undefined) return false;
         if (Array.isArray(value)) return value.length > 0;
-        if (typeof value === 'object') return Object.keys(value).length > 0;
-        return true;
+        if (value && typeof value === 'object') return Object.keys(value).length > 0;
+        return false;
     };
     if (Array.isArray(data)) {
         if (data.length === 0) return false;

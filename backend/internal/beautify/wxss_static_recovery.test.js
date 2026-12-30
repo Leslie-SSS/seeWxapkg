@@ -883,6 +883,12 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /Unresolved static WXSS import/,
     },
     {
+      name: 'scanner-mutable-outer-state-updates-cache',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};var color="red";function fill(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],color+"{}"]);}fill();color="blue";fill();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /red\{\}[\s\S]*blue\{\}/,
+      reject: /sibling/,
+    },
+    {
       name: 'scanner-function-binding-change-updates-cache',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};var emit=function(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"one{}"]);};function run(){emit();}run();emit=function(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"two{}"]);};run();</script><script src="app-wxss.js"></script></head></html>',
       expect: /one\{\}[\s\S]*two\{\}/,
@@ -923,6 +929,48 @@ test('reachable function and .call styles survive while dead branches fall back'
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};var styles=[".",[1],"real{}"];for (var k in {}){styles=[".",[1],"decoy{}"];}__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
       expect: /\.real\{\}/,
       reject: /decoy/,
+    },
+    {
+      name: 'for-in-string-body-unreachable',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};for (var k in ""){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'for-in-null-body-unreachable',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};for (var k in null){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'for-of-string-body-unreachable',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};for (var k of ""){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'for-of-null-body-unreachable',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};for (var k of null){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'try-catch-terminal-catch-keeps-following-code',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};function f(){try{var a=1;}catch(e){return;}__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);}f();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'switch-known-discriminant-skips-unreachable-case',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};switch(1){case 2:__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{}"]);break;case 1:__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);break;}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /decoy|sibling/,
+    },
+    {
+      name: 'scalar-table-entry-falls-back-to-sibling',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={"./unused.wxss":""};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([[2,"./unused.wxss"]]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /Unresolved static WXSS import/,
     },
   ];
   for (const testCase of cases) {
@@ -1164,6 +1212,21 @@ test('recursive style helper recovers styles until its known base case', async (
   }
 });
 
+test('static table extraction tracks mutable outer state and known switch branches', () => {
+  const memo = _internals.extractStaticStylesheetData([
+    'var _C={};var color="red";',
+    'function fill(){_C["./a.wxss"]=[".",[1],color];}',
+    'fill();color="blue";fill();',
+  ].join('\n'));
+  assert.deepEqual(memo['./a.wxss'], ['.', [1], 'blue']);
+
+  const branch = _internals.extractStaticStylesheetData([
+    'var _C={};',
+    'switch(1){case 2:_C["./decoy.wxss"]=[".",[1],"decoy{}"];break;case 1:_C["./real.wxss"]=[".",[1],"real{}"];break;}',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(branch), ['./real.wxss']);
+});
+
 test('modern syntax sanitizer preserves ASI-separated shared stylesheet declarations', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-asi-common-'));
   fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
@@ -1206,6 +1269,8 @@ test('modern syntax sanitizer preserves compound constructs around modern syntax
     ['var table=(function(){var _C={"./a.wxss":[".",[1],"a{}"]};var x=window?.x;return _C;})();', /return _C/],
     ['{var _C={"./a.wxss":[".",[1],"a{}"]};var x=window?.x;}', /_C=/],
     ['if(true){var _C={"./a.wxss":[".",[1],"a{}"]};var x=window?.x;}', /if\(true\)/],
+    ['try { var y=window?.y; var _C={"./a.wxss":[".",[1],"a{}"]}; } catch(e){}', /_C=/],
+    ['switch(1){case 1:var y=window?.y;var _C={"./a.wxss":[".",[1],"a{}"]};break;}', /_C=/],
   ];
   for (const [input, expected] of cases) {
     const output = combineParseableScripts([input]);
