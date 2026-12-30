@@ -1071,9 +1071,14 @@ function scanStaticStyleCalls(code, options = {}) {
                 functions: new Map(current.functions),
             });
         }
-        return {scopes: snapshot, mutationCheckpoint: mutationLog.length};
+        return {
+            scopes: snapshot,
+            mutationCheckpoint: mutationLog.length,
+            markerInvalidated,
+        };
     };
     const restoreScopeState = snapshot => {
+        markerInvalidated = snapshot.markerInvalidated;
         for (const item of snapshot.scopes) {
             for (const key of Object.keys(item.scope.vars)) {
                 if (!Object.prototype.hasOwnProperty.call(item.vars, key)) delete item.scope.vars[key];
@@ -1520,8 +1525,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (typeof entry === 'string' && entry.endsWith('.wxss')) {
                     const safeEntry = resolveCssFile(entry);
                     if (safeEntry) scan(node.right, scope, varScope, safeEntry);
-                    return false;
                 }
+                return false;
             }
             if (
                 node.operator === '=' && node.left &&
@@ -2259,7 +2264,15 @@ function doWxss(dir, cb, mainDir, nowDir) {
                     return;
                 }
                 if (hasSibling) {
-                    const scriptCode = htmlScripts ? combineParseableScripts(htmlScripts) : code;
+                    let scriptCode = htmlScripts ? combineParseableScripts(htmlScripts) : code;
+                    if (!htmlScripts) {
+                        try {
+                            parseScript(scriptCode);
+                        } catch (error) {
+                            const sanitized = combineParseableScripts([scriptCode]);
+                            if (sanitized) scriptCode = sanitized;
+                        }
+                    }
                     if (!hasRecoverableStyleData(scriptCode)) {
                         loadFrame(index + 1);
                         return;

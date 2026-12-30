@@ -180,24 +180,54 @@ function sanitizeModernScript(code) {
                 return code.slice(node.start, node.expression.start) + expression + code.slice(node.expression.end, node.end);
             }
             if (node.type === 'IfStatement') {
+                const test = sanitizeExpression(node.test) || modernPlaceholder;
                 const consequent = sanitizeNode(node.consequent);
-                let output = code.slice(node.start, node.consequent.start) + consequent;
+                let output = code.slice(node.start, node.test.start) + test +
+                    code.slice(node.test.end, node.consequent.start) + consequent;
                 if (node.alternate) {
                     output += code.slice(node.consequent.end, node.alternate.start) + sanitizeNode(node.alternate);
                 }
                 return output;
             }
-            if (node.type === 'WhileStatement' || node.type === 'DoWhileStatement' ||
-                node.type === 'ForStatement' || node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+            if (node.type === 'WhileStatement') {
                 if (!node.body) return ';';
-                return code.slice(node.start, node.body.start) + sanitizeNode(node.body);
+                const test = sanitizeExpression(node.test) || modernPlaceholder;
+                return code.slice(node.start, node.test.start) + test +
+                    code.slice(node.test.end, node.body.start) + sanitizeNode(node.body);
+            }
+            if (node.type === 'DoWhileStatement') {
+                if (!node.body) return ';';
+                const test = sanitizeExpression(node.test) || modernPlaceholder;
+                return code.slice(node.start, node.body.start) + sanitizeNode(node.body) +
+                    code.slice(node.body.end, node.test.start) + test + code.slice(node.test.end, node.end);
+            }
+            if (node.type === 'ForStatement') {
+                if (!node.body) return ';';
+                const init = node.init
+                    ? (node.init.type === 'VariableDeclaration'
+                        ? sanitizeNode(node.init).replace(/;\s*$/, '')
+                        : (sanitizeExpression(node.init) || modernPlaceholder))
+                    : '';
+                const test = node.test ? (sanitizeExpression(node.test) || modernPlaceholder) : '';
+                const update = node.update ? (sanitizeExpression(node.update) || modernPlaceholder) : '';
+                return 'for (' + init + ';' + test + ';' + update + ') ' + sanitizeNode(node.body);
+            }
+            if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+                if (!node.body) return ';';
+                const right = sanitizeExpression(node.right) || modernPlaceholder;
+                return code.slice(node.start, node.right.start) + right +
+                    code.slice(node.right.end, node.body.start) + sanitizeNode(node.body);
             }
             if (node.type === 'TryStatement') {
                 if (!node.block) return ';';
                 let output = code.slice(node.start, node.block.start) + sanitizeNode(node.block);
                 let cursor = node.block.end;
                 if (node.handler && node.handler.body) {
-                    output += code.slice(cursor, node.handler.body.start) + sanitizeNode(node.handler.body);
+                    output += code.slice(cursor, node.handler.body.start);
+                    if (!node.handler.param && /catch\s*$/.test(code.slice(cursor, node.handler.body.start))) {
+                        output += '(__seewx_error) ';
+                    }
+                    output += sanitizeNode(node.handler.body);
                     cursor = node.handler.body.end;
                 }
                 if (node.finalizer) {
@@ -238,9 +268,10 @@ function sanitizeModernScript(code) {
             if (replacement !== original) anyChanged = true;
             cursor = node.end;
         }
-        if (!anyChanged) return code;
-        const candidate = output + code.slice(cursor);
-        if (canParse(candidate)) return candidate;
+        if (anyChanged) {
+            const candidate = output + code.slice(cursor);
+            if (canParse(candidate)) return candidate;
+        }
         // Last resort: preserve the legacy statement-dropping behavior.
         let fallback = '';
         let fallbackCursor = 0;

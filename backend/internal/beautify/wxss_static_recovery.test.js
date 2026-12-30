@@ -883,6 +883,24 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /Unresolved static WXSS import/,
     },
     {
+      name: 'modern-control-flow-header-recovers-page-style',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};if(window?.flag){console.log(1);}__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'unknown-branch-restores-marker-invalidation',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};if(window.flag){setCssToHead=function(){};}else{setCssToHead=function(){};}__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'dynamic-appcode-entry-does-not-leak-into-app-wxss',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var name=window.someName;__wxAppCode__[name]=setCssToHead([".",[1],"mystery{}"]);__wxAppCode__["decoy.js"]=setCssToHead([".",[1],"decoy{}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /mystery|decoy/,
+    },
+    {
       name: 'unknown-branch-restores-container-mutation',
       frame: '<html><head><script>window.__wcc_version__=4;var arr=[".",[1],"base{}"];if(unknownFlag){arr[2]="decoy{}";}var setCssToHead=function(f){return f;};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(arr);</script><script src="app-wxss.js"></script></head></html>',
       expect: /\.base\{\}/,
@@ -1325,6 +1343,10 @@ test('modern syntax sanitizer preserves compound constructs around modern syntax
     ['{var _C={"./a.wxss":[".",[1],"a{}"]};var x=window?.x;}', /_C=/],
     ['if(true){var _C={"./a.wxss":[".",[1],"a{}"]};var x=window?.x;}', /if\(true\)/],
     ['try { var y=window?.y; var _C={"./a.wxss":[".",[1],"a{}"]}; } catch(e){}', /_C=/],
+    ['var _C={"./a.wxss":[".",[1],"a{}"]}; if (window?.x) foo();', /_C=/],
+    ['try { var _C={"./a.wxss":[".",[1],"a{}"]}; } catch {}', /catch \(__seewx_error\)/],
+    ['var _C={"./a.wxss":[".",[1],"a{}"]}; do { var y=window?.y; } while(false);', /while\(false\)/],
+    ['var _C={"./a.wxss":[".",[1],"a{}"]}; while (window?.ok) { foo(); }', /_C=/],
     ['switch(1){case 1:var y=window?.y;var _C={"./a.wxss":[".",[1],"a{}"]};break;case 2:var z=1;break;}', /break/],
   ];
   for (const [input, expected] of cases) {
@@ -1377,6 +1399,7 @@ test('raw JavaScript frame with modern syntax recovers WXSS like inline scripts'
       '__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"page-a{color:red}"]);',
     ].join('\n')
   );
+  fs.writeFileSync(path.join(directory, 'page-frame.js'), 'var setCssToHead=function(){};');
   const originalLog = console.log;
   console.log = () => {};
   try {
