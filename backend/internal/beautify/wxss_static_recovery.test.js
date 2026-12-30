@@ -913,6 +913,24 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /mystery|decoy/,
     },
     {
+      name: 'certain-throw-catch-style-recovered',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};try { throw 0; } catch(e) { __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".",[1],"catch{}"]); }</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.catch\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'for-of-known-nonempty-body-assignment-definite',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var styles=[".",[1],"real{}"];for (const x of ["a"]) { styles=[".",[1],"loop{}"]; }__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.loop\{\}/,
+      reject: /real|sibling/,
+    },
+    {
+      name: 'lexical-for-var-body-declaration-scoped-outside-loop',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var styles=[".",[1],"real{}"];for (let i=0;i<1;i++) { var styles=[".",[1],"lexvar{}"]; }__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.lexvar\{\}/,
+      reject: /real|sibling/,
+    },
+    {
       name: 'compound-assignment-updates-dynamic-registry-key',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var key="pages/c/index";key+=".wxss";__wxAppCode__[key]=setCssToHead([".",[1],"real{}"]);</script><script src="app-wxss.js"></script></head></html>',
       expect: /\.real\{\}/,
@@ -1350,6 +1368,21 @@ test('static table extraction tracks mutable outer state and known switch branch
     'function fill(){return;_C["./x.wxss"]=[".",[1],"decoy{}"];}fill();',
   ].join('\n'));
   assert.deepEqual(afterReturn['./x.wxss'], ['.', [1], 'real{}']);
+
+  const afterConditionalReturn = _internals.extractStaticStylesheetData([
+    'var _C={"./x.wxss":[".",[1],"real{}"]};',
+    'function fill(){if(true){return;}_C["./x.wxss"]=[".",[1],"decoy{}"];}fill();',
+  ].join('\n'));
+  assert.deepEqual(afterConditionalReturn['./x.wxss'], ['.', [1], 'real{}']);
+
+  assert.deepEqual(_internals.extractStaticStylesheetData([
+    'var _C={};var color="red";function f(){var color;color="blue";}f();_C["./a.wxss"]=[".",[1],color];',
+  ].join('\n'))['./a.wxss'], ['.', [1], 'red']);
+
+  const blockLet = _internals.extractStaticStylesheetData([
+    'var _C={};var key="./a.wxss";{let key;key="./decoy.wxss";}_C[key]=[".",[1],"real{}"];',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(blockLet), ['./a.wxss']);
 });
 
 test('scanner cache keys include full tracked table state', async () => {

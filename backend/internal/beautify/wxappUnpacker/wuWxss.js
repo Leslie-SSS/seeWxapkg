@@ -833,7 +833,15 @@ function extractStaticStylesheetData(code) {
                             }
                         }
                     }
-                    if (declaration.id.type !== 'Identifier' || !declaration.init) continue;
+                    if (!declaration.init) {
+                        for (const bindingName of names) {
+                            if (trackedKind(bindingName) === 'none') {
+                                setUnknownLocal(bindingName, statement.kind === 'var' ? 'var' : 'block');
+                            }
+                        }
+                        continue;
+                    }
+                    if (declaration.id.type !== 'Identifier') continue;
                     if (shadowed.has(declaration.id.name) && trackedKind(declaration.id.name) === 'none') continue;
                     const name = declaration.id.name;
                     if (trackedKind(name) !== 'base') {
@@ -917,7 +925,7 @@ function extractStaticStylesheetData(code) {
                 const condition = evaluateKnownCondition(statement.test, localValueEnv());
                 if (!condition.known) return;
                 const selected = condition.value ? statement.consequent : statement.alternate;
-                if (selected) processStatement(selected, shadowed);
+                if (selected) return processStatement(selected, shadowed);
             } else if (statement.type === 'SwitchStatement') {
                 const discriminant = staticEvaluate(statement.discriminant, localValueEnv());
                 const cases = statement.cases || [];
@@ -1740,9 +1748,9 @@ function scanStaticStyleCalls(code, options = {}) {
         if (node.type === 'TryStatement') {
             const blockResult = scan(node.block, scope, varScope, cssFile);
             const blockTerminal = Boolean(blockResult);
+            const certainThrow = blockResult === 'throw';
             let handlerResult = false;
-            if (node.handler && (!blockTerminal || blockResult === 'throw')) {
-                const catchState = snapshotScopeState(scope);
+            if (node.handler && (!blockTerminal || certainThrow)) {
                 const catchScope = createScope(scope);
                 const param = node.handler.param;
                 if (param) {
@@ -1750,8 +1758,13 @@ function scanStaticStyleCalls(code, options = {}) {
                         catchScope.vars[name] = UNKNOWN;
                     }
                 }
-                handlerResult = scanSpeculative(node.handler.body, catchScope, varScope, cssFile);
-                restoreScopeState(catchState);
+                if (certainThrow) {
+                    handlerResult = scan(node.handler.body, catchScope, varScope, cssFile);
+                } else {
+                    const catchState = snapshotScopeState(scope);
+                    handlerResult = scanSpeculative(node.handler.body, catchScope, varScope, cssFile);
+                    restoreScopeState(catchState);
+                }
             }
             if (node.finalizer && scan(node.finalizer, scope, varScope, cssFile)) return true;
             if (blockResult === 'throw') {
@@ -1807,9 +1820,9 @@ function scanStaticStyleCalls(code, options = {}) {
             const scanLoopPart = condition.known
                 ? scan
                 : scanSpeculative;
-            scanLoopPart(node.body, loopScope, lexicalInit ? loopScope : varScope, cssFile);
+            scanLoopPart(node.body, loopScope, varScope, cssFile);
             if (loopState) restoreScopeState(loopState);
-            scanLoopPart(node.update, loopScope, lexicalInit ? loopScope : varScope, cssFile);
+            scanLoopPart(node.update, loopScope, varScope, cssFile);
             return false;
         }
         if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
@@ -1860,9 +1873,12 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             if (node.right) scan(node.right, scope, varScope, cssFile);
             if (definitelyEmpty) return false;
+            if (definitelyNonEmpty) {
+                scan(node.body, loopScope, varScope, cssFile);
+                return false;
+            }
             const loopState = snapshotScopeState(scope);
-            if (definitelyNonEmpty) scan(node.body, loopScope, loopScope, cssFile);
-            else scanSpeculative(node.body, loopScope, loopScope, cssFile);
+            scanSpeculative(node.body, loopScope, varScope, cssFile);
             restoreScopeState(loopState);
             return false;
         }

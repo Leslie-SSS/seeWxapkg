@@ -1247,7 +1247,7 @@ function isEscapedQuote(content, index) {
 function isAttributeQuoteCloser(content, index) {
   if (!isEscapedQuote(content, index)) return true;
   const rest = content.slice(index + 1);
-  return /^\s*(?:\/?>|$|[A-Za-z_:][\w:.-]*\s*=)/.test(rest);
+  return /^(?:\s*\/?>|\s+[A-Za-z_:][\w:.-]*\s*=|\s*$)/.test(rest);
 }
 
 function scanWxmlTags(content) {
