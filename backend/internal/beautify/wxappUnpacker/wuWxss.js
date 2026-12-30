@@ -572,19 +572,6 @@ function extractStaticStylesheetData(code) {
         return names;
     }
 
-    function collectDirectLexicalNames(statements) {
-        const names = [];
-        if (!Array.isArray(statements)) return names;
-        for (const statement of statements) {
-            if (!statement || statement.type !== 'VariableDeclaration') continue;
-            if (statement.kind !== 'let' && statement.kind !== 'const') continue;
-            for (const declaration of statement.declarations || []) {
-                for (const name of collectPatternNames(declaration.id)) names.push(name);
-            }
-        }
-        return names;
-    }
-
     function processFunctionExpression(fn, shadowed, args = []) {
         if (
             !fn ||
@@ -709,10 +696,6 @@ function extractStaticStylesheetData(code) {
             localScopes.pop();
             activeExtractFunctions.delete(fn);
         }
-    }
-
-    function frameHasName(frames, name) {
-        return frames.some(frame => frame.has(name));
     }
 
     function processIIFE(expression, shadowed) {

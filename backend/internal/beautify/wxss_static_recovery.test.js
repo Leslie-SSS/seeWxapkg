@@ -883,6 +883,18 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /Unresolved static WXSS import/,
     },
     {
+      name: 'parenthesized-modern-condition-not-definite',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={"./a.wxss":[".",[1],"base{}"]};var setCssToHead=function(f){return f;};var __wxAppCode__={};if ((1 || 0) && window?.flag) { _C["./a.wxss"] = [".", [1], "fake{}"]; }__wxAppCode__["pages/c/index.wxss"]=setCssToHead([[2,"./a.wxss"]]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.base\{\}/,
+      reject: /fake|sibling/,
+    },
+    {
+      name: 'parenthesized-modern-return-keeps-function',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};function emit(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);return (window?.x);}emit();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /sibling/,
+    },
+    {
       name: 'modern-control-flow-header-recovers-page-style',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};if(window?.flag){console.log(1);}__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);</script><script src="app-wxss.js"></script></head></html>',
       expect: /\.real\{\}/,
@@ -1347,6 +1359,9 @@ test('modern syntax sanitizer preserves compound constructs around modern syntax
     ['try { var _C={"./a.wxss":[".",[1],"a{}"]}; } catch {}', /catch \(__seewx_error\)/],
     ['var _C={"./a.wxss":[".",[1],"a{}"]}; do { var y=window?.y; } while(false);', /while\(false\)/],
     ['var _C={"./a.wxss":[".",[1],"a{}"]}; while (window?.ok) { foo(); }', /_C=/],
+    ['if ((1 || 0) && window?.flag) { foo(); }', /if \(\(\(1 \|\| 0\) && \(__seewx_modern__\)\)\)/],
+    ['function emit(){ return (window?.x); }', /return \(__seewx_modern__\)/],
+    ['function emit(){ throw (window?.x); }', /throw \(__seewx_modern__\)/],
     ['switch(1){case 1:var y=window?.y;var _C={"./a.wxss":[".",[1],"a{}"]};break;case 2:var z=1;break;}', /break/],
   ];
   for (const [input, expected] of cases) {

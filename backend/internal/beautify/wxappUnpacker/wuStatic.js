@@ -56,6 +56,7 @@ function sanitizeModernScript(code) {
             return header + '{' + sanitizeBlockBody(node.body);
         };
         const modernPlaceholder = '__seewx_modern__';
+        const wrapExpression = text => '(' + text + ')';
         const sanitizeExpression = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);
@@ -74,25 +75,56 @@ function sanitizeModernScript(code) {
                 node.type === 'ChainExpression' || node.type === 'ImportExpression') {
                 return modernPlaceholder;
             }
+            if (node.type === 'AssignmentExpression') {
+                if (/^(?:\|\||&&|\?\?)=$/.test(node.operator)) return modernPlaceholder;
+                const left = sanitizeExpression(node.left);
+                if (!left) return null;
+                const right = sanitizeExpression(node.right) || modernPlaceholder;
+                return wrapExpression('(' + left + ') ' + node.operator + ' ' + wrapExpression(right));
+            }
+            if (node.type === 'ObjectExpression') {
+                const properties = (node.properties || []).map(property => {
+                    if (!property) return '';
+                    if (property.type === 'SpreadElement') {
+                        return '...' + wrapExpression(sanitizeExpression(property.argument) || modernPlaceholder);
+                    }
+                    if (property.type === 'ObjectProperty') {
+                        if (!property.computed && property.shorthand && property.value &&
+                            property.value.type === 'Identifier') {
+                            return property.key && property.key.name ? property.key.name : code.slice(property.key.start, property.key.end);
+                        }
+                        const key = property.computed
+                            ? '[' + wrapExpression(sanitizeExpression(property.key) || modernPlaceholder) + ']'
+                            : code.slice(property.key.start, property.key.end);
+                        const value = sanitizeExpression(property.value);
+                        if (value === null) return null;
+                        return key + ':' + value;
+                    }
+                    return null;
+                });
+                if (properties.some(property => property === null)) return null;
+                return '{' + properties.join(',') + '}';
+            }
             if (node.type === 'CallExpression') {
                 if (node.optional) return modernPlaceholder;
-                const callee = sanitizeExpression(node.callee) || modernPlaceholder;
+                const callee = sanitizeExpression(node.callee);
+                const calleeText = callee === null ? modernPlaceholder : wrapExpression(callee);
                 const args = (node.arguments || []).map(argument => {
                     if (!argument) return '';
                     if (argument.type === 'SpreadElement') {
-                        return '...' + (sanitizeExpression(argument.argument) || modernPlaceholder);
+                        return '...' + wrapExpression(sanitizeExpression(argument.argument) || modernPlaceholder);
                     }
-                    return sanitizeExpression(argument) || modernPlaceholder;
+                    return wrapExpression(sanitizeExpression(argument) || modernPlaceholder);
                 });
-                return callee + '(' + args.join(',') + ')';
+                return calleeText + '(' + args.join(',') + ')';
             }
             if (node.type === 'ArrayExpression') {
                 const elements = (node.elements || []).map(element => {
                     if (!element) return '';
                     if (element.type === 'SpreadElement') {
-                        return '...' + (sanitizeExpression(element.argument) || modernPlaceholder);
+                        return '...' + wrapExpression(sanitizeExpression(element.argument) || modernPlaceholder);
                     }
-                    return sanitizeExpression(element) || modernPlaceholder;
+                    return wrapExpression(sanitizeExpression(element) || modernPlaceholder);
                 });
                 return '[' + elements.join(',') + ']';
             }
@@ -100,31 +132,31 @@ function sanitizeModernScript(code) {
                 if (node.optional) return modernPlaceholder;
                 const object = sanitizeExpression(node.object) || modernPlaceholder;
                 if (node.computed) {
-                    return object + '[' + (sanitizeExpression(node.property) || modernPlaceholder) + ']';
+                    return wrapExpression(wrapExpression(object) + '[' + wrapExpression(sanitizeExpression(node.property) || modernPlaceholder) + ']');
                 }
-                return object + '.' + code.slice(node.property.start, node.property.end);
+                return wrapExpression(wrapExpression(object) + '.' + code.slice(node.property.start, node.property.end));
             }
             if (node.type === 'UnaryExpression') {
                 const argument = sanitizeExpression(node.argument) || modernPlaceholder;
                 const gap = node.operator === 'typeof' || node.operator === 'void' || node.operator === 'delete' ? ' ' : '';
-                return node.operator + gap + argument;
+                return wrapExpression(node.operator + gap + wrapExpression(argument));
             }
             if (node.type === 'BinaryExpression' || node.type === 'LogicalExpression') {
                 if (node.operator === '??') return modernPlaceholder;
                 const left = sanitizeExpression(node.left) || modernPlaceholder;
                 const right = sanitizeExpression(node.right) || modernPlaceholder;
-                return left + ' ' + node.operator + ' ' + right;
+                return wrapExpression(wrapExpression(left) + ' ' + node.operator + ' ' + wrapExpression(right));
             }
             if (node.type === 'ConditionalExpression') {
                 const test = sanitizeExpression(node.test) || modernPlaceholder;
                 const consequent = sanitizeExpression(node.consequent) || modernPlaceholder;
                 const alternate = sanitizeExpression(node.alternate) || modernPlaceholder;
-                return test + ' ? ' + consequent + ' : ' + alternate;
+                return wrapExpression(wrapExpression(test) + ' ? ' + wrapExpression(consequent) + ' : ' + wrapExpression(alternate));
             }
             if (node.type === 'SequenceExpression') {
-                return (node.expressions || [])
-                    .map(expression => sanitizeExpression(expression) || modernPlaceholder)
-                    .join(', ');
+                const expressions = (node.expressions || [])
+                    .map(expression => wrapExpression(sanitizeExpression(expression) || modernPlaceholder));
+                return wrapExpression(expressions.join(', '));
             }
             return null;
         };
@@ -145,7 +177,9 @@ function sanitizeModernScript(code) {
                 if (node.argument) {
                     const argument = sanitizeExpression(node.argument);
                     if (argument !== null) {
-                        return code.slice(node.start, node.argument.start) + argument + ';';
+                        let suffix = code.slice(node.argument.end, node.end);
+                        if (!suffix.trim()) suffix = ';';
+                        return code.slice(node.start, node.argument.start) + argument + suffix;
                     }
                 }
                 return ';';

@@ -1236,11 +1236,6 @@ function findDeclarationBoundary(content, cursor) {
   return {index: content.length, terminator: ''};
 }
 
-function findDeclarationEnd(content, cursor) {
-  const boundary = findDeclarationBoundary(content, cursor);
-  return boundary && boundary.terminator === ';' ? boundary.index : -1;
-}
-
 function isEscapedQuote(content, index) {
   let backslashes = 0;
   for (let cursor = index - 1; cursor >= 0 && content[cursor] === '\\'; cursor -= 1) {
@@ -1255,7 +1250,23 @@ function scanWxmlTags(content) {
     if (content.startsWith('{{', index)) {
       let depth = 1;
       let pos = index + 2;
+      let quote = '';
       while (pos < content.length && depth > 0) {
+        const char = content[pos];
+        if (quote) {
+          if (char === '\\') {
+            pos += 2;
+            continue;
+          }
+          if (char === quote) quote = '';
+          pos += 1;
+          continue;
+        }
+        if (char === '"' || char === "'" || char === '`') {
+          quote = char;
+          pos += 1;
+          continue;
+        }
         if (content.startsWith('{{', pos)) {
           depth += 1;
           pos += 2;

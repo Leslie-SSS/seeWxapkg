@@ -201,6 +201,12 @@ test('raw page-frame.js modern syntax is sanitized before registry extraction', 
   assert.doesNotThrow(() => parseScript(sanitized));
   const extracted = _internals.extractWxmlRegistries(sanitized, {});
   assert.deepEqual(Object.keys(extracted.registries.e_), ['pages/a/index.wxml']);
+
+  const registryRaw = "var d_={}, e_={}, f_={}, x=[];\ne_['pages/b/index.wxml']={f:function(r){var x=r?.x;return x}};";
+  const registrySanitized = _internals.frameScriptSource(registryRaw);
+  assert.doesNotThrow(() => parseScript(registrySanitized));
+  const registryExtracted = _internals.extractWxmlRegistries(registrySanitized, {});
+  assert.deepEqual(Object.keys(registryExtracted.registries.e_), ['pages/b/index.wxml']);
 });
 
 
