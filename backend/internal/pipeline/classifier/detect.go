@@ -102,7 +102,7 @@ func hasMainPackageMarker(profile *pkg.PackageProfile) bool {
 }
 
 func isLegacySubPackagePath(name string) bool {
-	return strings.HasPrefix(name, "__APP__/") || strings.Contains(name, "/__APP__")
+	return strings.HasPrefix(name, "__APP__/") || strings.Contains(name, "/__APP__/")
 }
 
 func isRootSubPackagePath(name string) bool {

@@ -746,12 +746,81 @@ function isValidGeneralEnclosed(node) {
   return children.every(isValidGeneralToken);
 }
 
+function stripCssComments(value) {
+  const text = String(value || '');
+  let output = '';
+  let index = 0;
+  let hadTrivia = false;
+  while (index < text.length) {
+    if (text[index] === '/' && text[index + 1] === '*') {
+      const close = text.indexOf('*/', index + 2);
+      if (close === -1) return null;
+      hadTrivia = true;
+      index = close + 2;
+      continue;
+    }
+    if (text[index] === '\\') {
+      let cursor = index + 1;
+      if (/[0-9A-Fa-f]/.test(text[cursor] || '')) {
+        let digits = '';
+        while (cursor < text.length && digits.length < 6 && /[0-9A-Fa-f]/.test(text[cursor])) {
+          digits += text[cursor];
+          cursor += 1;
+        }
+        if (cursor < text.length && /[ \t\r\n\f]/.test(text[cursor]) && digits.length < 6) {
+          if (text[cursor] === '\r' && text[cursor + 1] === '\n') cursor += 2;
+          else cursor += 1;
+        }
+      } else if (cursor < text.length) {
+        cursor += 1;
+      } else {
+        return null;
+      }
+      output += text.slice(index, cursor);
+      hadTrivia = true;
+      index = cursor;
+      continue;
+    }
+    if (/\s/.test(text[index])) {
+      hadTrivia = true;
+      index += 1;
+      continue;
+    }
+    output += text[index];
+    index += 1;
+  }
+  return {value: output, hadTrivia};
+}
+
+function isValidCssIdentToken(raw) {
+  const text = String(raw || '');
+  if (!text) return false;
+  let tokens = [];
+  try {
+    csstree.tokenize(text, type => {
+      const name = csstree.tokenNames[type];
+      if (name && name !== 'whitespace-token') tokens.push(name);
+    });
+  } catch {
+    return false;
+  }
+  if (tokens.length !== 1 || tokens[0] !== 'ident-token') return false;
+  const decoded = decodeCssIdentifier(text);
+  return decoded.length > 0 && !/[\s;{}()<>,]/.test(decoded);
+}
+
 function isValidPartPseudoRaw(raw) {
-  const value = String(raw || '').trim();
-  if (!value) return false;
-  // `::part()` accepts a whitespace-separated list of CSS identifiers (with escapes),
-  // including double-dash custom identifiers such as `--foo`.
-  return /^(?:(?:--[A-Za-z0-9_-]+|-?(?:[A-Za-z_]|[^\x00-\x7f])|\\.)(?:[A-Za-z0-9_-]|[^\x00-\x7f]|\\.)*)(?:\s+(?:(?:--[A-Za-z0-9_-]+|-?(?:[A-Za-z_]|[^\x00-\x7f])|\\.)(?:[A-Za-z0-9_-]|[^\x00-\x7f]|\\.)*))*$/.test(value);
+  const cleaned = stripCssComments(raw);
+  if (!cleaned || !cleaned.value) return false;
+  let types = [];
+  try {
+    csstree.tokenize(cleaned.value, type => types.push(csstree.tokenNames[type]));
+  } catch {
+    return false;
+  }
+  const nonSpace = types.filter(type => type && type !== 'whitespace-token');
+  if (nonSpace.length === 0 || nonSpace.some(type => type !== 'ident-token')) return false;
+  return true;
 }
 
 function isValidNthPseudo(child, allowOfSelector) {
@@ -827,8 +896,16 @@ function validatePseudoChildren(node, children) {
     }
     if (name === 'state') {
       if (children.length !== 1 || children[0].type !== 'Raw') return false;
-      const decoded = decodeCssIdentifier(String(children[0].value || '').trim());
-      return /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z_][A-Za-z0-9_-]*)$/.test(decoded);
+      const cleaned = stripCssComments(children[0].value);
+      if (!cleaned) return false;
+      let types = [];
+      try {
+        csstree.tokenize(cleaned.value, type => types.push(csstree.tokenNames[type]));
+      } catch {
+        return false;
+      }
+      return types.filter(type => type && type !== 'whitespace-token').join(',') === 'ident-token' &&
+        isValidCssIdentToken(cleaned.value);
     }
   }
   return children.every(child => {

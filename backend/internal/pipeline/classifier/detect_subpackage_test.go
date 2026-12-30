@@ -36,7 +36,7 @@ func TestDetectSubpackageLayouts(t *testing.T) {
 }
 
 func TestDetectSubpackageNameRequiresPathSegment(t *testing.T) {
-	markers := []string{"mysubpackages/pkg/index.js", "foo/subpackages-old/index.js", "subpackagesx/a.js", "pages/subpackages/index.js", "nested/subpackages/pkg/index.html"}
+	markers := []string{"mysubpackages/pkg/index.js", "foo/subpackages-old/index.js", "subpackagesx/a.js", "pages/subpackages/index.js", "nested/subpackages/pkg/index.html", "nested/__APP__backup/index.js", "foo/__APP__x/a.js"}
 	data := []byte{0xBE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xED}
 	for _, marker := range markers {
 		t.Run(marker, func(t *testing.T) {

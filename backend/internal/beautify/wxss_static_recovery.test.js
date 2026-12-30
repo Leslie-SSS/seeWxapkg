@@ -834,6 +834,48 @@ test('reachable function and .call styles survive while dead branches fall back'
       expect: /sibling/,
       reject: /decoy|real/,
     },
+    {
+      name: 'statically-false-loop-is-unreachable',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};while(false){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'catch-after-return-is-unreachable',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};function f(){try{return;}catch(e){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}}f();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'finally-return-makes-following-unreachable',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};function f(){try{return;}finally{}__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}f();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'for-loop-let-binding-does-not-leak',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};var styles=[".",[1],"real{color:blue}"];for(let styles=[".",[1],"decoy{color:red}"];false;){}__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /decoy/,
+    },
+    {
+      name: 'conditional-branch-assignment-not-definite',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};var styles=[".",[1],"real{color:blue}"];if(globalThis.flag){styles=[".",[1],"decoy{color:red}"];}__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /decoy/,
+    },
+    {
+      name: 'if-else-assignment-never-keeps-last-branch',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};if(flag){styles=[".",[1],"a{color:red}"];}else{styles=[".",[1],"b{color:red}"];}__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /\.(?:a|b)\{/,
+    },
+    {
+      name: 'import-only-shell-falls-back-to-sibling',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([[2,"./shared.wxss"]]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /Unresolved static WXSS import/,
+    },
   ];
   for (const testCase of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), `seewx-wxss-${testCase.name}-`));
@@ -966,6 +1008,35 @@ test('static table helper extraction respects shadowing, reassignment, table arg
     'var __COMMON_STYLESHEETS__={};(function(){var arr=[__COMMON_STYLESHEETS__];(function(t){t["./a"]=["x"];}).apply(null,arr);})();'
   );
   assert.deepEqual(appliedTable['./a'], ['x']);
+  const varShadowTable = _internals.extractStaticStylesheetData(
+    'var _C={"./real.wxss":[".",[1],"real{}"]};(function(){var {_C}={_C:{"./decoy.wxss":[".",[1],"decoy{}"]}};_C["./decoy.wxss"]=[".",[1],"decoy{}"];})();'
+  );
+  assert.deepEqual(Object.keys(varShadowTable), ['./real.wxss']);
+  const varUninitTable = _internals.extractStaticStylesheetData(
+    'var _C={"./real.wxss":[".",[1],"real{}"]};(function(){var _C;_C["./decoy.wxss"]=[".",[1],"decoy{}"];})();'
+  );
+  assert.deepEqual(Object.keys(varUninitTable), ['./real.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(
+    '(function(){var fill=function(){var _C={"./real.wxss":[".",[1],"real{}"]};};var fill;fill();})();'
+  )), ['./real.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(
+    '(function(){fill();function fill(){var _C={"./real.wxss":[".",[1],"real{}"]};}var fill=function(){var _C={"./decoy.wxss":[".",[1],"decoy{}"]};};})();'
+  )), ['./real.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(
+    '(function(){ { var fill=function(){var _C={"./real.wxss":[".",[1],"real{}"]};}; } fill(); })();'
+  )), ['./real.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(
+    'var _C={"./real.wxss":[".",[1],"real{}"]};(function(_C){var t=_C;t["./decoy.wxss"]=[".",[1],"decoy{}"];})(function(){});'
+  )), ['./real.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(
+    'var __COMMON_STYLESHEETS__={};var key="./a.wxss";__COMMON_STYLESHEETS__[key]=[".",[1],"a{}"];'
+  )), ['./a.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(
+    'var __COMMON_STYLESHEETS__={};var payload=[".",[1],"a{}"];__COMMON_STYLESHEETS__["./a.wxss"]=payload;'
+  )), ['./a.wxss']);
+  assert.deepEqual(_internals.extractStaticStylesheetData(
+    'var __COMMON_STYLESHEETS__={};function fill(t,k){t[k]=[".",[1],k];}fill(__COMMON_STYLESHEETS__,"./a.wxss");'
+  )['./a.wxss'], ['.', [1], './a.wxss']);
 
   const depth = 24;
   let functions = '';

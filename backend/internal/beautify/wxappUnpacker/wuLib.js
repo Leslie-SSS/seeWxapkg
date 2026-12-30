@@ -276,7 +276,7 @@ function isJavaScriptScriptType(type, language) {
 function extractInlineScripts(code) {
     const scripts = [];
     const tagAt = (index, length, expected) => code.slice(index, index + length).toLowerCase() === expected;
-    const rawTextTags = ['style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript'];
+    const rawTextTags = ['style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'];
     const findTagEnd = open => {
         let cursor = open + 1;
         if (code[cursor] === '/') cursor += 1;
@@ -330,7 +330,16 @@ function extractInlineScripts(code) {
         let probe = code.indexOf('<', start);
         while (probe !== -1) {
             if (code.startsWith('<!--', probe)) {
-                const close = code.indexOf('-->', probe + 4);
+                const after = probe + 4;
+                if (code.startsWith('>', after)) {
+                    probe = code.indexOf('<', after + 1);
+                    continue;
+                }
+                if (code.startsWith('->', after)) {
+                    probe = code.indexOf('<', after + 2);
+                    continue;
+                }
+                const close = code.indexOf('-->', after);
                 if (close === -1) return -1;
                 probe = code.indexOf('<', close + 3);
                 continue;
@@ -378,7 +387,12 @@ function extractInlineScripts(code) {
         const open = code.indexOf('<', position);
         if (open === -1) break;
         if (code.startsWith('<!--', open)) {
-            const close = code.indexOf('-->', open + 4);
+            const after = open + 4;
+            if (code.startsWith('>', after) || code.startsWith('->', after)) {
+                position = (code.startsWith('->', after) ? after + 2 : after + 1);
+                continue;
+            }
+            const close = code.indexOf('-->', after);
             if (close === -1) break;
             position = close + 3;
             continue;
@@ -440,6 +454,8 @@ function extractInlineScripts(code) {
                 const templateEnd = findTemplateEnd(end + 1);
                 if (templateEnd === -1) break;
                 position = templateEnd;
+            } else if (tagName === 'plaintext') {
+                break;
             } else if (rawTextTags.includes(tagName)) {
                 const rawEnd = findRawTextEnd(end + 1, tagName);
                 if (rawEnd === -1) break;
