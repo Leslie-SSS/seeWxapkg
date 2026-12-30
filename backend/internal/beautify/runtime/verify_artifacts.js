@@ -81,16 +81,17 @@ function parseWXSS(file) {
       },
     });
   } catch (error) {
-    // css-tree 3.2.x rejects valid parenthesized @supports conditions such as
-    // `@supports ((display: grid) or (display: flex))` with a recoverable
-    // error even though it builds a complete AST. Accept only that case after
-    // validating every supports condition structurally and proving all parse
-    // errors fall inside supports preludes; all other CSS errors stay strict.
-    if (!hasOnlyValidNestedSupportsConditions(sanitized)) throw error;
+    // css-tree 3.2.x rejects valid parenthesized @supports/@media conditions
+    // such as `@supports ((display: grid) or (display: flex))` or
+    // `@media ((min-width: 1px) or (min-height: 2px))` with a recoverable
+    // error. Accept only those cases after structurally validating every
+    // supports condition and normalized media query, and proving all parse
+    // errors fall inside those at-rule headers; all other CSS stays strict.
+    if (!hasOnlyRecoverableConditionGrouping(sanitized)) throw error;
   }
 }
 
-function hasOnlyValidNestedSupportsConditions(source) {
+function hasOnlyRecoverableConditionGrouping(source) {
   const parseErrors = [];
   let ast;
   try {
@@ -108,27 +109,188 @@ function hasOnlyValidNestedSupportsConditions(source) {
   if (parseErrors.length === 0) return false;
 
   let hasRawNode = false;
-  let supportsValid = true;
-  const supportsHeaders = [];
+  let conditionsValid = true;
+  const conditionHeaders = [];
   csstree.walk(ast, node => {
     if (node.type === 'Raw') {
       hasRawNode = true;
       return;
     }
-    if (node.type !== 'Atrule' || String(node.name).toLowerCase() !== 'supports') return;
-    if (!node.prelude || !node.block || !node.loc || !node.block.loc) {
-      supportsValid = false;
+    if (node.type !== 'Atrule') return;
+    const name = String(node.name).toLowerCase();
+    if (name !== 'supports' && name !== 'media') return;
+    if (!node.block || !node.loc || !node.block.loc) {
+      conditionsValid = false;
       return;
     }
-    supportsHeaders.push([node.loc.start.offset, node.block.loc.start.offset]);
-    const children = node.prelude.children ? Array.from(node.prelude.children) : [];
-    if (children.length !== 1 || !validateSupportsCondition(children[0])) {
-      supportsValid = false;
+    const start = node.loc.start.offset;
+    const end = node.block.loc.start.offset;
+    conditionHeaders.push([start, end]);
+    if (name === 'supports') {
+      if (!node.prelude) {
+        conditionsValid = false;
+        return;
+      }
+      const children = node.prelude.children ? Array.from(node.prelude.children) : [];
+      if (children.length !== 1 || !validateSupportsCondition(children[0])) {
+        conditionsValid = false;
+      }
+      return;
+    }
+    if (!isValidMediaPrelude(source.slice(start, end))) {
+      conditionsValid = false;
     }
   });
-  if (hasRawNode || !supportsValid || supportsHeaders.length === 0) return false;
-  return parseErrors.every(error => typeof error.offset === 'number' &&
-    supportsHeaders.some(([start, end]) => error.offset >= start && error.offset < end));
+  if (hasRawNode || !conditionsValid || conditionHeaders.length === 0) return false;
+  const errorOffsets = [];
+  for (const error of parseErrors) {
+    if (typeof error.offset !== 'number') return false;
+    errorOffsets.push(error.offset);
+  }
+  errorOffsets.sort((left, right) => left - right);
+  conditionHeaders.sort((left, right) => left[0] - right[0]);
+  let headerIndex = 0;
+  for (const offset of errorOffsets) {
+    while (headerIndex < conditionHeaders.length && conditionHeaders[headerIndex][1] <= offset) {
+      headerIndex += 1;
+    }
+    const header = conditionHeaders[headerIndex];
+    if (!header || offset < header[0]) return false;
+  }
+  return true;
+}
+
+function isValidMediaPrelude(header) {
+  const match = String(header).match(/^@media\b/i);
+  if (!match) return false;
+  const normalized = normalizeMediaPrelude(header.slice(match[0].length).trim());
+  if (!normalized) return false;
+  let parsed;
+  try {
+    parsed = csstree.parse('@media ' + normalized + ' { }', {
+      positions: false,
+      parseValue: true,
+      parseRulePrelude: true,
+      onParseError(error) {
+        throw error;
+      },
+    });
+  } catch {
+    return false;
+  }
+  let queries = 0;
+  let valid = true;
+  csstree.walk(parsed, node => {
+    if (node.type !== 'MediaQuery') return;
+    queries += 1;
+    if (node.condition && !validateMediaCondition(node.condition)) valid = false;
+  });
+  return valid && queries > 0;
+}
+
+function normalizeMediaPrelude(text) {
+  const stack = [];
+  const pairs = [];
+  let quote = '';
+  let comment = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index];
+    if (comment) {
+      if (ch === '*' && text[index + 1] === '/') {
+        comment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') {
+        index += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && text[index + 1] === '*') {
+      comment = true;
+      index += 1;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push(index);
+      continue;
+    }
+    if (ch !== ')') continue;
+    const open = stack.pop();
+    if (open === undefined) return null;
+    pairs.push([open, index]);
+  }
+  if (quote || comment || stack.length > 0) return null;
+
+  const skip = new Set();
+  for (const [open, close] of pairs) {
+    let probe = open + 1;
+    while (probe < close && /\s/.test(text[probe])) probe += 1;
+    if (probe >= close) continue;
+    let nestedCondition = text[probe] === '(';
+    if (!nestedCondition && text.slice(probe, probe + 3).toLowerCase() === 'not') {
+      const next = text[probe + 3];
+      nestedCondition = Boolean(next && /[\s(]/.test(next));
+    }
+    if (!nestedCondition) continue;
+    let before = open - 1;
+    while (before >= 0 && /\s/.test(text[before])) before -= 1;
+    let operandPosition = before < 0 || text[before] === '(' || text[before] === ',';
+    if (!operandPosition) {
+      const wordEnd = before;
+      while (before >= 0 && /[A-Za-z-]/.test(text[before])) before -= 1;
+      const word = text.slice(before + 1, wordEnd + 1).toLowerCase();
+      operandPosition = word === 'and' || word === 'or' || word === 'not';
+    }
+    if (!operandPosition) continue;
+    skip.add(open);
+    skip.add(close);
+  }
+  let output = '';
+  for (let index = 0; index < text.length; index += 1) {
+    if (!skip.has(index)) output += text[index];
+  }
+  return output.trim();
+}
+
+function validateMediaCondition(node) {
+  if (!node || node.type !== 'Condition' || node.kind !== 'media') return false;
+  const children = node.children ? Array.from(node.children) : [];
+  if (children.length === 0) return false;
+  let index = 0;
+  if (isSupportsOperator(children[0], 'not')) {
+    if (children.length < 2 || !isMediaOperand(children[1])) return false;
+    index = 2;
+  } else {
+    if (!isMediaOperand(children[0])) return false;
+    index = 1;
+  }
+  while (index < children.length) {
+    const operator = children[index];
+    if (!operator || operator.type !== 'Identifier' || typeof operator.name !== 'string') return false;
+    const name = operator.name.toLowerCase();
+    if (name !== 'and' && name !== 'or') return false;
+    index += 1;
+    if (index >= children.length || !isMediaOperand(children[index])) return false;
+    index += 1;
+  }
+  return true;
+}
+
+function isMediaOperand(node) {
+  if (!node) return false;
+  if (node.type === 'Feature' && node.kind === 'media') return true;
+  if (node.type === 'FeatureRange' && node.kind === 'media') return true;
+  if (node.type === 'Condition' && node.kind === 'media') return validateMediaCondition(node);
+  return false;
 }
 
 function validateSupportsCondition(node) {
@@ -164,7 +326,12 @@ function isSupportsOperator(node, name) {
 function isSupportsOperand(node) {
   if (!node) return false;
   if (node.type === 'SupportsDeclaration') {
-    return Boolean(node.declaration && node.declaration.property && node.declaration.value);
+    const declaration = node.declaration;
+    if (!declaration || !declaration.property || !declaration.value || declaration.value.type !== 'Value') {
+      return false;
+    }
+    const values = declaration.value.children ? Array.from(declaration.value.children) : [];
+    return values.length > 0;
   }
   if (node.type === 'FeatureFunction' && node.kind === 'supports') return true;
   if (node.type === 'Condition' && node.kind === 'supports') return validateSupportsCondition(node);

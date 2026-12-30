@@ -154,22 +154,30 @@ test('valid nested @supports condition grouping parses while malformed condition
       '@supports ((display: grid) and ((display: flex) or (display: inline-grid))) { .a { color: red; } }',
       '@supports (not ((display: grid) or (display: flex))) { .a { color: red; } }',
       '@supports ((selector(a > b)) or (display: flex)) { .a { color: red; } }',
+      '@media ((min-width: 1px) or (min-height: 2px)) { .a { color: red; } }',
+      '@media ((min-width: 1px) and ((max-width: 3px) or (orientation: landscape))) { .a { color: red; } }',
+      '@media not ((min-width: 1px) and (max-width: 3px)) { .a { color: red; } }',
+      '@media screen and ((min-width: 1px) or (max-width: 3px)) { .a { color: red; } }',
     ];
     valid.forEach((css, index) => {
       const file = join(dir, `valid-${index}.wxss`);
       writeFileSync(file, css);
-      assert.doesNotThrow(() => parseWXSS(file), `valid supports case ${index} must parse`);
+      assert.doesNotThrow(() => parseWXSS(file), `valid condition case ${index} must parse`);
     });
     const invalid = [
       '@supports ((display: flex) or ) { .a { color: red; } }',
       '@supports (display: flex { .a { color: red; } }',
       '@supports ((display: flex) or (display: grid) and (display: block)) { .a { color: red; } }',
-      '@media ((min-width: 1px) or (min-height: 2px)) { .a { color: red; } }',
+      '@supports ((display:) or (color: red)) { .a { color: red; } }',
+      '@supports ((display: grid) or (color:)) { .a { color: red; } }',
+      '@media ((min-width: 1px) or ) { .a { color: red; } }',
+      '@media ((min-width: 1px) and ) { .a { color: red; } }',
+      '@media screen and ((min-width: 1px) or ) { .a { color: red; } }',
     ];
     invalid.forEach((css, index) => {
       const file = join(dir, `invalid-${index}.wxss`);
       writeFileSync(file, css);
-      assert.throws(() => parseWXSS(file), undefined, `invalid supports case ${index} must fail`);
+      assert.throws(() => parseWXSS(file), undefined, `invalid condition case ${index} must fail`);
     });
   } finally {
     rmSync(dir, {recursive: true, force: true});

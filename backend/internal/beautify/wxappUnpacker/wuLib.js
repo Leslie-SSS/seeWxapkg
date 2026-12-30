@@ -248,7 +248,7 @@ function parseScriptAttributes(source) {
                 if (index < source.length) index += 1;
             } else {
                 const valueStart = index;
-                while (index < source.length && !/[\s/>]/.test(source[index])) index += 1;
+                while (index < source.length && !/[\s>]/.test(source[index])) index += 1;
                 value = source.slice(valueStart, index);
             }
         }

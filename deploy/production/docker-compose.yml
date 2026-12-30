@@ -76,7 +76,9 @@ services:
     cap_drop:
       - ALL
     pids_limit: 256
-    mem_limit: 4096m
+    # 2 formatter workers * 1024 MiB heap + 2 fallback Node processes * 512 MiB
+    # heap + V8/Go/tmpfs overhead.
+    mem_limit: 5120m
     cpus: 2.0
     stop_grace_period: 2m
     environment:
