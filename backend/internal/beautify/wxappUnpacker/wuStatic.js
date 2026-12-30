@@ -16,6 +16,78 @@ function parseScript(code) {
     });
 }
 
+function sanitizeModernScript(code) {
+    let output = '';
+    let index = 0;
+    while (index < code.length) {
+        const ch = code[index];
+        if (ch === '/' && code[index + 1] === '*') {
+            const end = code.indexOf('*/', index + 2);
+            if (end < 0) return output + code.slice(index);
+            output += code.slice(index, end + 2);
+            index = end + 2;
+            continue;
+        }
+        if (ch === '/' && code[index + 1] === '/') {
+            const end = code.indexOf('\n', index + 2);
+            if (end < 0) return output + code.slice(index);
+            output += code.slice(index, end + 1);
+            index = end + 1;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+            const quote = ch;
+            let cursor = index + 1;
+            while (cursor < code.length) {
+                if (code[cursor] === '\\') {
+                    cursor += 2;
+                    continue;
+                }
+                if (code[cursor] === quote) {
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+            output += code.slice(index, cursor);
+            index = cursor;
+            continue;
+        }
+        if (ch === '?' && code[index + 1] === '.') {
+            const next = code[index + 2];
+            if (next === '[' || next === '(') {
+                output += next;
+                index += 3;
+            } else {
+                output += '.';
+                index += 2;
+            }
+            continue;
+        }
+        if (ch === '?' && code[index + 1] === '?') {
+            if (code[index + 2] === '=') {
+                output += '=';
+                index += 3;
+            } else {
+                output += '||';
+                index += 2;
+            }
+            continue;
+        }
+        if (
+            (ch === '|' && code[index + 1] === '|' && code[index + 2] === '=') ||
+            (ch === '&' && code[index + 1] === '&' && code[index + 2] === '=')
+        ) {
+            output += '=';
+            index += 3;
+            continue;
+        }
+        output += ch;
+        index += 1;
+    }
+    return output;
+}
+
 function combineParseableScripts(scripts) {
     if (!Array.isArray(scripts)) return '';
     const parseable = [];
@@ -24,6 +96,15 @@ function combineParseableScripts(scripts) {
         try {
             parseScript(script);
             parseable.push(script);
+            continue;
+        } catch (error) {
+            // Fall through to a compatibility rewrite of modern-only syntax.
+        }
+        const sanitized = sanitizeModernScript(script);
+        if (sanitized === script) continue;
+        try {
+            parseScript(sanitized);
+            parseable.push(sanitized);
         } catch (error) {
             // Browsers execute script blocks independently; one unsupported
             // syntax block must not hide later parseable renderer scripts.

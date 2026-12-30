@@ -641,6 +641,49 @@ test('reachable function and .call styles survive while dead branches fall back'
       expect: /page-c/,
       reject: /sibling/,
     },
+    {
+      name: 'repeated-helper-invocation',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};function apply(styles){__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);}apply([]);apply([".",[1],"page-c{color:blue}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /page-c/,
+      reject: /sibling/,
+    },
+    {
+      name: 'dead-function-declaration',
+      frame: '<html><head><script>window.__wcc_version__=4;if(false){function decoy(){var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}}decoy();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'nested-function-shadowing',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};function apply(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{color:blue}"]);}function outer(){function apply(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}}outer();apply();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /decoy|sibling/,
+    },
+    {
+      name: 'unknown-style-argument',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};function getRuntimeStyles(){return [".",[1],"real{color:blue}"];}var styles=getRuntimeStyles();var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /Unresolved static WXSS import|real/,
+      forbidDiagnostic: 'fallback.wxss.unresolved_import',
+    },
+    {
+      name: 'default-parameter-with-unknown-argument',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};function getRuntimeStyles(){return [".",[1],"real{color:blue}"];}function apply(styles=[".",[1],"default{color:red}"]){var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);}apply(getRuntimeStyles());</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /default/,
+    },
+    {
+      name: 'block-let-shadowing',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var styles=[".",[1],"real{color:blue}"];{let styles=[".",[1],"decoy{color:red}"];}var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /decoy/,
+    },
+    {
+      name: 'outer-variable-assignment',
+      frame: '<html><head><script>window.__wcc_version__=4;var styles;function init(){styles=[".",[1],"page-c{color:blue}"];}init();var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /page-c/,
+      reject: /sibling/,
+    },
   ];
   for (const testCase of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), `seewx-wxss-${testCase.name}-`));
@@ -662,6 +705,9 @@ test('reachable function and .call styles survive while dead branches fall back'
       await runWxss(directory);
       const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
       assert.equal(added.includes('fallback.wxss.data_parse_failed'), false, testCase.name);
+      if (testCase.forbidDiagnostic) {
+        assert.equal(added.includes(testCase.forbidDiagnostic), false, testCase.name);
+      }
       const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
       assert.match(css, testCase.expect, testCase.name);
       assert.doesNotMatch(css, testCase.reject, testCase.name);
@@ -669,6 +715,26 @@ test('reachable function and .call styles survive while dead branches fall back'
       console.log = originalLog;
       fs.rmSync(directory, { recursive: true, force: true });
     }
+  }
+});
+
+test('repeated helper invocations recover multiple page styles', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-multi-page-invoke-'));
+  fs.mkdirSync(path.join(directory, 'pages', 'a'), { recursive: true });
+  fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};function assign(name,data){__wxAppCode__[name]=setCssToHead(data);}assign("pages/a/index.wxss",[".",[1],"page-a{color:red}"]);assign("pages/c/index.wxss",[".",[1],"page-c{color:blue}"]);</script></head></html>'
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    assert.match(fs.readFileSync(path.join(directory, 'pages', 'a', 'index.wxss'), 'utf8'), /page-a/);
+    assert.match(fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8'), /page-c/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
@@ -681,6 +747,34 @@ test('modern-syntax HTML script does not hide later WXSS scripts', async () => {
       '<html><head><script>window.__wcc_version__=4; const x = window?.x;</script>',
       '<script>var _C={};var setCssToHead=function(f,a,b){return f;};var __wxAppCode__={};',
       '__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"page-c{color:blue}"]);</script></head></html>',
+    ].join('')
+  );
+  const before = diagnostics.snapshot().diagnostics.length;
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+    assert.equal(added.includes('fallback.wxss.data_parse_failed'), false);
+    const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+    assert.match(css, /page-c\s*\{/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('modern syntax and WXSS data in the same script recover styles', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-same-script-'));
+  fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    [
+      '<html><head><script>',
+      'window.__wcc_version__=4; const x = window?.x; var _C={};',
+      'var setCssToHead=function(f,a,b){return f;};var __wxAppCode__={};',
+      '__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"page-c{color:blue}"]);',
+      '</script></head></html>',
     ].join('')
   );
   const before = diagnostics.snapshot().diagnostics.length;

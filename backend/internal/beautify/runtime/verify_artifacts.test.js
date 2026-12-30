@@ -228,6 +228,10 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@supports (((foo) or (bar))) { .a { color: red; } }',
       '@media foo(color) { .a { color: red; } }',
       '@media screen and foo(color) { .a { color: red; } }',
+      '@media foo(var(--x)) { .a { color: red; } }',
+      '@media (unknown syntax) { .a { color: red; } }',
+      '@media ((foo 1px) or (bar)) { .a { color: red; } }',
+      '@media ((foo var(--x)) or (color)) { .a { color: red; } }',
       String.raw`@media screen\( and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@media screen\,and and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@\6d edia ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
@@ -277,6 +281,16 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@media (color)and(hover) { }',
       '@media screen and(min-width: 1px) { }',
       '@media (color) and(hover) { }',
+      '@supports (and) { }',
+      '@supports ((and)) { }',
+      '@supports (((or))) { }',
+      '@supports ((not)) and (display: grid) { }',
+      '@media foo(;) { }',
+      '@media foo(!important) { }',
+      '@media foo(}) { }',
+      '@media foo(;) and (color) { }',
+      '@media ( /* comment */ ) { }',
+      '@supports ( /* comment */ ) and (display: grid) { }',
     ];
     invalid.forEach((css, index) => {
       const file = join(dir, `invalid-${index}.wxss`);

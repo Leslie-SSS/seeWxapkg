@@ -369,6 +369,7 @@ function mediaOperandClose(text, index, end, pairs) {
   if (!isMediaFunctionToken(text, word, end)) return -1;
   const close = pairs.get(word.end);
   if (close === undefined || close >= end) return -1;
+  if (!isValidSupportsPrelude('@supports ' + text.slice(index, close + 1))) return -1;
   return close;
 }
 
@@ -404,7 +405,8 @@ function validateMediaGroup(text, open, close, pairs) {
   if (mediaGroupStartsCondition(text, open, close)) {
     return validateMediaConditionRange(text, open + 1, close, pairs, false);
   }
-  return validateMediaFeatureGroup(text, open, close);
+  if (validateMediaFeatureGroup(text, open, close)) return true;
+  return isValidSupportsPrelude('@supports (' + text.slice(open + 1, close) + ')');
 }
 
 function validateMediaConditionRange(text, start, end, pairs, disallowOr) {
@@ -635,12 +637,12 @@ function isValidGeneralToken(node) {
   if (node.type === 'Condition' && node.kind === 'supports') {
     const children = node.children ? Array.from(node.children) : [];
     if (children.length === 0 || !children.every(isValidGeneralToken)) return false;
-    return children.length === 1 || !containsSupportsOperator(children);
+    return !containsSupportsOperator(children);
   }
   if (node.type === 'GeneralEnclosed' && node.kind === 'supports') {
     return isValidGeneralEnclosed(node);
   }
-  if (node.type === 'Parentheses' || node.type === 'Brackets') {
+  if (node.type === 'Parentheses' || node.type === 'Brackets' || node.type === 'Function') {
     const children = node.children ? Array.from(node.children) : [];
     return children.every(isValidGeneralToken);
   }
@@ -651,6 +653,7 @@ function isValidGeneralEnclosed(node) {
   if (!node || node.type !== 'GeneralEnclosed' || node.kind !== 'supports') return false;
   const children = node.children ? Array.from(node.children) : [];
   const name = node.function ? normalizeCssIdentifier(node.function) : '';
+  if (!name) return children.length > 0 && children.every(isValidGeneralToken);
   if (name === 'font-tech' || name === 'font-format') {
     if (children.length === 0 || children.length % 2 === 0) return false;
     for (let index = 0; index < children.length; index += 1) {
@@ -688,7 +691,7 @@ function isSupportsOperand(node) {
     if (validateSupportsCondition(node)) return true;
     const children = node.children ? Array.from(node.children) : [];
     if (children.length === 0 || !children.every(isValidGeneralToken)) return false;
-    return children.length === 1 || !containsSupportsOperator(children);
+    return !containsSupportsOperator(children);
   }
   return false;
 }

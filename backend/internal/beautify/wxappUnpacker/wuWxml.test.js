@@ -553,6 +553,27 @@ test('modern-syntax HTML script does not hide later WXML scripts', async () => {
     }
 });
 
+test('modern syntax and WXML registries in the same script still recover WXML', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-same-script-'));
+    try {
+        const frame = path.join(dir, 'page-frame.html');
+        fs.writeFileSync(
+            frame,
+            `<!DOCTYPE html><html><head><script>window.__wcc_version__=4; const x = window?.x; ${recoverableWxmlScript()}</script></head><body></body></html>`
+        );
+        const before = diagnostics.snapshot().diagnostics.length;
+        const result = await runDoFrame(frame);
+        assert.equal(result.empty, undefined);
+        const output = fs.readFileSync(path.join(dir, 'pages/index/index.wxml'), 'utf8');
+        assert.match(output, /<view class="card">/);
+        const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+        assert.equal(added.includes('fallback.wxml.registry_parse_failed'), false);
+        assert.equal(added.includes('fallback.wxml.no_static_entries'), false);
+    } finally {
+        fs.rmSync(dir, {recursive: true, force: true});
+    }
+});
+
 test('WXML dispatch falls back from an empty HTML frame to a sibling renderer bundle', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-html-sibling-'));
     const originalLog = console.log;

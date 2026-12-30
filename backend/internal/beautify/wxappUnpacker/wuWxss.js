@@ -469,204 +469,287 @@ function extractStaticStylesheetData(code) {
 
 function scanStaticStyleCalls(code, options = {}) {
     const program = options.program || parseScript(code);
-    const rootScope = Object.create(null);
-    for (const key of Object.keys(options.initialEnv || {})) rootScope[key] = options.initialEnv[key];
+    const rootScope = { parent: null, vars: Object.create(null), functions: new Map() };
+    for (const key of Object.keys(options.initialEnv || {})) rootScope.vars[key] = options.initialEnv[key];
     const defaultCssFile = options.defaultCssFile || '';
     const resolveCssFile = options.resolveCssFile || (entry => entry);
     const onCall = options.onCall || null;
     const onInvalidEntry = options.onInvalidEntry || null;
     const warnDynamic = Boolean(options.warnDynamic);
-    const namedFunctions = new Map();
-    const scannedFunctions = new Set();
-    const handledCalls = new Set();
+    const UNKNOWN = Symbol('unknown-wxss-value');
+    const activeFunctions = new Set();
     let found = false;
 
     const hasStylePayload = data => {
         if (Array.isArray(data)) return data.length > 0;
         return Boolean(data && typeof data === 'object' && Object.keys(data).length > 0);
     };
-    const copyScope = parent => {
-        const scope = Object.create(null);
-        for (const key of Object.keys(parent)) scope[key] = parent[key];
-        return scope;
+    const createScope = parent => ({ parent, vars: Object.create(null), functions: new Map() });
+    const scopeEnv = scope => {
+        const resolved = new Map();
+        const chain = [];
+        for (let current = scope; current; current = current.parent) chain.push(current);
+        for (let index = chain.length - 1; index >= 0; index -= 1) {
+            const vars = chain[index].vars;
+            for (const key of Object.keys(vars)) resolved.set(key, vars[key]);
+        }
+        const env = Object.create(null);
+        for (const [key, value] of resolved) {
+            if (value === UNKNOWN) {
+                Object.defineProperty(env, key, {
+                    enumerable: true,
+                    get() {
+                        throw new Error(`Unknown dynamic value: ${key}`);
+                    },
+                });
+            } else {
+                env[key] = value;
+            }
+        }
+        return env;
     };
-    const hoistDeclarations = (node, scope) => {
+    const tryEvaluate = (node, scope) => {
+        try {
+            return { known: true, value: staticEvaluate(node, scopeEnv(scope)) };
+        } catch (error) {
+            return { known: false };
+        }
+    };
+    const lookupFunction = (scope, name) => {
+        for (let current = scope; current; current = current.parent) {
+            if (current.functions.has(name)) return current.functions.get(name);
+        }
+        return null;
+    };
+    const setAssignedValue = (scope, name, value) => {
+        for (let current = scope; current; current = current.parent) {
+            if (Object.prototype.hasOwnProperty.call(current.vars, name)) {
+                current.vars[name] = value;
+                return;
+            }
+        }
+        rootScope.vars[name] = value;
+    };
+    const hoistVariables = (node, varScope) => {
         if (!node || typeof node !== 'object') return;
         if (Array.isArray(node)) {
-            for (const item of node) hoistDeclarations(item, scope);
+            for (const item of node) hoistVariables(item, varScope);
             return;
         }
-        if (node.type === 'FunctionDeclaration') {
-            if (node.id && node.id.name) namedFunctions.set(node.id.name, node);
-            return;
-        }
-        if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return;
-        if (node.type === 'VariableDeclaration') {
+        if (
+            node.type === 'FunctionDeclaration' ||
+            node.type === 'FunctionExpression' ||
+            node.type === 'ArrowFunctionExpression'
+        ) return;
+        if (node.type === 'VariableDeclaration' && (node.kind === 'var' || !node.kind)) {
             for (const declaration of node.declarations) {
                 if (
                     declaration.id && declaration.id.type === 'Identifier' &&
-                    !Object.prototype.hasOwnProperty.call(scope, declaration.id.name)
-                ) scope[declaration.id.name] = undefined;
+                    !Object.prototype.hasOwnProperty.call(varScope.vars, declaration.id.name)
+                ) varScope.vars[declaration.id.name] = undefined;
             }
         }
         for (const key of Object.keys(node)) {
             if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
             const value = node[key];
-            if (value && typeof value === 'object') hoistDeclarations(value, scope);
+            if (value && typeof value === 'object') hoistVariables(value, varScope);
+        }
+    };
+    const prepareStatements = (statements, scope) => {
+        if (!Array.isArray(statements)) return;
+        for (const statement of statements) {
+            if (!statement) continue;
+            if (
+                statement.type === 'FunctionDeclaration' &&
+                statement.id && statement.id.name
+            ) {
+                scope.functions.set(statement.id.name, { fn: statement, scope });
+                continue;
+            }
+            if (
+                statement.type === 'VariableDeclaration' &&
+                statement.kind && statement.kind !== 'var'
+            ) {
+                for (const declaration of statement.declarations) {
+                    if (
+                        declaration.id && declaration.id.type === 'Identifier' &&
+                        !Object.prototype.hasOwnProperty.call(scope.vars, declaration.id.name)
+                    ) scope.vars[declaration.id.name] = UNKNOWN;
+                }
+            }
         }
     };
     const evaluateArguments = (args, scope) => {
         if (!Array.isArray(args)) return [];
         return args.map(arg => {
             if (!arg || arg.type === 'SpreadElement') return {known: false};
-            try {
-                return {known: true, value: staticEvaluate(arg, scope)};
-            } catch (error) {
-                return {known: false};
-            }
+            return tryEvaluate(arg, scope);
         });
     };
     const bindParameters = (fn, argEntries, scope) => {
         const params = Array.isArray(fn.params) ? fn.params : [];
+        const unknownAll = Boolean(argEntries && argEntries.unknownAll);
+        const entries = Array.isArray(argEntries) ? argEntries : [];
         for (let index = 0; index < params.length; index += 1) {
             const param = params[index];
-            const entry = argEntries[index];
+            const provided = index < entries.length;
+            const entry = provided ? entries[index] : null;
+            const known = !unknownAll && (!provided || Boolean(entry && entry.known));
+            const value = unknownAll ? UNKNOWN : (provided ? (known ? entry.value : UNKNOWN) : undefined);
             if (param.type === 'Identifier') {
-                scope[param.name] = entry && entry.known ? entry.value : undefined;
+                scope.vars[param.name] = value;
                 continue;
             }
             if (param.type === 'AssignmentPattern' && param.left && param.left.type === 'Identifier') {
-                let value = entry && entry.known ? entry.value : undefined;
-                if (value === undefined) {
-                    try {
-                        value = staticEvaluate(param.right, scope);
-                    } catch (error) {
-                        value = undefined;
-                    }
+                let assigned = value;
+                if (assigned === undefined) {
+                    const defaultValue = tryEvaluate(param.right, scope);
+                    assigned = defaultValue.known ? defaultValue.value : UNKNOWN;
                 }
-                scope[param.left.name] = value;
+                scope.vars[param.left.name] = assigned;
                 continue;
             }
             if (param.type === 'RestElement' && param.argument && param.argument.type === 'Identifier') {
-                const rest = [];
-                for (let restIndex = index; restIndex < argEntries.length; restIndex += 1) {
-                    const restEntry = argEntries[restIndex];
-                    rest.push(restEntry && restEntry.known ? restEntry.value : undefined);
+                if (unknownAll) {
+                    scope.vars[param.argument.name] = UNKNOWN;
+                } else {
+                    const rest = [];
+                    let hasUnknown = false;
+                    for (let restIndex = index; restIndex < entries.length; restIndex += 1) {
+                        const restEntry = entries[restIndex];
+                        if (restEntry && restEntry.known) rest.push(restEntry.value);
+                        else hasUnknown = true;
+                    }
+                    scope.vars[param.argument.name] = hasUnknown ? UNKNOWN : rest;
                 }
-                scope[param.argument.name] = rest;
             }
         }
     };
     const recordCall = (node, scope, cssFile) => {
         if (!node.arguments || node.arguments.length === 0) return;
-        const key = node.range ? `${node.range[0]}:${node.range[1]}` : node;
-        if (handledCalls.has(key)) return;
-        handledCalls.add(key);
-        try {
-            const data = staticEvaluate(node.arguments[0], scope);
-            if (hasStylePayload(data)) found = true;
-            if (onCall) onCall(cssFile, data);
-        } catch (error) {
-            if (warnDynamic) console.warn('Skipping dynamic setCssToHead call:', error.message);
-        }
-    };
-    const scanFunction = (fn, parentScope, argEntries, cssFile) => {
-        if (!fn || !fn.body || scannedFunctions.has(fn)) return;
-        scannedFunctions.add(fn);
-        const scope = copyScope(parentScope);
-        bindParameters(fn, argEntries || [], scope);
-        hoistDeclarations(fn.body, scope);
-        if (fn.body.type === 'BlockStatement') {
-            for (const statement of fn.body.body) scan(statement, scope, cssFile);
-        } else {
-            scan(fn.body, scope, cssFile);
-        }
-    };
-    const scanCall = (node, scope, cssFile) => {
-        const callee = node.callee;
-        const args = Array.isArray(node.arguments) ? node.arguments : [];
-        if (
-            callee && callee.type === 'Identifier' &&
-            callee.name === 'setCssToHead'
-        ) {
-            recordCall(node, scope, cssFile);
-            for (const arg of args) scan(arg, scope, cssFile);
+        const result = tryEvaluate(node.arguments[0], scope);
+        if (!result.known) {
+            if (warnDynamic) console.warn('Skipping dynamic setCssToHead call:', 'Unknown dynamic stylesheet payload');
             return;
         }
-        let directFunction = null;
+        if (hasStylePayload(result.value)) found = true;
+        if (onCall) {
+            try {
+                onCall(cssFile, result.value);
+            } catch (error) {
+                if (warnDynamic) console.warn('Skipping dynamic setCssToHead call:', error.message);
+            }
+        }
+    };
+    const scanFunction = (record, argEntries, cssFile) => {
+        if (!record || !record.fn || !record.fn.body || activeFunctions.has(record.fn)) return;
+        const fn = record.fn;
+        activeFunctions.add(fn);
+        try {
+            const fnScope = createScope(record.scope);
+            hoistVariables(fn.body, fnScope);
+            bindParameters(fn, argEntries || [], fnScope);
+            if (fn.body.type === 'BlockStatement') {
+                prepareStatements(fn.body.body, fnScope);
+                for (const statement of fn.body.body) scan(statement, fnScope, fnScope, cssFile);
+            } else {
+                scan(fn.body, fnScope, fnScope, cssFile);
+            }
+        } finally {
+            activeFunctions.delete(fn);
+        }
+    };
+    const scanCall = (node, scope, varScope, cssFile) => {
+        const callee = node.callee;
+        const args = Array.isArray(node.arguments) ? node.arguments : [];
+        if (callee && callee.type === 'Identifier' && callee.name === 'setCssToHead') {
+            recordCall(node, scope, cssFile);
+            for (const arg of args) scan(arg, scope, varScope, cssFile);
+            return;
+        }
+        let record = null;
         let memberArgEntries = null;
-        let namedTarget = null;
         if (callee && (callee.type === 'FunctionExpression' || callee.type === 'ArrowFunctionExpression')) {
-            directFunction = callee;
-        } else if (callee && callee.type === 'Identifier' && namedFunctions.has(callee.name)) {
-            namedTarget = namedFunctions.get(callee.name);
+            record = { fn: callee, scope };
+        } else if (callee && callee.type === 'Identifier') {
+            record = lookupFunction(scope, callee.name);
         } else if (
             callee && callee.type === 'MemberExpression' &&
             callee.property && callee.property.type === 'Identifier' &&
             (callee.property.name === 'call' || callee.property.name === 'apply')
         ) {
             if (callee.object && (callee.object.type === 'FunctionExpression' || callee.object.type === 'ArrowFunctionExpression')) {
-                directFunction = callee.object;
-            } else if (callee.object && callee.object.type === 'Identifier' && namedFunctions.has(callee.object.name)) {
-                namedTarget = namedFunctions.get(callee.object.name);
+                record = { fn: callee.object, scope };
+            } else if (callee.object && callee.object.type === 'Identifier') {
+                record = lookupFunction(scope, callee.object.name);
             }
             if (callee.property.name === 'call') {
                 memberArgEntries = evaluateArguments(args.slice(1), scope);
             } else {
                 const applied = args.length > 1 ? evaluateArguments([args[1]], scope)[0] : {known: false};
-                memberArgEntries = [];
                 if (applied.known && Array.isArray(applied.value)) {
-                    memberArgEntries = applied.value.map(value => ({known: true, value}));
+                    memberArgEntries = applied.value.map(entry => ({known: true, value: entry}));
+                } else {
+                    memberArgEntries = [];
+                    memberArgEntries.unknownAll = true;
                 }
             }
         }
-        if (directFunction || namedTarget) {
+        if (record) {
             const argEntries = memberArgEntries || evaluateArguments(args, scope);
-            scanFunction(directFunction || namedTarget, scope, argEntries, cssFile);
+            scanFunction(record, argEntries, cssFile);
         }
-        scan(callee, scope, cssFile);
-        for (const arg of args) scan(arg, scope, cssFile);
+        scan(callee, scope, varScope, cssFile);
+        for (const arg of args) scan(arg, scope, varScope, cssFile);
     };
-    const scan = (node, scope, cssFile) => {
-        if (!node || typeof node !== 'object') return;
-        if (Array.isArray(node)) {
-            for (const item of node) scan(item, scope, cssFile);
-            return;
-        }
-        if (node.type === 'FunctionDeclaration') {
-            if (node.id && node.id.name) namedFunctions.set(node.id.name, node);
-            return;
-        }
-        if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return;
-        if (node.type === 'VariableDeclarator') {
-            if (node.id && node.id.type === 'Identifier') {
-                if (!node.init) {
-                    if (!Object.prototype.hasOwnProperty.call(scope, node.id.name)) scope[node.id.name] = undefined;
-                    return;
+    const scanDeclaration = (declaration, scope, targetScope, varScope, cssFile) => {
+        const id = declaration.id;
+        const init = declaration.init;
+        if (id && id.type === 'Identifier') {
+            if (!init) {
+                if (!Object.prototype.hasOwnProperty.call(targetScope.vars, id.name)) {
+                    targetScope.vars[id.name] = undefined;
                 }
-                if (node.init.type === 'FunctionExpression' || node.init.type === 'ArrowFunctionExpression') {
-                    namedFunctions.set(node.id.name, node.init);
-                    return;
-                }
-                try {
-                    scope[node.id.name] = staticEvaluate(node.init, scope);
-                } catch (error) {
-                    scope[node.id.name] = undefined;
-                }
-                scan(node.init, scope, cssFile);
                 return;
             }
-            scan(node.init, scope, cssFile);
+            if (init.type === 'FunctionExpression' || init.type === 'ArrowFunctionExpression') {
+                targetScope.functions.set(id.name, { fn: init, scope });
+                targetScope.vars[id.name] = UNKNOWN;
+                return;
+            }
+            const result = tryEvaluate(init, scope);
+            targetScope.vars[id.name] = result.known ? result.value : UNKNOWN;
+            scan(init, scope, varScope, cssFile);
+            return;
+        }
+        if (init) scan(init, scope, varScope, cssFile);
+    };
+    function scan(node, scope, varScope, cssFile) {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+            for (const item of node) scan(item, scope, varScope, cssFile);
+            return;
+        }
+        if (node.type === 'FunctionDeclaration') return;
+        if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return;
+        if (node.type === 'BlockStatement') {
+            const blockScope = createScope(scope);
+            prepareStatements(node.body, blockScope);
+            for (const statement of node.body) scan(statement, blockScope, varScope, cssFile);
+            return;
+        }
+        if (node.type === 'VariableDeclaration') {
+            const targetScope = node.kind === 'let' || node.kind === 'const' ? scope : varScope;
+            for (const declaration of node.declarations) {
+                scanDeclaration(declaration, scope, targetScope, varScope, cssFile);
+            }
             return;
         }
         if (node.type === 'AssignmentExpression') {
             if (node.operator === '=' && node.left && node.left.type === 'Identifier') {
-                try {
-                    scope[node.left.name] = staticEvaluate(node.right, scope);
-                } catch (error) {
-                    scope[node.left.name] = undefined;
-                }
-                scan(node.right, scope, cssFile);
+                const result = tryEvaluate(node.right, scope);
+                setAssignedValue(scope, node.left.name, result.known ? result.value : UNKNOWN);
+                scan(node.right, scope, varScope, cssFile);
                 return;
             }
             if (
@@ -677,75 +760,69 @@ function scanStaticStyleCalls(code, options = {}) {
             ) {
                 let entry = null;
                 try {
-                    entry = propertyName(node.left, scope);
+                    entry = propertyName(node.left, scopeEnv(scope));
                 } catch (error) {
                     if (onInvalidEntry) onInvalidEntry(error);
                 }
                 if (typeof entry === 'string' && entry.endsWith('.wxss')) {
                     const safeEntry = resolveCssFile(entry);
-                    if (safeEntry) scan(node.right, scope, safeEntry);
+                    if (safeEntry) scan(node.right, scope, varScope, safeEntry);
                     return;
                 }
             }
-            scan(node.left, scope, cssFile);
-            scan(node.right, scope, cssFile);
+            scan(node.left, scope, varScope, cssFile);
+            scan(node.right, scope, varScope, cssFile);
             return;
         }
         if (node.type === 'IfStatement') {
-            const condition = evaluateKnownCondition(node.test, scope);
+            const condition = evaluateKnownCondition(node.test, scopeEnv(scope));
             if (condition.known) {
-                if (condition.value) scan(node.consequent, scope, cssFile);
-                else if (node.alternate) scan(node.alternate, scope, cssFile);
+                if (condition.value) scan(node.consequent, scope, varScope, cssFile);
+                else if (node.alternate) scan(node.alternate, scope, varScope, cssFile);
                 return;
             }
-            scan(node.test, scope, cssFile);
-            scan(node.consequent, scope, cssFile);
-            scan(node.alternate, scope, cssFile);
+            scan(node.test, scope, varScope, cssFile);
+            scan(node.consequent, scope, varScope, cssFile);
+            scan(node.alternate, scope, varScope, cssFile);
             return;
         }
         if (node.type === 'ConditionalExpression') {
-            const condition = evaluateKnownCondition(node.test, scope);
+            const condition = evaluateKnownCondition(node.test, scopeEnv(scope));
             if (condition.known) {
-                scan(condition.value ? node.consequent : node.alternate, scope, cssFile);
+                scan(condition.value ? node.consequent : node.alternate, scope, varScope, cssFile);
                 return;
             }
-            scan(node.test, scope, cssFile);
-            scan(node.consequent, scope, cssFile);
-            scan(node.alternate, scope, cssFile);
+            scan(node.test, scope, varScope, cssFile);
+            scan(node.consequent, scope, varScope, cssFile);
+            scan(node.alternate, scope, varScope, cssFile);
             return;
         }
         if (node.type === 'LogicalExpression') {
-            let known = false;
-            let leftValue;
-            try {
-                leftValue = staticEvaluate(node.left, scope);
-                known = true;
-            } catch (error) {
-                // Unknown left operand: conservatively scan both sides.
-            }
-            scan(node.left, scope, cssFile);
-            if (!known) {
-                scan(node.right, scope, cssFile);
+            const leftResult = tryEvaluate(node.left, scope);
+            scan(node.left, scope, varScope, cssFile);
+            if (!leftResult.known) {
+                scan(node.right, scope, varScope, cssFile);
                 return;
             }
-            if (node.operator === '&&' && !leftValue) return;
-            if (node.operator === '||' && leftValue) return;
-            if (node.operator === '??' && leftValue !== null && leftValue !== undefined) return;
-            scan(node.right, scope, cssFile);
+            if (node.operator === '&&' && !leftResult.value) return;
+            if (node.operator === '||' && leftResult.value) return;
+            if (node.operator === '??' && leftResult.value !== null && leftResult.value !== undefined) return;
+            scan(node.right, scope, varScope, cssFile);
             return;
         }
         if (node.type === 'CallExpression') {
-            scanCall(node, scope, cssFile);
+            scanCall(node, scope, varScope, cssFile);
             return;
         }
         for (const key of Object.keys(node)) {
             if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
             const value = node[key];
-            if (value && typeof value === 'object') scan(value, scope, cssFile);
+            if (value && typeof value === 'object') scan(value, scope, varScope, cssFile);
         }
-    };
-    hoistDeclarations(program, rootScope);
-    for (const statement of program.body) scan(statement, rootScope, defaultCssFile);
+    }
+    hoistVariables(program, rootScope);
+    prepareStatements(program.body, rootScope);
+    for (const statement of program.body) scan(statement, rootScope, rootScope, defaultCssFile);
     return found;
 }
 
