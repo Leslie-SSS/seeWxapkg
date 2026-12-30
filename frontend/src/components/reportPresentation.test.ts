@@ -123,4 +123,26 @@ describe('reportPresentation', () => {
       '可能是合法'
     )
   })
+
+  it('explains missing main packages and unsupported WXML template formats', () => {
+    const groups = getDiagnosticGroups([
+      {
+        code: 'recover.fallback.subpackage_requires_main',
+        severity: 'warn',
+        message: 'raw message',
+      },
+      {
+        code: 'fallback.wxml.no_static_entries',
+        severity: 'warn',
+        message: 'raw message',
+      },
+    ])
+
+    expect(groups.find((group) => group.key === 'main-package-required')).toMatchObject({
+      label: '需要与主包一并恢复',
+    })
+    expect(groups.find((group) => group.key === 'fallback-structure')).toMatchObject({
+      label: '页面结构未能静态还原',
+    })
+  })
 })

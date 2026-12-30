@@ -28,9 +28,9 @@ services:
       # Formatting runs only in the worker container.
       BEAUTIFY_ENABLED: "false"
       DEOBFUSCATE_ENABLED: "false"
-      BEAUTIFY_TIMEOUT: 30
+      BEAUTIFY_TIMEOUT: 45
       BEAUTIFY_MAX_FILE_SIZE: 8388608
-      BEAUTIFY_WORKER_MEMORY_MB: 384
+      BEAUTIFY_WORKER_MEMORY_MB: 1024
       BEAUTIFY_WORKERS: 2
       BEAUTIFY_FAILURE_LIMIT: 5
       NATIVE_RECOVER_ENABLED: "true"
@@ -76,7 +76,7 @@ services:
     cap_drop:
       - ALL
     pids_limit: 256
-    mem_limit: 1536m
+    mem_limit: 3072m
     cpus: 2.0
     stop_grace_period: 2m
     environment:
@@ -87,9 +87,9 @@ services:
       MAX_CONCURRENT_TASKS: 2
       BEAUTIFY_ENABLED: "true"
       DEOBFUSCATE_ENABLED: "false"
-      BEAUTIFY_TIMEOUT: 30
+      BEAUTIFY_TIMEOUT: 45
       BEAUTIFY_MAX_FILE_SIZE: 8388608
-      BEAUTIFY_WORKER_MEMORY_MB: 384
+      BEAUTIFY_WORKER_MEMORY_MB: 1024
       BEAUTIFY_WORKERS: 2
       BEAUTIFY_FAILURE_LIMIT: 5
       NATIVE_RECOVER_ENABLED: "true"

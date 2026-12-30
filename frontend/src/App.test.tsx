@@ -205,6 +205,17 @@ describe('App connection recovery notice', () => {
     })
     rerender(<App />)
     expect(screen.getByText('AppID 与加密包不匹配，或加密包已损坏，请确认 AppID 或重新导出文件。')).toBeInTheDocument()
+
+    mockUseUpload.mockReturnValue({
+      ...idleState,
+      stage: 'failed',
+      status: 'failed',
+      error: 'AppID 格式错误，应为 wx 开头加 16 位十六进制字符',
+    })
+    rerender(<App />)
+    expect(
+      screen.getByText('AppID 格式不正确，应为 wx 开头加 16 位十六进制字符（共 18 位）。')
+    ).toBeInTheDocument()
   })
 
   it('detects the V1MMWX header of encrypted packages before upload', async () => {

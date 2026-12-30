@@ -9,7 +9,7 @@ const DEFAULT_DEOBFUSCATE_ENABLED = process.env.DEOBFUSCATE_ENABLED === 'true';
 const DEFAULT_JOB_TIMEOUT_MS = parsePositiveInteger(process.env.BEAUTIFY_JOB_TIMEOUT_MS, 4000);
 const DEFAULT_QUEUE_SIZE = parsePositiveInteger(process.env.BEAUTIFY_QUEUE_SIZE, 32);
 const DEFAULT_WORKER_COUNT = parsePositiveInteger(process.env.BEAUTIFY_WORKERS, 2);
-const DEFAULT_WORKER_MEMORY_MB = parsePositiveInteger(process.env.BEAUTIFY_WORKER_MEMORY_MB, 384);
+const DEFAULT_WORKER_MEMORY_MB = parsePositiveInteger(process.env.BEAUTIFY_WORKER_MEMORY_MB, 1024);
 
 function parsePositiveInteger(value, fallback) {
   const parsed = Number.parseInt(value || '', 10);

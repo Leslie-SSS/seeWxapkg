@@ -60,7 +60,7 @@ type Config struct {
 }
 
 const (
-	defaultWorkerMemoryMB = 384
+	defaultWorkerMemoryMB = 1024
 )
 
 // ConfigFromParams creates a Config from individual parameters

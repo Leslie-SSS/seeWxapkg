@@ -12,9 +12,9 @@ services:
       # The API process only accepts/persists jobs; formatting runs in worker.
       BEAUTIFY_ENABLED: "false"
       DEOBFUSCATE_ENABLED: "false"
-      BEAUTIFY_TIMEOUT: 30
+      BEAUTIFY_TIMEOUT: 45
       BEAUTIFY_MAX_FILE_SIZE: 8388608
-      BEAUTIFY_WORKER_MEMORY_MB: 384
+      BEAUTIFY_WORKER_MEMORY_MB: 1024
       BEAUTIFY_WORKERS: 2
       TEMP_DIR: /tmp/seewxapkg
       OUTPUT_DIR: /output
@@ -49,9 +49,9 @@ services:
     environment:
       BEAUTIFY_ENABLED: "true"
       DEOBFUSCATE_ENABLED: "false"
-      BEAUTIFY_TIMEOUT: 30
+      BEAUTIFY_TIMEOUT: 45
       BEAUTIFY_MAX_FILE_SIZE: 8388608
-      BEAUTIFY_WORKER_MEMORY_MB: 384
+      BEAUTIFY_WORKER_MEMORY_MB: 1024
       BEAUTIFY_WORKERS: 2
       TEMP_DIR: /tmp/seewxapkg
       OUTPUT_DIR: /output

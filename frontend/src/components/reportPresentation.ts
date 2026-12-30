@@ -289,10 +289,28 @@ const DIAGNOSTIC_COPY: Array<{
     description: '页面中包含运行时才确定的动态表达式，可能需要人工补充。',
   },
   {
+    matches: (diagnostic) =>
+      diagnostic.code === 'fallback.wxml.no_static_entries' ||
+      diagnostic.code === 'fallback.wxml.registry_parse_failed',
+    key: 'fallback-structure',
+    label: '页面结构未能静态还原',
+    description:
+      '当前页面运行时包含暂未支持的模板格式或动态结构；已保留原始运行时代码，请结合运行时文件检查页面结构。',
+  },
+  {
     matches: (diagnostic) => diagnostic.code === 'fallback.wxss.data_parse_failed',
     key: 'runtime-style',
     label: '部分页面样式需要检查',
     description: '一部分运行时样式数据无法静态解析，建议重点检查对应页面的显示效果。',
+  },
+  {
+    matches: (diagnostic) =>
+      diagnostic.code === 'recover.fallback.subpackage_requires_main' ||
+      diagnostic.code === 'recover.fallback.runtime_missing',
+    key: 'main-package-required',
+    label: '需要与主包一并恢复',
+    description:
+      '当前包只有独立分包或缺少主运行时入口；请上传完整主包，或将分包与已恢复的主包目录合并后再查看。',
   },
   {
     matches: (diagnostic) => diagnostic.code.startsWith('recover.fallback.'),

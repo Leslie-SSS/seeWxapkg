@@ -1,7 +1,11 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const {parseScript, staticEvaluate, walk} = require('./wuStatic.js');
-const {_internals} = require('./wuWxml.js');
+const diagnostics = require('./wuDiagnostics.js');
+const {doFrame, _internals} = require('./wuWxml.js');
 
 const {collectTopLevelFunctions, cutRequireBootstrap, evaluateRegistryNode, extractWxmlRegistries, stripLeadingBraceStatement} = _internals;
 
@@ -432,4 +436,89 @@ test('empty frame candidate rollback removes only candidate-scoped diagnostics',
         assert.equal(report.diagnostics.some(item => item.code === unrelatedMarker), true);
         assert.equal(report.status, 'partial');
     });
+});
+
+
+function runDoFrame(file) {
+    const wu = require('./wuLib.js');
+    return new Promise(resolve => {
+        const originalLog = console.log;
+        console.log = () => {};
+        try {
+            doFrame(file, result => {
+                wu.addIO(() => {
+                    console.log = originalLog;
+                    resolve(result);
+                });
+            }, [], null);
+        } catch (error) {
+            console.log = originalLog;
+            throw error;
+        }
+    });
+}
+
+test('page-frame.html inline scripts recover grouped opcodes and WXML', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-html-'));
+    try {
+        const script = [
+            'var __WXML_GLOBAL__={ops_cached:{},ops_set:{},ops_init:{}};',
+            'var z=__WXML_GLOBAL__.ops_set.$gwx_XC_0 || [];',
+            'function gz$gwx_XC_0_1(){',
+            'if( __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1)return __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1',
+            '__WXML_GLOBAL__.ops_cached.$gwx_XC_0_1=[];',
+            '(function(z){var a=11;function Z(ops){z.push(ops)}',
+            "Z([3,'card']);",
+            "Z([3,'hello']);",
+            '})(__WXML_GLOBAL__.ops_cached.$gwx_XC_0_1);',
+            'return __WXML_GLOBAL__.ops_cached.$gwx_XC_0_1}',
+            'var d_={};',
+            'd_["./pages/index/index.wxml"]={};',
+            'var e_={};',
+            'e_["./pages/index/index.wxml"]={f:function(e,s,r,gg){',
+            'var z=gz$gwx_XC_0_1()',
+            'var a=_v()',
+            "var b=_n('view')",
+            "_rz(z,b,'class',0,e,s,gg)",
+            "var c=_n('text')",
+            "var d=_oz(z,1,e,s,gg)",
+            '_(b,c)',
+            '_(c,d)',
+            '_(a,b)',
+            'return a',
+            '}};',
+            'if(path&&e_[path]){e_[path].call(null)}'
+        ].join('\n');
+        const frame = path.join(dir, 'page-frame.html');
+        fs.writeFileSync(frame, `<!DOCTYPE html><html><head><script>${script}</script></head><body></body></html>`);
+        const before = diagnostics.snapshot().diagnostics.length;
+        const result = await runDoFrame(frame);
+        assert.equal(result.empty, undefined);
+        const output = fs.readFileSync(path.join(dir, 'pages/index/index.wxml'), 'utf8');
+        assert.match(output, /<view class="card">/);
+        assert.match(output, /hello/);
+        const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+        assert.equal(added.includes('fallback.wxml.registry_parse_failed'), false);
+        assert.equal(added.includes('fallback.wxml.opcode_parse_failed'), false);
+    } finally {
+        fs.rmSync(dir, {recursive: true, force: true});
+    }
+});
+
+test('HTML frames without WXML registries report only the empty source diagnostic', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxml-html-empty-'));
+    try {
+        const script = "var __WXML_GLOBAL__={ops_cached:{},ops_set:{},ops_init:{}};setCssToHead(['.',[1],'body{color:red}']);";
+        const frame = path.join(dir, 'page-frame.html');
+        fs.writeFileSync(frame, `<!DOCTYPE html><html><head><script>${script}</script></head><body></body></html>`);
+        const before = diagnostics.snapshot().diagnostics.length;
+        const result = await runDoFrame(frame);
+        assert.equal(result.empty, true);
+        const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+        assert.equal(added.includes('fallback.wxml.no_static_entries'), true);
+        assert.equal(added.includes('fallback.wxml.registry_parse_failed'), false);
+        assert.equal(added.includes('fallback.wxml.opcode_parse_failed'), false);
+    } finally {
+        fs.rmSync(dir, {recursive: true, force: true});
+    }
 });

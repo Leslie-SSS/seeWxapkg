@@ -74,6 +74,11 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
             </button>
           )}
         </div>
+        {appId.trim() && !/^wx[a-f0-9]{16}$/.test(appId.trim()) && (
+          <p className="text-sm leading-6 text-amber-200/90" role="status">
+            AppID 格式应为 wx 开头加 16 位小写十六进制字符（共 18 位），可继续尝试提交。
+          </p>
+        )}
         {requiresAppId && (
           <div
             className="rounded-xl border border-amber-400/30 bg-amber-400/10 p-4 text-sm text-amber-100"

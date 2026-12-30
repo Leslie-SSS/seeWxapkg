@@ -2,7 +2,6 @@ const wu = require("./wuLib.js");
 const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
-const cssbeautify = require('cssbeautify');
 const csstree = require('css-tree');
 const {parseScript, propertyName, staticEvaluate, walk} = require('./wuStatic.js');
 const {relativeContained, resolveContained} = require('./wuPaths.js');
@@ -769,7 +768,7 @@ function doWxss(dir, cb, mainDir, nowDir) {
 					}
 			}
 		});
-        return cssbeautify(csstree.generate(ast), {indent: '    ', autosemicolon: true});
+        return csstree.generate(ast);
     }
 
     wu.scanDirByExt(dir, ".html", files => {
@@ -786,10 +785,7 @@ function doWxss(dir, cb, mainDir, nowDir) {
             let scriptCode = code;
             //extract script content from html
             if (frameFile.endsWith(".html")) {
-                const scripts = [];
-                const scriptPattern = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi;
-                let match;
-                while ((match = scriptPattern.exec(code)) !== null) scripts.push(match[1]);
+                const scripts = wu.extractInlineScripts(code);
                 if (scripts.length > 0) scriptCode = scripts.join('\n');
             }
 

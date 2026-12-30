@@ -318,6 +318,48 @@ test('populated common table is merged into an existing empty _C table', () => {
   assert.deepEqual(table['./a.wxss'], ['.', [1], 'a{}']);
 });
 
+test('nested at-rules in recovered WXSS remain parseable', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-nested-at-'));
+  const nestedCss = [
+    '@media screen and (min-width:480px){',
+    '.a{left:10px}',
+    '@-webkit-keyframes dot0{to{left:14px;-webkit-transform:scale(1,1);transform:scale(1,1)}}',
+    '@keyframes dot0{to{left:14px}}',
+    '@media (prefers-reduced-motion:no-preference){',
+    '@supports (-webkit-background-clip:text){.b{color:red}}',
+    '}',
+    '}',
+  ].join('');
+  const frame = [
+    '<!doctype html><html><body><script>',
+    'window.__wcc_version__=4;',
+    'var __COMMON_STYLESHEETS__=__COMMON_STYLESHEETS__||{};',
+    `__COMMON_STYLESHEETS__['./nested.wxss']=['.',[1],${JSON.stringify(nestedCss)}];`,
+    'var setCssToHead=function(file,_xcInvalid,info){var _C=__COMMON_STYLESHEETS__;return file;};',
+    'var __wxAppCode__={};',
+    `__wxAppCode__['pages/a/index.wxss']=setCssToHead([[2,'./nested.wxss'],'.',[1],'page-a{color:red}']);`,
+    '</script></body></html>',
+  ].join('\n');
+  fs.writeFileSync(path.join(directory, 'page-frame.html'), frame);
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const wxssFiles = listFiles(directory, '.wxss');
+    assert.ok(wxssFiles.length > 0);
+    const combined = wxssFiles.map(filename => fs.readFileSync(filename, 'utf8')).join('\n');
+    for (const filename of wxssFiles) {
+      assert.doesNotThrow(() => csstree.parse(fs.readFileSync(filename, 'utf8')), filename);
+    }
+    assert.match(combined, /@-webkit-keyframes/);
+    assert.match(combined, /@supports/);
+    assert.doesNotMatch(combined, /@\s{2,}(?:media|supports|-webkit-keyframes|keyframes)/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});
+
 test('4.x HTML guide scaffolds do not trigger WXSS static parse failures', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-html.'));
   fs.mkdirSync(path.join(directory, 'pages', 'a'), { recursive: true });

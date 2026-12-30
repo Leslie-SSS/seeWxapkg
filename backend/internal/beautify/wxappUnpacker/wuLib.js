@@ -217,8 +217,20 @@ function addIO(cb, ...attach) {
     ioEvent.check(cb, ...attach);
 }
 
+// Legacy page-frame.html files are HTML documents that embed the renderer
+// compiler output in inline <script> blocks. Return the script bodies so
+// callers parse JavaScript instead of the surrounding markup.
+function extractInlineScripts(code) {
+    const scripts = [];
+    const pattern = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi;
+    let match;
+    while ((match = pattern.exec(code)) !== null) scripts.push(match[1]);
+    return scripts;
+}
+
 module.exports = {
     mkdirs: mkdirs, get: get, save: save, toDir: toDir, del: del, addIO: addIO,
     changeExt: changeExt, CntEvent: CntEvent, scanDirByExt: scanDirByExt, commonDir: commonDir,
+    extractInlineScripts: extractInlineScripts,
     commandExecute: commandExecute
 };

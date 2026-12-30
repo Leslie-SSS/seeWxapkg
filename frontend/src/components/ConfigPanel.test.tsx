@@ -37,6 +37,16 @@ describe('ConfigPanel', () => {
     render(<ConfigPanelHarness />)
     expect(screen.queryByText('检测到加密包')).not.toBeInTheDocument()
   })
+
+  it('shows a non-blocking AppID format hint while preserving input', () => {
+    render(<ConfigPanelHarness />)
+    const input = screen.getByRole('textbox', { name: '小程序 AppID' })
+    fireEvent.change(input, { target: { value: 'wx123' } })
+    expect(input).toHaveValue('wx123')
+    expect(screen.getByText(/AppID 格式应为 wx 开头加 16 位/)).toBeInTheDocument()
+    fireEvent.change(input, { target: { value: 'wx0123456789abcdef' } })
+    expect(screen.queryByText(/AppID 格式应为 wx 开头加 16 位/)).not.toBeInTheDocument()
+  })
   it('provides full-size touch targets for switches and AppID clearing', () => {
     render(<ConfigPanelHarness />)
 

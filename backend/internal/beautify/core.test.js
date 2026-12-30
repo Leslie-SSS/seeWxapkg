@@ -9,6 +9,10 @@ const {
   getRuntimeConfig,
 } = require('./core');
 
+test('default formatter worker heap is sized for large bundles', () => {
+  assert.ok(getRuntimeConfig().workerMemoryMb >= 1024);
+});
+
 test('beautifyJS applies WeChat comments and conservative renames', async () => {
   const input = 'Page({data:{list:[]},onLoad:function(e){var t=this;e.a.forEach(function(e){console.log(e)})}})';
   const result = await beautifyJS(input, 'index.js', getRuntimeConfig({ deobfuscateEnabled: true }));

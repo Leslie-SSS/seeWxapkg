@@ -76,11 +76,18 @@ func detectExtractedVariant(extractedDir string, profile *pkg.PackageProfile) er
 			profile.HasGameJS = true
 		}
 
-		if strings.Contains(name, "/__APP__") || strings.HasPrefix(name, "__APP__/") {
+		if isSubPackagePath(name) {
 			profile.IsSubPackage = true
 		}
 		return nil
 	})
+}
+
+func isSubPackagePath(name string) bool {
+	if strings.HasPrefix(name, "__APP__/") || strings.Contains(name, "/__APP__") {
+		return true
+	}
+	return strings.HasPrefix(name, "subpackages/") || strings.Contains(name, "/subpackages/")
 }
 
 func countIndexedFiles(data []byte) int {

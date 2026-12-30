@@ -59,7 +59,7 @@ func Load() *Config {
 
 		// Safe formatting is enabled by default. Heuristic deobfuscation remains opt-in.
 		BeautifyEnabled:      getEnvBool("BEAUTIFY_ENABLED", true),
-		BeautifyTimeout:      getEnvInt("BEAUTIFY_TIMEOUT", 30),
+		BeautifyTimeout:      getEnvInt("BEAUTIFY_TIMEOUT", 45),
 		BeautifyMaxFileSize:  getEnvInt("BEAUTIFY_MAX_FILE_SIZE", 8*1024*1024),
 		BeautifyFailureLimit: getEnvInt("BEAUTIFY_FAILURE_LIMIT", 5),
 		DeobfuscateEnabled:   getEnvBool("DEOBFUSCATE_ENABLED", false),
