@@ -883,6 +883,12 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /Unresolved static WXSS import/,
     },
     {
+      name: 'unknown-branch-restores-container-mutation',
+      frame: '<html><head><script>window.__wcc_version__=4;var arr=[".",[1],"base{}"];if(unknownFlag){arr[2]="decoy{}";}var setCssToHead=function(f){return f;};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(arr);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.base\{\}/,
+      reject: /decoy|sibling/,
+    },
+    {
       name: 'scanner-table-mutation-updates-cache',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={"./x.wxss":[".",[1],"a{}"]};var setCssToHead=function(f){return f;};var __wxAppCode__={};function emit(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead(_C["./x.wxss"]);}emit();_C["./x.wxss"]=[".",[1],"b{}"];emit();</script><script src="app-wxss.js"></script></head></html>',
       expect: /a\{\}[\s\S]*b\{\}/,
@@ -1244,6 +1250,36 @@ test('static table extraction tracks mutable outer state and known switch branch
     'switch(1){case 2:_C["./decoy.wxss"]=[".",[1],"decoy{}"];break;case 1:_C["./real.wxss"]=[".",[1],"real{}"];break;}',
   ].join('\n'));
   assert.deepEqual(Object.keys(branch), ['./real.wxss']);
+
+  const reassigned = _internals.extractStaticStylesheetData([
+    'var _C={}; function emit(fn){ fn(); }',
+    'var f=function(){_C["./x.wxss"]=[".",[1],"a{}"];}; emit(f);',
+    'f=function(){_C["./x.wxss"]=[".",[1],"b{}"];}; emit(f);',
+  ].join('\n'));
+  assert.deepEqual(reassigned['./x.wxss'], ['.', [1], 'b{}']);
+});
+
+test('scanner cache keys include full tracked table state', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-large-table-'));
+  fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+  let entries = '';
+  for (let index = 0; index < 121; index += 1) {
+    entries += `_C["k${index}.wxss"]=[".",[1],"v${index}{}"];`;
+  }
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    `<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};${entries}function emit(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead(_C["k0.wxss"]);}emit();_C["k0.wxss"]=[".",[1],"second{}"];emit();</script></head></html>`
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+    assert.match(css, /v0\{\}[\s\S]*second\{\}/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('modern syntax sanitizer preserves ASI-separated shared stylesheet declarations', async () => {

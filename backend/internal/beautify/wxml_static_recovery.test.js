@@ -4,11 +4,12 @@ const test = require('node:test');
 const diagnostics = require('./wxappUnpacker/wuDiagnostics.js');
 const {
   collectStaticZ,
+  getZ,
   isUnresolvedValue,
   restoreAll,
 } = require('./wxappUnpacker/wuRestoreZ.js');
 const { _internals } = require('./wxappUnpacker/wuWxml.js');
-const { parseScript } = require('./wxappUnpacker/wuStatic.js');
+const { parseScript, propertyName } = require('./wxappUnpacker/wuStatic.js');
 
 test('modern WXML opcodes resolve a=11 and ordered Z(z[n]) references statically', () => {
   const code = [
@@ -200,4 +201,25 @@ test('raw page-frame.js modern syntax is sanitized before registry extraction', 
   assert.doesNotThrow(() => parseScript(sanitized));
   const extracted = _internals.extractWxmlRegistries(sanitized, {});
   assert.deepEqual(Object.keys(extracted.registries.e_), ['pages/a/index.wxml']);
+});
+
+
+test('modern syntax opcode builder preserves slots and Z marker', () => {
+  const raw = '(function(z){var a=11;function Z(ops){z.push(ops)}Z([3,"first"]);Z([3,"expr",window?.y]);Z([3,"last"]);})(z);__WXML_GLOBAL__.ops_set.$gwx=z;';
+  const sanitized = _internals.frameScriptSource(raw);
+  assert.match(sanitized, /function Z\(ops\)\{z\.push\(ops\)\}/);
+  const slots = collectStaticZ(sanitized);
+  assert.equal(slots.length, 3);
+  let recovered = [];
+  getZ(sanitized, value => { recovered = value; });
+  assert.equal(recovered.length, 3);
+  assert.equal(recovered[0], 'first');
+  assert.equal(recovered[2], 'last');
+});
+
+test('propertyName rejects prototype-polluting non-computed names', () => {
+  assert.throws(() => propertyName(parseScript('obj.__proto__').body[0].expression), /Forbidden property name/);
+  assert.throws(() => propertyName(parseScript('obj.constructor').body[0].expression), /Forbidden property name/);
+  const extracted = _internals.extractWxmlRegistries("var e_={};e_.__proto__={f:function(){return 'x'}};");
+  assert.deepEqual(Object.keys(extracted.registries.e_), []);
 });

@@ -323,6 +323,11 @@ function extractStaticStylesheetData(code) {
             } else parts.push(name + '=' + typeof value + ':' + String(value));
         };
         for (const key of Object.keys(env)) append(key, env[key], true);
+        for (const frame of localFunctionScopes) {
+            for (const [name, fn] of frame) {
+                parts.push('fn:' + name + '=' + (fn && typeof fn === 'object' ? 'fn#' + extractObjectId(fn) : 'null'));
+            }
+        }
         for (const [name, value] of rootLocalValues) append(name, value);
         for (const scope of localScopes) {
             if (!scope.values) continue;
@@ -1046,6 +1051,17 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return env;
     };
+    const mutationLog = [];
+    const recordContainerMutation = (container, key, value) => {
+        mutationLog.push({
+            container,
+            key,
+            had: Object.prototype.hasOwnProperty.call(container, key),
+            previous: container[key],
+            arrayLength: Array.isArray(container) ? container.length : null,
+        });
+        container[key] = value;
+    };
     const snapshotScopeState = scope => {
         const snapshot = [];
         for (let current = scope; current; current = current.parent) {
@@ -1055,16 +1071,22 @@ function scanStaticStyleCalls(code, options = {}) {
                 functions: new Map(current.functions),
             });
         }
-        return snapshot;
+        return {scopes: snapshot, mutationCheckpoint: mutationLog.length};
     };
     const restoreScopeState = snapshot => {
-        for (const item of snapshot) {
+        for (const item of snapshot.scopes) {
             for (const key of Object.keys(item.scope.vars)) {
                 if (!Object.prototype.hasOwnProperty.call(item.vars, key)) delete item.scope.vars[key];
             }
             for (const key of Object.keys(item.vars)) item.scope.vars[key] = item.vars[key];
             item.scope.functions.clear();
             for (const [key, value] of item.functions) item.scope.functions.set(key, value);
+        }
+        while (mutationLog.length > snapshot.mutationCheckpoint) {
+            const mutation = mutationLog.pop();
+            if (mutation.had) mutation.container[mutation.key] = mutation.previous;
+            else delete mutation.container[mutation.key];
+            if (mutation.arrayLength !== null) mutation.container.length = mutation.arrayLength;
         }
     };
     const tryEvaluate = (node, scope) => {
@@ -1094,7 +1116,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 .map(key => `${key}:${stableSerialize(value[key], seen)}`)
                 .join(',') + '}';
             seen.delete(value);
-            return result.slice(0, 4096);
+            return result;
         }
         return '?';
     };
@@ -1515,9 +1537,11 @@ function scanStaticStyleCalls(code, options = {}) {
                         const assigned = tryEvaluate(node.right, scope);
                         if (assigned.known) {
                             if (Array.isArray(container)) {
-                                if (/^(?:0|[1-9]\d*)$/.test(key)) container[Number(key)] = assigned.value;
+                                if (/^(?:0|[1-9]\d*)$/.test(key)) {
+                                    recordContainerMutation(container, Number(key), assigned.value);
+                                }
                             } else {
-                                container[key] = assigned.value;
+                                recordContainerMutation(container, key, assigned.value);
                             }
                             scan(node.right, scope, varScope, cssFile);
                             return false;

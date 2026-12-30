@@ -38,12 +38,24 @@ function sanitizeModernScript(code) {
             }
         };
         const canParseExpression = text => canParse('var __seewx__ = (' + text + ');');
+        const sanitizeBlockBody = bodyNode => {
+            let inner = '';
+            let cursor = bodyNode.start + 1;
+            for (const statement of bodyNode.body || []) {
+                if (!statement || typeof statement.start !== 'number' || typeof statement.end !== 'number') continue;
+                if (statement.start < cursor) continue;
+                inner += code.slice(cursor, statement.start);
+                inner += sanitizeNode(statement);
+                cursor = statement.end;
+            }
+            inner += code.slice(cursor, bodyNode.end);
+            return inner;
+        };
         const sanitizeFunctionBody = node => {
             const header = code.slice(node.start, node.body.start);
-            let inner = '';
-            for (const statement of node.body.body) inner += sanitizeNode(statement) + '\n';
-            return header + '{\n' + inner + '}';
+            return header + '{' + sanitizeBlockBody(node.body);
         };
+        const modernPlaceholder = '__seewx_modern__';
         const sanitizeExpression = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);
@@ -57,6 +69,62 @@ function sanitizeModernScript(code) {
                 node.callee.body && node.callee.body.type === 'BlockStatement') {
                 const callee = sanitizeFunctionBody(node.callee);
                 return code.slice(node.start, node.callee.start) + callee + code.slice(node.callee.end, node.end);
+            }
+            if (node.type === 'OptionalMemberExpression' || node.type === 'OptionalCallExpression' ||
+                node.type === 'ChainExpression' || node.type === 'ImportExpression') {
+                return modernPlaceholder;
+            }
+            if (node.type === 'CallExpression') {
+                if (node.optional) return modernPlaceholder;
+                const callee = sanitizeExpression(node.callee) || modernPlaceholder;
+                const args = (node.arguments || []).map(argument => {
+                    if (!argument) return '';
+                    if (argument.type === 'SpreadElement') {
+                        return '...' + (sanitizeExpression(argument.argument) || modernPlaceholder);
+                    }
+                    return sanitizeExpression(argument) || modernPlaceholder;
+                });
+                return callee + '(' + args.join(',') + ')';
+            }
+            if (node.type === 'ArrayExpression') {
+                const elements = (node.elements || []).map(element => {
+                    if (!element) return '';
+                    if (element.type === 'SpreadElement') {
+                        return '...' + (sanitizeExpression(element.argument) || modernPlaceholder);
+                    }
+                    return sanitizeExpression(element) || modernPlaceholder;
+                });
+                return '[' + elements.join(',') + ']';
+            }
+            if (node.type === 'MemberExpression') {
+                if (node.optional) return modernPlaceholder;
+                const object = sanitizeExpression(node.object) || modernPlaceholder;
+                if (node.computed) {
+                    return object + '[' + (sanitizeExpression(node.property) || modernPlaceholder) + ']';
+                }
+                return object + '.' + code.slice(node.property.start, node.property.end);
+            }
+            if (node.type === 'UnaryExpression') {
+                const argument = sanitizeExpression(node.argument) || modernPlaceholder;
+                const gap = node.operator === 'typeof' || node.operator === 'void' || node.operator === 'delete' ? ' ' : '';
+                return node.operator + gap + argument;
+            }
+            if (node.type === 'BinaryExpression' || node.type === 'LogicalExpression') {
+                if (node.operator === '??') return modernPlaceholder;
+                const left = sanitizeExpression(node.left) || modernPlaceholder;
+                const right = sanitizeExpression(node.right) || modernPlaceholder;
+                return left + ' ' + node.operator + ' ' + right;
+            }
+            if (node.type === 'ConditionalExpression') {
+                const test = sanitizeExpression(node.test) || modernPlaceholder;
+                const consequent = sanitizeExpression(node.consequent) || modernPlaceholder;
+                const alternate = sanitizeExpression(node.alternate) || modernPlaceholder;
+                return test + ' ? ' + consequent + ' : ' + alternate;
+            }
+            if (node.type === 'SequenceExpression') {
+                return (node.expressions || [])
+                    .map(expression => sanitizeExpression(expression) || modernPlaceholder)
+                    .join(', ');
             }
             return null;
         };
@@ -74,6 +142,12 @@ function sanitizeModernScript(code) {
             if (canParse(piece)) return piece;
             if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') {
                 if (canParse('function __seewx__(){' + piece + '}')) return piece;
+                if (node.argument) {
+                    const argument = sanitizeExpression(node.argument);
+                    if (argument !== null) {
+                        return code.slice(node.start, node.argument.start) + argument + ';';
+                    }
+                }
                 return ';';
             }
             if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') return piece;
@@ -98,9 +172,7 @@ function sanitizeModernScript(code) {
                 return sanitizeFunctionBody(node);
             }
             if (node.type === 'BlockStatement') {
-                let inner = '';
-                for (const statement of node.body || []) inner += sanitizeNode(statement) + '\n';
-                return '{\n' + inner + '}';
+                return '{' + sanitizeBlockBody(node);
             }
             if (node.type === 'ExpressionStatement') {
                 const expression = sanitizeExpression(node.expression);
@@ -304,7 +376,9 @@ function walk(node, visitor, parent = null) {
 function propertyName(node, env = Object.create(null)) {
     if (!node) throw new Error('Missing property node');
     if (!node.computed && node.property && node.property.type === 'Identifier') {
-        return node.property.name;
+        const name = node.property.name;
+        if (FORBIDDEN_KEYS.has(name)) throw new Error(`Forbidden property name: ${name}`);
+        return name;
     }
     const value = staticEvaluate(node.property || node, env);
     if (typeof value !== 'string' && typeof value !== 'number') {

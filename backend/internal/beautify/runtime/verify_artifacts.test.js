@@ -367,6 +367,40 @@ test('truncated WXML tag at EOF is rejected', () => {
   }
 });
 
+test('WXML WXS close, text moustache, and src attribute references are parsed structurally', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxml-structure-'));
+  try {
+    writeFileSync(join(dir, 'real.wxml'), '<view></view>');
+    const valid = [
+      '<wxs>var s = "</wxsx>";</wxs><view></view>',
+      '<view>\u0130</view><wxs>var a=1;</wxs><view></view>',
+      '<view>{{ a < b }}</view>',
+      '<view>{{ a < b && b > c ? 1 : 2 }}</view>',
+    ];
+    valid.forEach((content, index) => {
+      const file = join(dir, `valid-${index}.wxml`);
+      writeFileSync(file, content);
+      assert.doesNotThrow(() => parseWXML(file, dir));
+    });
+    const refFile = join(dir, 'refs.wxml');
+    writeFileSync(refFile, `<import data-src="./nonexistent.wxml" src="./real.wxml"/><include title=' src="./fake.wxml"'/>`);
+    assert.deepEqual(parseWXML(refFile, dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wxcs directives terminated by a block brace are stripped before parsing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wxcs-brace-'));
+  try {
+    const file = join(dir, 'brace.wxss');
+    writeFileSync(file, '.a { color: red; wxcs_fileinfo: ./x }');
+    assert.doesNotThrow(() => parseWXSS(file));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('legacy IE-only filter declarations are tolerated during WXSS verification', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wxss-legacy-ie-'));
   const file = join(dir, 'legacy.wxss');

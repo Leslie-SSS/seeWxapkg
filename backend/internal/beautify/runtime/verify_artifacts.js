@@ -1116,11 +1116,18 @@ function stripWxcsDirectives(content) {
     if (declarationStart && blockDepth > 0 && parenDepth === 0) {
       const directive = content.slice(cursor).match(/^wxcs_[a-z_]+\s*:/i);
       if (directive) {
-        const end = findDeclarationEnd(content, cursor + directive[0].length);
-        if (end >= 0) {
-          cursor = end + 1;
+        const boundary = findDeclarationBoundary(content, cursor + directive[0].length);
+        if (boundary) {
           if (!output.endsWith(';')) output += ';';
-          declarationStart = true;
+          if (boundary.terminator === ';') {
+            cursor = boundary.index + 1;
+            declarationStart = true;
+          } else if (boundary.terminator === '}') {
+            cursor = boundary.index;
+            declarationStart = false;
+          } else {
+            cursor = content.length;
+          }
           continue;
         }
       }
@@ -1245,6 +1252,23 @@ function isEscapedQuote(content, index) {
 function scanWxmlTags(content) {
   const tags = [];
   for (let index = 0; index < content.length; index += 1) {
+    if (content.startsWith('{{', index)) {
+      let depth = 1;
+      let pos = index + 2;
+      while (pos < content.length && depth > 0) {
+        if (content.startsWith('{{', pos)) {
+          depth += 1;
+          pos += 2;
+        } else if (content.startsWith('}}', pos)) {
+          depth -= 1;
+          pos += 2;
+        } else {
+          pos += 1;
+        }
+      }
+      index = pos - 1;
+      continue;
+    }
     if (content[index] !== '<') continue;
     if (content.startsWith('<!--', index)) {
       const commentEnd = content.indexOf('-->', index + 4);
@@ -1307,8 +1331,9 @@ function scanWxmlTags(content) {
     // Inline WXS contains JavaScript rather than WXML. Skip it as raw text so
     // comparison operators and string literals cannot be mistaken for tags.
     if (!closing && !selfClosing && name === 'wxs') {
-      const closeStart = content.toLowerCase().indexOf('</wxs', end + 1);
-      if (closeStart >= 0) index = closeStart - 1;
+      const tail = content.slice(end + 1);
+      const closeMatch = /<\/wxs(?=[\s/>])/i.exec(tail);
+      if (closeMatch) index = end + closeMatch.index;
     }
   }
   return tags;
@@ -1331,14 +1356,48 @@ function validateWXMLStructure(content) {
   }
 }
 
+function parseWxmlAttributes(text) {
+  const attributes = {};
+  let cursor = 0;
+  while (cursor < text.length) {
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+    if (cursor >= text.length || text[cursor] === '/') break;
+    const nameMatch = text.slice(cursor).match(/^[^\s=/>]+/);
+    if (!nameMatch) {
+      cursor += 1;
+      continue;
+    }
+    const name = nameMatch[0].toLowerCase();
+    cursor += nameMatch[0].length;
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+    let value = '';
+    if (text[cursor] === '=') {
+      cursor += 1;
+      while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+      const quote = text[cursor];
+      if (quote === '"' || quote === "'") {
+        cursor += 1;
+        const start = cursor;
+        while (cursor < text.length && text[cursor] !== quote) cursor += 1;
+        value = text.slice(start, cursor);
+        if (cursor < text.length) cursor += 1;
+      } else {
+        const start = cursor;
+        while (cursor < text.length && !/\s/.test(text[cursor]) && text[cursor] !== '/') cursor += 1;
+        value = text.slice(start, cursor);
+      }
+    }
+    if (!Object.prototype.hasOwnProperty.call(attributes, name)) attributes[name] = value;
+  }
+  return attributes;
+}
+
 function collectWxmlRefs(content) {
   const refs = [];
   for (const tag of scanWxmlTags(content)) {
     if (tag.closing || !['import', 'include', 'wxs'].includes(tag.name)) continue;
-    const srcMatch = tag.attributes.match(/\bsrc\s*=\s*(["'])(.*?)\1/i);
-    if (srcMatch && srcMatch[2]) {
-      refs.push({ tag: tag.name, src: srcMatch[2] });
-    }
+    const attributes = parseWxmlAttributes(tag.attributes);
+    if (attributes.src) refs.push({ tag: tag.name, src: attributes.src });
   }
   return refs;
 }
