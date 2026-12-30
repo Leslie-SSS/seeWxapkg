@@ -605,6 +605,42 @@ test('reachable function and .call styles survive while dead branches fall back'
       expect: /page-c/,
       reject: /sibling/,
     },
+    {
+      name: 'logical-dead-branch',
+      frame: '<html><head><script>window.__wcc_version__=4;false&&(__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]));</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'parameter-empty-payload',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};var styles=[".",[1],"decoy{color:red}"];function apply(styles){__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);}apply([]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'iife-parameter-payload',
+      frame: '<html><head><script>window.__wcc_version__=4;(function(styles){var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);})([".",[1],"page-c{color:blue}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /page-c/,
+      reject: /sibling/,
+    },
+    {
+      name: 'assigned-style-payload',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};var styles;styles=[".",[1],"page-c{color:blue}"];__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /page-c/,
+      reject: /sibling/,
+    },
+    {
+      name: 'call-parameter-payload',
+      frame: '<html><head><script>window.__wcc_version__=4;(function(styles){var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);}).call(this,[".",[1],"page-c{color:blue}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /page-c/,
+      reject: /sibling/,
+    },
+    {
+      name: 'scoped-local-payload',
+      frame: '<html><head><script>window.__wcc_version__=4;function outer(){var styles=[".",[1],"page-c{color:blue}"];var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);}outer();function untouched(){var styles=[];}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /page-c/,
+      reject: /sibling/,
+    },
   ];
   for (const testCase of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), `seewx-wxss-${testCase.name}-`));
@@ -633,6 +669,32 @@ test('reachable function and .call styles survive while dead branches fall back'
       console.log = originalLog;
       fs.rmSync(directory, { recursive: true, force: true });
     }
+  }
+});
+
+test('modern-syntax HTML script does not hide later WXSS scripts', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-modern-script-'));
+  fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    [
+      '<html><head><script>window.__wcc_version__=4; const x = window?.x;</script>',
+      '<script>var _C={};var setCssToHead=function(f,a,b){return f;};var __wxAppCode__={};',
+      '__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"page-c{color:blue}"]);</script></head></html>',
+    ].join('')
+  );
+  const before = diagnostics.snapshot().diagnostics.length;
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+    assert.equal(added.includes('fallback.wxss.data_parse_failed'), false);
+    const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+    assert.match(css, /page-c\s*\{/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 

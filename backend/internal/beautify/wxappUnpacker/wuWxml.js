@@ -4,7 +4,7 @@ const {wxsBeautify} = require("./wuJs.js");
 const path = require("path");
 const esprima = require('esprima');
 const escodegen = require('escodegen');
-const {parseScript, propertyName, staticEvaluate} = require('./wuStatic.js');
+const {combineParseableScripts, parseScript, propertyName, staticEvaluate} = require('./wuStatic.js');
 const {packageJoin, relativeContained, resolveContained} = require('./wuPaths.js');
 const diagnostics = require('./wuDiagnostics.js');
 
@@ -893,7 +893,7 @@ function cutRequireBootstrap(code, searchFrom) {
 
 function frameScriptSource(code) {
     if (!code.trimStart().startsWith('<')) return code;
-    return wu.extractInlineScripts(code).join('\n;\n');
+    return combineParseableScripts(wu.extractInlineScripts(code));
 }
 
 function doFrame(name, cb, order, mainDir) {

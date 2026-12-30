@@ -16,6 +16,22 @@ function parseScript(code) {
     });
 }
 
+function combineParseableScripts(scripts) {
+    if (!Array.isArray(scripts)) return '';
+    const parseable = [];
+    for (const script of scripts) {
+        if (typeof script !== 'string') continue;
+        try {
+            parseScript(script);
+            parseable.push(script);
+        } catch (error) {
+            // Browsers execute script blocks independently; one unsupported
+            // syntax block must not hide later parseable renderer scripts.
+        }
+    }
+    return parseable.join('\n;\n');
+}
+
 function walk(node, visitor, parent = null) {
     if (!node || typeof node !== 'object') return;
     if (typeof node.type === 'string') visitor(node, parent);
@@ -179,6 +195,7 @@ function safeResolve(root, candidate) {
 }
 
 module.exports = {
+    combineParseableScripts,
     extractDefineModules,
     parseScript,
     propertyName,

@@ -353,12 +353,31 @@ function isMediaTypeWord(word, raw = word) {
   return !/[0-9]/.test(rawText[0]);
 }
 
+function isMediaFunctionToken(text, word, end) {
+  return Boolean(word && word.raw && word.end < end && text[word.end] === '(');
+}
+
+function mediaOperandClose(text, index, end, pairs) {
+  if (index < 0 || index >= end) return -1;
+  if (text[index] === '(') {
+    const close = pairs.get(index);
+    if (close === undefined || close >= end) return -1;
+    if (!validateMediaGroup(text, index, close, pairs)) return -1;
+    return close;
+  }
+  const word = readMediaWord(text, index, end);
+  if (!isMediaFunctionToken(text, word, end)) return -1;
+  const close = pairs.get(word.end);
+  if (close === undefined || close >= end) return -1;
+  return close;
+}
+
 function mediaGroupStartsCondition(text, open, close) {
   const probe = skipMediaSpace(text, open + 1, close);
   if (probe < 0 || probe >= close) return false;
   if (text[probe] === '(') return true;
   const word = readMediaWord(text, probe, close);
-  if (word.word.toLowerCase() !== 'not') return false;
+  if (word.word.toLowerCase() !== 'not' || isMediaFunctionToken(text, word, close)) return false;
   const next = skipMediaSpace(text, word.end, close);
   return next >= 0 && next < close && text[next] === '(';
 }
@@ -392,28 +411,25 @@ function validateMediaConditionRange(text, start, end, pairs, disallowOr) {
   let index = skipMediaSpace(text, start, end);
   if (index < 0 || index >= end) return false;
   const firstWord = readMediaWord(text, index, end);
-  if (firstWord.word.toLowerCase() === 'not') {
+  if (firstWord.word.toLowerCase() === 'not' && !isMediaFunctionToken(text, firstWord, end)) {
     const next = skipMediaSpace(text, firstWord.end, end);
-    if (next < 0 || next >= end || text[next] !== '(') return false;
-    const close = pairs.get(next);
-    if (close === undefined || close >= end) return false;
-    if (!validateMediaGroup(text, next, close, pairs)) return false;
+    if (next < 0 || next >= end) return false;
+    const close = mediaOperandClose(text, next, end, pairs);
+    if (close < 0) return false;
     const after = skipMediaSpace(text, close + 1, end);
     return after === end;
   }
-  if (text[index] !== '(') return false;
   let operator = '';
   while (index < end) {
-    if (text[index] !== '(') return false;
-    const close = pairs.get(index);
-    if (close === undefined || close >= end) return false;
-    if (!validateMediaGroup(text, index, close, pairs)) return false;
+    const close = mediaOperandClose(text, index, end, pairs);
+    if (close < 0) return false;
     index = skipMediaSpace(text, close + 1, end);
     if (index < 0) return false;
     if (index >= end) return true;
     const op = readMediaWord(text, index, end);
     const name = op.word.toLowerCase();
     if ((name !== 'and' && name !== 'or') || op.end === index) return false;
+    if (isMediaFunctionToken(text, op, end)) return false;
     if (disallowOr && name === 'or') return false;
     if (operator && operator !== name) return false;
     operator = name;
@@ -427,12 +443,13 @@ function validateMediaTypeAndCondition(text, start, end, pairs) {
   const index = skipMediaSpace(text, start, end);
   if (index < 0 || index >= end) return false;
   const typeWord = readMediaWord(text, index, end);
+  if (!typeWord.raw || isMediaFunctionToken(text, typeWord, end)) return false;
   if (!isMediaTypeWord(typeWord.word, typeWord.raw)) return false;
   const next = skipMediaSpace(text, typeWord.end, end);
   if (next < 0) return false;
   if (next >= end) return true;
   const andWord = readMediaWord(text, next, end);
-  if (andWord.word.toLowerCase() !== 'and') return false;
+  if (andWord.word.toLowerCase() !== 'and' || isMediaFunctionToken(text, andWord, end)) return false;
   const rest = skipMediaSpace(text, andWord.end, end);
   if (rest < 0 || rest >= end) return false;
   return validateMediaConditionRange(text, rest, end, pairs, true);
@@ -444,12 +461,17 @@ function validateMediaQuery(text, start, end, pairs) {
   if (text[index] === '(') return validateMediaConditionRange(text, start, end, pairs, false);
   const firstWord = readMediaWord(text, index, end);
   if (!firstWord.word) return false;
+  const firstIsFunction = isMediaFunctionToken(text, firstWord, end);
+  if (firstIsFunction) return validateMediaConditionRange(text, start, end, pairs, false);
   const lower = firstWord.word.toLowerCase();
   if (lower === 'not') {
     const next = skipMediaSpace(text, firstWord.end, end);
     if (next < 0) return false;
-    if (next < end && text[next] === '(') {
-      return validateMediaConditionRange(text, start, end, pairs, false);
+    if (next < end) {
+      const nextWord = readMediaWord(text, next, end);
+      if (text[next] === '(' || isMediaFunctionToken(text, nextWord, end)) {
+        return validateMediaConditionRange(text, start, end, pairs, false);
+      }
     }
     return validateMediaTypeAndCondition(text, next, end, pairs);
   }
@@ -600,12 +622,20 @@ function isSupportsOperator(node, name) {
     normalizeCssIdentifier(node.name) === name;
 }
 
+function containsSupportsOperator(children) {
+  return children.some(child =>
+    child && child.type === 'Identifier' && typeof child.name === 'string' &&
+    ['and', 'or', 'not'].includes(normalizeCssIdentifier(child.name))
+  );
+}
+
 function isValidGeneralToken(node) {
   if (!node || typeof node !== 'object') return false;
   if (node.type === 'Raw') return false;
   if (node.type === 'Condition' && node.kind === 'supports') {
     const children = node.children ? Array.from(node.children) : [];
-    return children.length > 0 && children.every(isValidGeneralToken);
+    if (children.length === 0 || !children.every(isValidGeneralToken)) return false;
+    return children.length === 1 || !containsSupportsOperator(children);
   }
   if (node.type === 'GeneralEnclosed' && node.kind === 'supports') {
     return isValidGeneralEnclosed(node);
@@ -658,11 +688,7 @@ function isSupportsOperand(node) {
     if (validateSupportsCondition(node)) return true;
     const children = node.children ? Array.from(node.children) : [];
     if (children.length === 0 || !children.every(isValidGeneralToken)) return false;
-    if (children.some(child =>
-      child && child.type === 'Identifier' && typeof child.name === 'string' &&
-      ['and', 'or', 'not'].includes(normalizeCssIdentifier(child.name))
-    )) return false;
-    return true;
+    return children.length === 1 || !containsSupportsOperator(children);
   }
   return false;
 }

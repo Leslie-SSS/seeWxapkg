@@ -224,6 +224,10 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@supports ((color: red) or (foo (bar))) { .a { color: red; } }',
       '@supports (foo var(--x, (bar))) { .a { color: red; } }',
       '@supports (foo [bar]) { .a { color: red; } }',
+      '@supports ((foo) and (bar)) { .a { color: red; } }',
+      '@supports (((foo) or (bar))) { .a { color: red; } }',
+      '@media foo(color) { .a { color: red; } }',
+      '@media screen and foo(color) { .a { color: red; } }',
       String.raw`@media screen\( and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@media screen\,and and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@\6d edia ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
@@ -268,6 +272,11 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@media screen, print, { }',
       '@media only screen, { }',
       '@media screen and (color), { }',
+      '@supports ((foo and)) { }',
+      '@supports (((foo) or or (bar))) { }',
+      '@media (color)and(hover) { }',
+      '@media screen and(min-width: 1px) { }',
+      '@media (color) and(hover) { }',
     ];
     invalid.forEach((css, index) => {
       const file = join(dir, `invalid-${index}.wxss`);
