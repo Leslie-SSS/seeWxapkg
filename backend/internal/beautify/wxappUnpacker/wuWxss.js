@@ -497,6 +497,14 @@ function extractStaticStylesheetData(code) {
         return trackedKind(name) !== 'none';
     }
 
+    function isInvalidatedTableValue(value) {
+        if (!value || typeof value !== 'object') return false;
+        for (const name of invalidatedTableNames) {
+            if (hasOwn(env, name) && env[name] === value) return true;
+        }
+        return false;
+    }
+
     function markAlias(name, value, declarationKind = 'assign') {
         clearLocalValue(name);
         let index = localScopes.length - 1;
@@ -512,11 +520,13 @@ function extractStaticStylesheetData(code) {
                 target.savedEnv.set(name, {had: hasOwn(env, name), value: env[name]});
             }
             env[name] = value;
+            if (isInvalidatedTableValue(value)) invalidatedTableNames.add(name);
             target.shadows.delete(name);
             target.aliases.add(name);
             return;
         }
         env[name] = value;
+        if (isInvalidatedTableValue(value)) invalidatedTableNames.add(name);
         tracked.add(name);
     }
     function restoreScopeEnv(scope) {
@@ -580,6 +590,9 @@ function extractStaticStylesheetData(code) {
         if (assignment.operator !== '=') {
             if (!assignment.left || assignment.left.type !== 'Identifier') return;
             const name = assignment.left.name;
+            if (isTracked(name) && [...localScopes].reverse().some(scope => scope.kind === 'function' &&
+                ((scope.pendingTracked && scope.pendingTracked.has(name)) ||
+                 (scope.blockedTracked && scope.blockedTracked.has(name))))) return;
             if (shadowed.has(name) && trackedKind(name) === 'none') return;
             if (trackedKind(name) !== 'none') {
                 setUnknownLocal(name);
@@ -613,6 +626,9 @@ function extractStaticStylesheetData(code) {
         }
         if (assignment.left.type === 'Identifier') {
             const name = assignment.left.name;
+            if (isTracked(name) && [...localScopes].reverse().some(scope => scope.kind === 'function' &&
+                ((scope.pendingTracked && scope.pendingTracked.has(name)) ||
+                 (scope.blockedTracked && scope.blockedTracked.has(name))))) return;
             if (shadowed.has(name) && trackedKind(name) === 'none') return;
             const functionFrame = localFunctionScopes[localFunctionScopes.length - 1];
             if (functionFrame && trackedKind(name) === 'none') {
@@ -633,7 +649,10 @@ function extractStaticStylesheetData(code) {
                 if (aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) {
                     try {
                         const value = evaluateStylesheetInitializer(assignment.right, name, env);
-                        if (Array.isArray(value) || (value && typeof value === 'object')) env[name] = value;
+                        if (Array.isArray(value) || (value && typeof value === 'object')) {
+                            env[name] = value;
+                            if (isInvalidatedTableValue(value)) invalidatedTableNames.add(name);
+                        }
                     } catch (error) {
                         // A dynamic alias cannot expand the static table safely.
                     }
@@ -674,6 +693,9 @@ function extractStaticStylesheetData(code) {
         }
         if (assignment.left.type !== 'MemberExpression' || assignment.left.object.type !== 'Identifier') return;
         const tableName = assignment.left.object.name;
+        if ([...localScopes].reverse().some(scope => scope.kind === 'function' &&
+            ((scope.pendingTracked && scope.pendingTracked.has(tableName)) ||
+             (scope.blockedTracked && scope.blockedTracked.has(tableName))))) return;
         if (invalidatedTableNames.has(tableName)) return;
         if (!isTracked(tableName) || (shadowed.has(tableName) && trackedKind(tableName) === 'none') || !hasOwn(env, tableName)) return;
         const target = env[tableName];
@@ -811,6 +833,13 @@ function extractStaticStylesheetData(code) {
                 localFunctions.set(child.id.name, child);
             }
         }
+        const pendingTracked = new Set();
+        const blockedTracked = new Set();
+        for (const [name, binding] of localFunctions) {
+            if (!isTracked(name)) continue;
+            if (binding && typeof binding === 'object') blockedTracked.add(name);
+            else pendingTracked.add(name);
+        }
         const innerShadowed = new Set(shadowed);
         const parameterAliases = new Set();
         const parameterShadows = new Set();
@@ -841,6 +870,7 @@ function extractStaticStylesheetData(code) {
                         });
                     }
                     env[name] = env[argument.name];
+                    if (isInvalidatedTableValue(env[name])) invalidatedTableNames.add(name);
                     parameterAliases.add(name);
                 } else if (isTracked(name) || (hasOwn(env, name) && env[name])) {
                     parameterShadows.add(name);
@@ -867,6 +897,8 @@ function extractStaticStylesheetData(code) {
             shadows: parameterShadows,
             values: new Map(),
             body: fn.body,
+            pendingTracked,
+            blockedTracked,
         });
         for (let index = 0; index < params.length; index += 1) {
             const param = params[index];
@@ -955,6 +987,14 @@ function extractStaticStylesheetData(code) {
         try {
             if (statement.type === 'FunctionDeclaration' && statement.id && statement.id.name) {
                 const name = statement.id.name;
+                if (isTracked(name)) {
+                    for (const scope of localScopes) {
+                        if (scope.kind === 'function') {
+                            if (!scope.blockedTracked) scope.blockedTracked = new Set();
+                            scope.blockedTracked.add(name);
+                        }
+                    }
+                }
                 for (let index = localFunctionScopes.length - 1; index >= 0; index -= 1) {
                     const frame = localFunctionScopes[index];
                     if (frame.has(name)) {
@@ -970,6 +1010,14 @@ function extractStaticStylesheetData(code) {
                 for (const declaration of statement.declarations) {
                     if (declaration.init) processIIFE(declaration.init, shadowed);
                     const names = collectPatternNames(declaration.id);
+                    if (declaration.id && declaration.id.type === 'Identifier' && declaration.init &&
+                        isTracked(declaration.id.name)) {
+                        const functionScope = [...localScopes].reverse().find(scope => scope.kind === 'function');
+                        if (functionScope && functionScope.pendingTracked &&
+                            !(functionScope.blockedTracked && functionScope.blockedTracked.has(declaration.id.name))) {
+                            functionScope.pendingTracked.delete(declaration.id.name);
+                        }
+                    }
                     if (statement.kind === 'var' && localScopes.length > 0) {
                         const funcScope = [...localScopes].reverse().find(scope => scope.kind === 'function');
                         const selfInit = declaration.id.type === 'Identifier' && declaration.init &&
@@ -1281,7 +1329,7 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const MAX_STATIC_CALL_DEPTH = 128;
     const MAX_SCAN_INVOCATIONS_PER_FUNCTION = 64;
-    const MAX_STATIC_LOOP_ITERATIONS = 512;
+    const MAX_STATIC_LOOP_ITERATIONS = 4096;
     const MAX_TOTAL_LOOP_ITERATIONS = 10000;
     let totalLoopIterations = 0;
     const consumeLoopIteration = () => {
@@ -1628,18 +1676,17 @@ function scanStaticStyleCalls(code, options = {}) {
             ? (argEntries.unknownAll ? 'unknown' : '[' + argEntries.map(entry =>
                 entry.known ? stableSerialize(entry.value) : '?').join(',') + ']')
             : '[]';
-        const invocationKey = `${cssFile}|${argKey}|${scopeSnapshot(record.scope)}`;
+        const invocationKey = (speculativeCallDepth > 0 ? 'spec|' : '') +
+            `${cssFile}|${argKey}|${scopeSnapshot(record.scope)}`;
         let seen = invocationCache.get(fn);
         if (!seen) {
             seen = new Set();
             invocationCache.set(fn, seen);
         }
         if (seen.has(invocationKey)) return;
-        if (speculativeCallDepth === 0) {
-            if (seen.size >= MAX_SCAN_INVOCATIONS_PER_FUNCTION) return;
-            seen.add(invocationKey);
-        }
+        if (seen.size >= MAX_SCAN_INVOCATIONS_PER_FUNCTION) return;
         if (activeCallDepth >= MAX_STATIC_CALL_DEPTH) return;
+        seen.add(invocationKey);
         const fnScope = createScope(record.scope);
         hoistVariables(fn.body, fnScope);
         bindParameters(fn, argEntries || [], fnScope);
@@ -1919,13 +1966,20 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             scan(node.test, scope, varScope, cssFile);
             const branchState = snapshotScopeState(scope);
-            const consequentTerminal = Boolean(scanSpeculative(node.consequent, scope, varScope, cssFile));
+            const consequentResult = scanSpeculative(node.consequent, scope, varScope, cssFile);
             restoreScopeState(branchState);
-            const alternateTerminal = node.alternate
-                ? Boolean(scanSpeculative(node.alternate, scope, varScope, cssFile))
+            const alternateResult = node.alternate
+                ? scanSpeculative(node.alternate, scope, varScope, cssFile)
                 : false;
             restoreScopeState(branchState);
-            return consequentTerminal && alternateTerminal;
+            if (consequentResult && alternateResult) {
+                if (consequentResult === alternateResult) return consequentResult;
+                const nonJump = result => result !== 'break' && result !== 'continue';
+                if (nonJump(consequentResult) && nonJump(alternateResult)) {
+                    return consequentResult === 'throw' || alternateResult === 'throw' ? 'throw' : true;
+                }
+            }
+            return false;
         }
         if (node.type === 'ConditionalExpression') {
             const condition = evaluateKnownCondition(node.test, scopeEnv(scope));
@@ -2069,6 +2123,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!nextCondition.known) return false;
                 iterations += 1;
             }
+            invalidateSpeculativeWrites(node.body, scope);
             return false;
         }
         if (node.type === 'DoWhileStatement') {
@@ -2094,6 +2149,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!nextCondition.known) return false;
                 iterations += 1;
             }
+            invalidateSpeculativeWrites(node.body, scope);
             return false;
         }
         if (node.type === 'ForStatement') {
@@ -2140,6 +2196,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (node.update) scan(node.update, loopScope, varScope, cssFile);
                 iterations += 1;
             }
+            invalidateSpeculativeWrites(node.body, loopScope);
+            if (node.update) invalidateSpeculativeWrites(node.update, loopScope);
             return false;
         }
         if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
@@ -2209,7 +2267,10 @@ function scanStaticStyleCalls(code, options = {}) {
             if (definitelyEmpty) return false;
             if (definitelyNonEmpty) {
                 if (!knownItems || knownItems.length > MAX_STATIC_LOOP_ITERATIONS) {
+                    const itemState = snapshotScopeState(loopScope);
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
+                    restoreScopeState(itemState);
+                    invalidateSpeculativeWrites(node.body, loopScope);
                     if (bodyResult === 'break') return false;
                     if (bodyResult && bodyResult !== 'continue') return bodyResult;
                     return false;

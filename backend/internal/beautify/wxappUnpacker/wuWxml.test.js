@@ -651,3 +651,12 @@ test('HTML frames without WXML registries report only the empty source diagnosti
         fs.rmSync(dir, {recursive: true, force: true});
     }
 });
+
+
+test('stripLeadingBraceStatement skips regex literals containing braces', () => {
+    const code = '{"p_a/reg.wxs":function(){var re=/[}]/;return re;}};\nvar d_={"a":"a.wxml"};\nvar e_={"a":function(e,t,n){}};';
+    const stripped = stripLeadingBraceStatement(code);
+    assert.equal(stripped, 'var d_={"a":"a.wxml"};\nvar e_={"a":function(e,t,n){}};');
+    const extracted = extractWxmlRegistries(stripped, {});
+    assert.deepEqual(Object.keys(extracted.registries.e_), ['a']);
+});

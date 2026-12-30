@@ -866,6 +866,39 @@ function stripLeadingBraceStatement(code) {
             i++;
             continue;
         }
+        if (ch === '/' && next !== '/' && next !== '*') {
+            let previous = i - 1;
+            while (previous >= 0 && /\s/.test(code[previous])) previous -= 1;
+            const previousChar = previous >= 0 ? code[previous] : '';
+            const wordMatch = code.slice(0, i).match(/([A-Za-z_$][\w$]*)\s*$/);
+            const keywordBefore = wordMatch &&
+                ['return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete', 'void', 'new', 'else', 'do']
+                    .includes(wordMatch[1]);
+            const regexAllowed = previous < 0 ||
+                /[([{:;,=!?&|+\-*%^~<>]/.test(previousChar) || Boolean(keywordBefore);
+            if (regexAllowed) {
+                let inClass = false;
+                i += 1;
+                for (; i < code.length; i += 1) {
+                    const regexChar = code[i];
+                    if (regexChar === '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (regexChar === '[') inClass = true;
+                    else if (regexChar === ']') inClass = false;
+                    else if (regexChar === '/' && !inClass) {
+                        i += 1;
+                        while (i < code.length && /[A-Za-z]/.test(code[i])) i += 1;
+                        i -= 1;
+                        break;
+                    } else if (regexChar === '\n') {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
         if (ch === '"' || ch === "'" || ch === '`') {
             quote = ch;
             continue;

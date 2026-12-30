@@ -1323,8 +1323,12 @@ function findTagEndIndex(text) {
   return -1;
 }
 
-function isAttributeQuoteCloser(content, index) {
+let attributeQuoteBudget = 0;
+
+function isAttributeQuoteCloser(content, index, quote) {
   if (!isEscapedQuote(content, index)) return true;
+  if (attributeQuoteBudget <= 0) return quickQuoteCloser(content, index);
+  attributeQuoteBudget -= 1;
   const rest = content.slice(index + 1);
   if (/^\s*\/?>/.test(rest)) return true;
   if (/^\s*$/.test(rest)) return true;
@@ -1336,6 +1340,7 @@ function isAttributeQuoteCloser(content, index) {
 
 function scanWxmlTags(content) {
   const tags = [];
+  attributeQuoteBudget = 64;
   for (let index = 0; index < content.length; index += 1) {
     if (content.startsWith('{{', index)) {
       let depth = 1;
@@ -1459,6 +1464,7 @@ function validateWXMLStructure(content) {
 
 function parseWxmlAttributes(text) {
   const attributes = {};
+  attributeQuoteBudget = 64;
   let cursor = 0;
   while (cursor < text.length) {
     while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
