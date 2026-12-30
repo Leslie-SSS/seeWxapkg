@@ -822,6 +822,18 @@ test('reachable function and .call styles survive while dead branches fall back'
       expect: /sibling/,
       reject: /decoy|real/,
     },
+    {
+      name: 'unbound-root-marker-assignment-invalidates',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};setCssToHead=function(f){return f;};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy|real/,
+    },
+    {
+      name: 'destructured-root-marker-assignment-invalidates',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};({setCssToHead}={setCssToHead:function(f){return f;}});__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy|real/,
+    },
   ];
   for (const testCase of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), `seewx-wxss-${testCase.name}-`));
@@ -928,6 +940,32 @@ test('static table helper extraction respects shadowing, reassignment, table arg
   );
   assert.deepEqual(Object.keys(table), ['./real.wxss']);
   assert.deepEqual(table['./real.wxss'], ['.', [1], 'real{}']);
+
+  const realArray = ['.', [1], 'real{}'];
+  assert.deepEqual(
+    _internals.extractStaticStylesheetData('var _C=[".",[1],"real{}"];(function(){let _C=[".",[1],"decoy{}"];})();'),
+    realArray
+  );
+  assert.deepEqual(
+    _internals.extractStaticStylesheetData('var _C=[".",[1],"real{}"];(function({_C}){_C[0]=["decoy"];})({_C:[]});'),
+    realArray
+  );
+  assert.deepEqual(
+    _internals.extractStaticStylesheetData('var _C=[".",[1],"real{}"];(function(_C={}){_C[0]=["decoy"];})();'),
+    realArray
+  );
+  assert.throws(
+    () => _internals.extractStaticStylesheetData('(function(){var fill=function(){var _C={"./decoy":["x"]};};var fill=0;fill();})();'),
+    /No statically recoverable _C stylesheet table was found/
+  );
+  assert.throws(
+    () => _internals.extractStaticStylesheetData('(function(){function fill(){var _C={"./decoy":["x"]};}{let fill=0;fill();}})();'),
+    /No statically recoverable _C stylesheet table was found/
+  );
+  const appliedTable = _internals.extractStaticStylesheetData(
+    'var __COMMON_STYLESHEETS__={};(function(){var arr=[__COMMON_STYLESHEETS__];(function(t){t["./a"]=["x"];}).apply(null,arr);})();'
+  );
+  assert.deepEqual(appliedTable['./a'], ['x']);
 
   const depth = 24;
   let functions = '';

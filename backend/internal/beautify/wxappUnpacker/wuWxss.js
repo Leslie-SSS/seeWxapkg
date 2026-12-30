@@ -232,6 +232,7 @@ function extractStaticStylesheetData(code) {
     const env = Object.create(null);
     const localScopes = [];
     const localFunctionScopes = [];
+    const rootLocalValues = new Map();
     const activeExtractFunctions = new Set();
     const extractInvocationCache = new Map();
     const extractObjectIds = new WeakMap();
@@ -259,6 +260,40 @@ function extractStaticStylesheetData(code) {
     }
     function extractInvocationSignature(args) {
         return (args || []).map(extractArgumentSignature).join('|');
+    }
+    function localValueEnv() {
+        const resolved = Object.create(null);
+        for (const key of Object.keys(env)) resolved[key] = env[key];
+        for (const [name, value] of rootLocalValues) resolved[name] = value;
+        for (const scope of localScopes) {
+            if (!scope.values) continue;
+            for (const [name, value] of scope.values) resolved[name] = value;
+        }
+        return resolved;
+    }
+    function setLocalValue(name, value) {
+        const top = localScopes[localScopes.length - 1];
+        if (top) {
+            if (!top.values) top.values = new Map();
+            top.values.set(name, value);
+        } else {
+            rootLocalValues.set(name, value);
+        }
+    }
+    function getLocalValue(name) {
+        for (let index = localScopes.length - 1; index >= 0; index -= 1) {
+            const values = localScopes[index].values;
+            if (values && values.has(name)) return {found: true, value: values.get(name)};
+        }
+        if (rootLocalValues.has(name)) return {found: true, value: rootLocalValues.get(name)};
+        return {found: false};
+    }
+    function trackedNameForObject(value) {
+        if (!value || typeof value !== 'object') return null;
+        for (const key of Object.keys(env)) {
+            if (hasOwn(env, key) && env[key] === value && isTracked(key)) return key;
+        }
+        return null;
     }
 
     function trackedKind(name) {
@@ -359,7 +394,15 @@ function extractStaticStylesheetData(code) {
             }
             if (kind === 'none') {
                 const aliases = aliasIdentifiers(assignment.right);
-                if (!aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) return;
+                if (!aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) {
+                    try {
+                        const value = staticEvaluate(assignment.right, localValueEnv());
+                        if (value !== undefined) setLocalValue(name, value);
+                    } catch (error) {
+                        // A dynamic local value cannot be reused statically.
+                    }
+                    return;
+                }
                 try {
                     const value = evaluateStylesheetInitializer(assignment.right, name, env);
                     if (Array.isArray(value) || (value && typeof value === 'object')) {
@@ -427,10 +470,59 @@ function extractStaticStylesheetData(code) {
             if (callee.property.name === 'apply') {
                 const list = args[1];
                 if (list && list.type === 'ArrayExpression') return (list.elements || []).filter(Boolean);
+                if (list && list.type === 'Identifier') {
+                    const resolved = getLocalValue(list.name);
+                    if (resolved.found && Array.isArray(resolved.value)) {
+                        return resolved.value.map(value => {
+                            const trackedName = trackedNameForObject(value);
+                            if (trackedName) return {type: 'Identifier', name: trackedName};
+                            if (value === null || typeof value !== 'object') return {type: 'Literal', value};
+                            return {type: 'Identifier', name: list.name + '#' + extractObjectId(value)};
+                        });
+                    }
+                }
                 return [];
             }
         }
         return args;
+    }
+
+    function collectVarDeclarationNames(node, names = new Set()) {
+        if (!node || typeof node !== 'object') return names;
+        if (Array.isArray(node)) {
+            for (const item of node) collectVarDeclarationNames(item, names);
+            return names;
+        }
+        if (
+            node.type === 'FunctionDeclaration' ||
+            node.type === 'FunctionExpression' ||
+            node.type === 'ArrowFunctionExpression'
+        ) return names;
+        if (node.type === 'VariableDeclaration' && (!node.kind || node.kind === 'var')) {
+            for (const declaration of node.declarations || []) {
+                for (const name of collectPatternNames(declaration.id)) names.add(name);
+            }
+            return names;
+        }
+        for (const key of Object.keys(node)) {
+            if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+            const value = node[key];
+            if (value && typeof value === 'object') collectVarDeclarationNames(value, names);
+        }
+        return names;
+    }
+
+    function collectDirectLexicalNames(statements) {
+        const names = [];
+        if (!Array.isArray(statements)) return names;
+        for (const statement of statements) {
+            if (!statement || statement.type !== 'VariableDeclaration') continue;
+            if (statement.kind !== 'let' && statement.kind !== 'const') continue;
+            for (const declaration of statement.declarations || []) {
+                for (const name of collectPatternNames(declaration.id)) names.push(name);
+            }
+        }
+        return names;
     }
 
     function processFunctionExpression(fn, shadowed, args = []) {
@@ -450,15 +542,26 @@ function extractStaticStylesheetData(code) {
         seen.add(invocationKey);
         activeExtractFunctions.add(fn);
         const localFunctions = new Map();
-        for (const child of fn.body.body) {
+        const functionBodyStatements = fn.body.body || [];
+        for (const child of functionBodyStatements) {
             if (child.type === 'FunctionDeclaration' && child.id && child.id.name) {
                 localFunctions.set(child.id.name, child);
             } else if (child.type === 'VariableDeclaration') {
                 for (const declaration of child.declarations) {
+                    const names = collectPatternNames(declaration.id);
                     if (
                         declaration.id && declaration.id.type === 'Identifier' &&
                         declaration.init && isInlineFunction(declaration.init)
-                    ) localFunctions.set(declaration.id.name, declaration.init);
+                    ) {
+                        localFunctions.set(declaration.id.name, declaration.init);
+                    } else {
+                        for (const name of names) {
+                            if (declaration.init || localFunctions.has(name) ||
+                                localFunctionScopes.some(frame => frame.has(name))) {
+                                localFunctions.set(name, null);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -466,43 +569,57 @@ function extractStaticStylesheetData(code) {
         const parameterAliases = new Set();
         const parameterShadows = new Set();
         const savedEnvBindings = new Map();
+        for (const name of collectDirectLexicalNames(functionBodyStatements)) {
+            if (isTracked(name)) innerShadowed.add(name);
+            parameterShadows.add(name);
+        }
         const params = Array.isArray(fn.params) ? fn.params : [];
         for (let index = 0; index < params.length; index += 1) {
             const param = params[index];
-            if (!param || param.type !== 'Identifier') continue;
+            if (!param) continue;
+            const target = param.type === 'AssignmentPattern' ? param.left : param;
             const argument = args[index] || null;
-            const boundFunction = argument ? resolveInlineFunction(argument) : null;
-            if (boundFunction) {
-                localFunctions.set(param.name, boundFunction);
-            } else if (localFunctions.has(param.name)) {
-                localFunctions.set(param.name, null);
-            } else if (localFunctionScopes.some(frame => frame.has(param.name))) {
-                localFunctions.set(param.name, null);
-            } else if (argument && argument.type === 'Identifier' && !shadowed.has(argument.name) &&
-                isTracked(argument.name) && hasOwn(env, argument.name)) {
-                if (!savedEnvBindings.has(param.name)) {
-                    savedEnvBindings.set(param.name, {
-                        had: hasOwn(env, param.name),
-                        value: env[param.name],
-                    });
-                }
-                env[param.name] = env[argument.name];
-                parameterAliases.add(param.name);
-            } else if (isTracked(param.name) || (hasOwn(env, param.name) && env[param.name])) {
-                innerShadowed.add(param.name);
-                parameterShadows.add(param.name);
-            } else {
-                // Any unbound parameter must not accidentally resolve to an outer helper.
-                for (let scopeIndex = localFunctionScopes.length - 1; scopeIndex >= 0; scopeIndex -= 1) {
-                    if (localFunctionScopes[scopeIndex].has(param.name)) {
-                        localFunctions.set(param.name, null);
-                        break;
+            if (target && target.type === 'Identifier') {
+                const name = target.name;
+                const boundFunction = argument ? resolveInlineFunction(argument) : null;
+                if (boundFunction) {
+                    localFunctions.set(name, boundFunction);
+                } else if (localFunctions.has(name)) {
+                    localFunctions.set(name, null);
+                } else if (localFunctionScopes.some(frame => frame.has(name))) {
+                    localFunctions.set(name, null);
+                } else if (argument && argument.type === 'Identifier' && !shadowed.has(argument.name) &&
+                    isTracked(argument.name) && hasOwn(env, argument.name)) {
+                    if (!savedEnvBindings.has(name)) {
+                        savedEnvBindings.set(name, {
+                            had: hasOwn(env, name),
+                            value: env[name],
+                        });
+                    }
+                    env[name] = env[argument.name];
+                    parameterAliases.add(name);
+                } else if (isTracked(name) || (hasOwn(env, name) && env[name])) {
+                    innerShadowed.add(name);
+                    parameterShadows.add(name);
+                } else {
+                    // Any unbound parameter must not accidentally resolve to an outer helper.
+                    for (let scopeIndex = localFunctionScopes.length - 1; scopeIndex >= 0; scopeIndex -= 1) {
+                        if (localFunctionScopes[scopeIndex].has(name)) {
+                            localFunctions.set(name, null);
+                            break;
+                        }
                     }
                 }
+                if (boundFunction && isTracked(name)) innerShadowed.add(name);
+            } else {
+                for (const name of collectPatternNames(param)) {
+                    if (isTracked(name)) innerShadowed.add(name);
+                    parameterShadows.add(name);
+                    localFunctions.set(name, null);
+                }
             }
-            if (boundFunction && isTracked(param.name)) innerShadowed.add(param.name);
         }
-        localScopes.push({kind: 'function', aliases: parameterAliases, shadows: parameterShadows});
+        localScopes.push({kind: 'function', aliases: parameterAliases, shadows: parameterShadows, values: new Map()});
         localFunctionScopes.push(localFunctions);
         try {
             for (const child of fn.body.body) processStatement(child, innerShadowed);
@@ -540,6 +657,19 @@ function extractStaticStylesheetData(code) {
             if (statement.type === 'VariableDeclaration') {
                 for (const declaration of statement.declarations) {
                     if (declaration.init) processIIFE(declaration.init, shadowed);
+                    const names = collectPatternNames(declaration.id);
+                    if (localFunctionScopes.length > 0) {
+                        const frame = localFunctionScopes[localFunctionScopes.length - 1];
+                        for (const bindingName of names) {
+                            if (trackedKind(bindingName) !== 'none') continue;
+                            if (declaration.id.type === 'Identifier' && declaration.init && isInlineFunction(declaration.init)) {
+                                frame.set(bindingName, declaration.init);
+                            } else if (declaration.init || frame.has(bindingName) ||
+                                localFunctionScopes.some(other => other !== frame && other.has(bindingName))) {
+                                frame.set(bindingName, null);
+                            }
+                        }
+                    }
                     if (declaration.id.type !== 'Identifier' || !declaration.init || shadowed.has(declaration.id.name)) continue;
                     const name = declaration.id.name;
                     if (trackedKind(name) !== 'base') {
@@ -554,6 +684,12 @@ function extractStaticStylesheetData(code) {
                                 // A dynamic alias cannot expand the static table safely.
                             }
                             continue;
+                        }
+                        try {
+                            const value = staticEvaluate(declaration.init, localValueEnv());
+                            if (value !== undefined) setLocalValue(name, value);
+                        } catch (error) {
+                            // A dynamic local value cannot be reused statically.
                         }
                         markLocalShadow(name);
                         continue;
@@ -578,19 +714,34 @@ function extractStaticStylesheetData(code) {
             } else if (statement.type === 'BlockStatement') {
                 const nestedShadowed = new Set(shadowed);
                 const blockShadows = new Set();
+                const blockFunctions = new Map();
                 for (const child of statement.body) {
+                    if (child.type === 'FunctionDeclaration' && child.id && child.id.name) {
+                        blockFunctions.set(child.id.name, child);
+                        continue;
+                    }
                     if (child.type !== 'VariableDeclaration' || child.kind === 'var') continue;
                     for (const declaration of child.declarations) {
-                        if (declaration.id.type === 'Identifier' && isTracked(declaration.id.name)) {
-                            nestedShadowed.add(declaration.id.name);
-                            blockShadows.add(declaration.id.name);
+                        const names = collectPatternNames(declaration.id);
+                        for (const name of names) {
+                            if (isTracked(name)) {
+                                nestedShadowed.add(name);
+                                blockShadows.add(name);
+                            }
+                            if (declaration.id.type === 'Identifier' && declaration.init && isInlineFunction(declaration.init)) {
+                                blockFunctions.set(name, declaration.init);
+                            } else {
+                                blockFunctions.set(name, null);
+                            }
                         }
                     }
                 }
-                localScopes.push({kind: 'block', aliases: new Set(), shadows: blockShadows});
+                localScopes.push({kind: 'block', aliases: new Set(), shadows: blockShadows, values: new Map()});
+                localFunctionScopes.push(blockFunctions);
                 try {
                     for (const child of statement.body) processStatement(child, nestedShadowed);
                 } finally {
+                    localFunctionScopes.pop();
                     localScopes.pop();
                 }
             }
@@ -1064,9 +1215,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 const name = node.left.name;
                 const target = assignmentTargetScope(scope, name);
                 if (name === 'setCssToHead' && target === rootScope) {
-                    const hadMarker = rootScope.functions.has(name) ||
-                        Object.prototype.hasOwnProperty.call(rootScope.vars, name);
-                    if (hadMarker) markerInvalidated = true;
+                    markerInvalidated = true;
                 }
                 if (node.right && (node.right.type === 'FunctionExpression' || node.right.type === 'ArrowFunctionExpression')) {
                     target.functions.set(name, { fn: node.right, scope });
@@ -1074,6 +1223,19 @@ function scanStaticStyleCalls(code, options = {}) {
                 } else {
                     const result = tryEvaluate(node.right, scope);
                     target.vars[name] = result.known ? result.value : UNKNOWN;
+                    target.functions.delete(name);
+                }
+                scan(node.right, scope, varScope, cssFile);
+                return false;
+            }
+            if (
+                node.operator === '=' && node.left &&
+                (node.left.type === 'ObjectPattern' || node.left.type === 'ArrayPattern')
+            ) {
+                for (const name of collectPatternNames(node.left)) {
+                    const target = assignmentTargetScope(scope, name);
+                    if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
+                    target.vars[name] = UNKNOWN;
                     target.functions.delete(name);
                 }
                 scan(node.right, scope, varScope, cssFile);

@@ -151,6 +151,18 @@ test('inline HTML script extraction respects quoted attributes and ignores empty
         extractInlineScripts("abc</style a=x'>\n<script>var p=1;</script>"),
         ['var p=1;']
     );
+    assert.deepEqual(
+        extractInlineScripts('<noscript><script>var decoy=1;</script></noscript><script>var real=1;</script>'),
+        ['var real=1;']
+    );
+    assert.deepEqual(
+        extractInlineScripts('<template><script>var decoy=1;</script></template><script>var real=1;</script>'),
+        ['var real=1;']
+    );
+    assert.deepEqual(
+        extractInlineScripts('<template><template><script>var deep=1;</script></template><script>var decoy=1;</script></template><script>var real=1;</script>'),
+        ['var real=1;']
+    );
 });
 
 test('inline HTML script extraction stays linear on repeated unclosed tags', () => {

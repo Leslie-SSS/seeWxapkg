@@ -57,6 +57,18 @@ function parseJS(file) {
   });
 }
 
+function hasBadCssValueToken(source) {
+  let bad = false;
+  try {
+    csstree.tokenize(source, type => {
+      if (type === csstree.tokenTypes.BadUrl || type === csstree.tokenTypes.BadString) bad = true;
+    });
+  } catch {
+    return true;
+  }
+  return bad;
+}
+
 function parseWXSS(file) {
   if (shouldSkipParse(file)) return;
   const content = fs.readFileSync(file, 'utf8');
@@ -68,6 +80,9 @@ function parseWXSS(file) {
   // critically broken. The leading `;?` handles both `wxcs_x: v;` and the
   // `;wxcs_x: v;` shapes the compiler emits.
   const sanitized = stripWxcsDirectives(content);
+  if (hasBadCssValueToken(sanitized)) {
+    throw new Error('Invalid CSS value token in WXSS');
+  }
   let ast;
   try {
     ast = csstree.parse(sanitized, {
@@ -771,6 +786,7 @@ function validatePseudoChildren(node, children) {
     const functionalPseudoElements = new Set([
       'highlight', 'view-transition-group', 'view-transition-image-pair',
       'view-transition-old', 'view-transition-new', 'picker', 'scroll-button', 'checkmark',
+      'cue', 'cue-region',
     ]);
     if (!functionalPseudoElements.has(name)) return false;
     return children.every(child => child && (
@@ -811,7 +827,8 @@ function validatePseudoChildren(node, children) {
     }
     if (name === 'state') {
       if (children.length !== 1 || children[0].type !== 'Raw') return false;
-      return /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z_][A-Za-z0-9_-]*)$/.test(String(children[0].value || '').trim());
+      const decoded = decodeCssIdentifier(String(children[0].value || '').trim());
+      return /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z_][A-Za-z0-9_-]*)$/.test(decoded);
     }
   }
   return children.every(child => {

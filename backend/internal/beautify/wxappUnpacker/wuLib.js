@@ -276,7 +276,7 @@ function isJavaScriptScriptType(type, language) {
 function extractInlineScripts(code) {
     const scripts = [];
     const tagAt = (index, length, expected) => code.slice(index, index + length).toLowerCase() === expected;
-    const rawTextTags = ['style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes'];
+    const rawTextTags = ['style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript'];
     const findTagEnd = open => {
         let cursor = open + 1;
         if (code[cursor] === '/') cursor += 1;
@@ -319,6 +319,54 @@ function extractInlineScripts(code) {
                     // No `>` exists after this candidate, so no later candidate
                     // can close either; avoid rescanning the remainder.
                     return -1;
+                }
+            }
+            probe = code.indexOf('<', probe + 1);
+        }
+        return -1;
+    };
+    const findTemplateEnd = start => {
+        let depth = 1;
+        let probe = code.indexOf('<', start);
+        while (probe !== -1) {
+            if (code.startsWith('<!--', probe)) {
+                const close = code.indexOf('-->', probe + 4);
+                if (close === -1) return -1;
+                probe = code.indexOf('<', close + 3);
+                continue;
+            }
+            if (tagAt(probe + 1, 8, 'template')) {
+                const boundary = code[probe + 9];
+                if (!boundary || /[\s/>]/.test(boundary)) {
+                    const end = findTagEnd(probe);
+                    if (end === -1) return -1;
+                    depth += 1;
+                    probe = code.indexOf('<', end + 1);
+                    continue;
+                }
+            }
+            if (tagAt(probe + 1, 9, '/template')) {
+                const boundary = code[probe + 10];
+                if (!boundary || /[\s/>]/.test(boundary)) {
+                    const end = findTagEnd(probe);
+                    if (end === -1) return -1;
+                    depth -= 1;
+                    if (depth === 0) return end + 1;
+                    probe = code.indexOf('<', end + 1);
+                    continue;
+                }
+            }
+            if (code[probe + 1] && /[A-Za-z]/.test(code[probe + 1])) {
+                let nameEnd = probe + 1;
+                while (nameEnd < code.length && /[A-Za-z0-9-]/.test(code[nameEnd])) nameEnd += 1;
+                const name = code.slice(probe + 1, nameEnd).toLowerCase();
+                if (rawTextTags.includes(name) || name === 'script') {
+                    const end = findTagEnd(probe);
+                    if (end === -1) return -1;
+                    const rawEnd = findRawTextEnd(end + 1, name);
+                    if (rawEnd === -1) return -1;
+                    probe = code.indexOf('<', rawEnd);
+                    continue;
                 }
             }
             probe = code.indexOf('<', probe + 1);
@@ -388,7 +436,11 @@ function extractInlineScripts(code) {
             const tagName = code.slice(open + 1, nameEnd).toLowerCase();
             const end = findTagEnd(open);
             if (end === -1) break;
-            if (rawTextTags.includes(tagName)) {
+            if (tagName === 'template') {
+                const templateEnd = findTemplateEnd(end + 1);
+                if (templateEnd === -1) break;
+                position = templateEnd;
+            } else if (rawTextTags.includes(tagName)) {
                 const rawEnd = findRawTextEnd(end + 1, tagName);
                 if (rawEnd === -1) break;
                 position = rawEnd;
