@@ -234,7 +234,7 @@ function extractStaticStylesheetData(code) {
     const localFunctionScopes = [];
     const rootFunctionScope = new Map();
     const UNKNOWN_LOCAL = Symbol('unknown-local-value');
-    const MAX_EXTRACT_INVOCATIONS_PER_FUNCTION = 64;
+    const MAX_EXTRACT_INVOCATIONS_PER_FUNCTION = 1024;
     const rootLocalValues = new Map();
     const activeExtractFunctions = new Set();
     const extractInvocationCache = new Map();
@@ -590,7 +590,7 @@ function extractStaticStylesheetData(code) {
         if (assignment.operator !== '=') {
             if (!assignment.left || assignment.left.type !== 'Identifier') return;
             const name = assignment.left.name;
-            if (isTracked(name) && [...localScopes].reverse().some(scope => scope.kind === 'function' &&
+            if ([...localScopes].reverse().some(scope => scope.kind === 'function' &&
                 ((scope.pendingTracked && scope.pendingTracked.has(name)) ||
                  (scope.blockedTracked && scope.blockedTracked.has(name))))) return;
             if (shadowed.has(name) && trackedKind(name) === 'none') return;
@@ -626,9 +626,16 @@ function extractStaticStylesheetData(code) {
         }
         if (assignment.left.type === 'Identifier') {
             const name = assignment.left.name;
-            if (isTracked(name) && [...localScopes].reverse().some(scope => scope.kind === 'function' &&
-                ((scope.pendingTracked && scope.pendingTracked.has(name)) ||
-                 (scope.blockedTracked && scope.blockedTracked.has(name))))) return;
+            const functionScopes = [...localScopes].reverse().filter(scope => scope.kind === 'function');
+            if (functionScopes.some(scope => scope.blockedTracked && scope.blockedTracked.has(name))) return;
+            for (const scope of functionScopes) {
+                if (scope.pendingTracked && scope.pendingTracked.has(name)) {
+                    scope.pendingTracked.delete(name);
+                    if (scope.shadows) scope.shadows.delete(name);
+                    clearLocalValue(name);
+                    break;
+                }
+            }
             if (shadowed.has(name) && trackedKind(name) === 'none') return;
             const functionFrame = localFunctionScopes[localFunctionScopes.length - 1];
             if (functionFrame && trackedKind(name) === 'none') {
@@ -1028,10 +1035,12 @@ function extractStaticStylesheetData(code) {
                             if (!funcScope.shadows) funcScope.shadows = new Set();
                             for (const bindingName of names) {
                                 if (!isTracked(bindingName)) continue;
+                                const tableBinding = bindingName === '_C' || bindingName === '__COMMON_STYLESHEETS__';
                                 if (
                                     declaration.id.type !== 'Identifier' ||
                                     !declaration.init ||
-                                    (bindingName === '_C' && hasOwn(env, '_C'))
+                                    (bindingName === '_C' && hasOwn(env, '_C')) ||
+                                    (!tableBinding && hasOwn(env, bindingName))
                                 ) {
                                     funcScope.shadows.add(bindingName);
                                 }
@@ -1320,6 +1329,7 @@ function scanStaticStyleCalls(code, options = {}) {
     const warnDynamic = Boolean(options.warnDynamic);
     const UNKNOWN = Symbol('unknown-wxss-value');
     const invocationCache = new WeakMap();
+    const speculativeInvocationCache = new WeakMap();
     const scanFunctionIds = new WeakMap();
     let nextScanFunctionId = 1;
     const scanFunctionId = fn => {
@@ -1328,7 +1338,7 @@ function scanStaticStyleCalls(code, options = {}) {
         return scanFunctionIds.get(fn);
     };
     const MAX_STATIC_CALL_DEPTH = 128;
-    const MAX_SCAN_INVOCATIONS_PER_FUNCTION = 64;
+    const MAX_SCAN_INVOCATIONS_PER_FUNCTION = 1024;
     const MAX_STATIC_LOOP_ITERATIONS = 4096;
     const MAX_TOTAL_LOOP_ITERATIONS = 10000;
     let totalLoopIterations = 0;
@@ -1339,6 +1349,7 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     let activeCallDepth = 0;
     let speculativeCallDepth = 0;
+    const labeledLoops = new Map();
     let markerInvalidated = false;
     let found = false;
 
@@ -1676,12 +1687,12 @@ function scanStaticStyleCalls(code, options = {}) {
             ? (argEntries.unknownAll ? 'unknown' : '[' + argEntries.map(entry =>
                 entry.known ? stableSerialize(entry.value) : '?').join(',') + ']')
             : '[]';
-        const invocationKey = (speculativeCallDepth > 0 ? 'spec|' : '') +
-            `${cssFile}|${argKey}|${scopeSnapshot(record.scope)}`;
-        let seen = invocationCache.get(fn);
+        const invocationKey = `${cssFile}|${argKey}|${scopeSnapshot(record.scope)}`;
+        const cache = speculativeCallDepth > 0 ? speculativeInvocationCache : invocationCache;
+        let seen = cache.get(fn);
         if (!seen) {
             seen = new Set();
-            invocationCache.set(fn, seen);
+            cache.set(fn, seen);
         }
         if (seen.has(invocationKey)) return;
         if (seen.size >= MAX_SCAN_INVOCATIONS_PER_FUNCTION) return;
@@ -1821,8 +1832,27 @@ function scanStaticStyleCalls(code, options = {}) {
             if (node.argument) scan(node.argument, scope, varScope, cssFile);
             return node.type === 'ThrowStatement' ? 'throw' : true;
         }
-        if (node.type === 'BreakStatement') return 'break';
-        if (node.type === 'ContinueStatement') return 'continue';
+        if (node.type === 'BreakStatement') {
+            return node.label && node.label.type === 'Identifier' ? 'break:' + node.label.name : 'break';
+        }
+        if (node.type === 'ContinueStatement') {
+            return node.label && node.label.type === 'Identifier' ? 'continue:' + node.label.name : 'continue';
+        }
+        if (node.type === 'LabeledStatement' && node.body) {
+            const label = node.label && node.label.name;
+            if (['WhileStatement', 'DoWhileStatement', 'ForStatement', 'ForInStatement', 'ForOfStatement']
+                .includes(node.body.type)) {
+                labeledLoops.set(node.body, label);
+                try {
+                    return scan(node.body, scope, varScope, cssFile);
+                } finally {
+                    labeledLoops.delete(node.body);
+                }
+            }
+            const labeledResult = scan(node.body, scope, varScope, cssFile);
+            if (labeledResult === `break:${label}` || labeledResult === `continue:${label}`) return false;
+            return labeledResult;
+        }
         if (node.type === 'BlockStatement') {
             const blockScope = createScope(scope);
             prepareStatements(node.body, blockScope);
@@ -1974,7 +2004,8 @@ function scanStaticStyleCalls(code, options = {}) {
             restoreScopeState(branchState);
             if (consequentResult && alternateResult) {
                 if (consequentResult === alternateResult) return consequentResult;
-                const nonJump = result => result !== 'break' && result !== 'continue';
+                const nonJump = result => result !== 'break' && result !== 'continue' &&
+                    !String(result).startsWith('break:') && !String(result).startsWith('continue:');
                 if (nonJump(consequentResult) && nonJump(alternateResult)) {
                     return consequentResult === 'throw' || alternateResult === 'throw' ? 'throw' : true;
                 }
@@ -2109,6 +2140,9 @@ function scanStaticStyleCalls(code, options = {}) {
                 invalidateSpeculativeWrites(node.body, scope);
                 return false;
             }
+            const loopLabel = labeledLoops.get(node);
+            const isLoopBreak = result => result === 'break' || (loopLabel && result === `break:${loopLabel}`);
+            const isLoopContinue = result => result === 'continue' || (loopLabel && result === `continue:${loopLabel}`);
             let iterations = 0;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
                 if (!consumeLoopIteration()) {
@@ -2116,8 +2150,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const bodyResult = scan(node.body, scope, varScope, cssFile);
-                if (bodyResult === 'break') return false;
-                if (bodyResult && bodyResult !== 'continue') return bodyResult;
+                if (isLoopBreak(bodyResult)) return false;
+                if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!nextCondition.known) return false;
@@ -2127,10 +2161,13 @@ function scanStaticStyleCalls(code, options = {}) {
             return false;
         }
         if (node.type === 'DoWhileStatement') {
+            const loopLabel = labeledLoops.get(node);
+            const isLoopBreak = result => result === 'break' || (loopLabel && result === `break:${loopLabel}`);
+            const isLoopContinue = result => result === 'continue' || (loopLabel && result === `continue:${loopLabel}`);
             if (!consumeLoopIteration()) return false;
             const bodyResult = scan(node.body, scope, varScope, cssFile);
-            if (bodyResult === 'break') return false;
-            if (bodyResult && bodyResult !== 'continue') return bodyResult;
+            if (isLoopBreak(bodyResult)) return false;
+            if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
             scan(node.test, scope, varScope, cssFile);
             const condition = evaluateKnownCondition(node.test, scopeEnv(scope));
             if (condition.known && !condition.value) return false;
@@ -2142,8 +2179,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const repeated = scan(node.body, scope, varScope, cssFile);
-                if (repeated === 'break') return false;
-                if (repeated && repeated !== 'continue') return repeated;
+                if (isLoopBreak(repeated)) return false;
+                if (repeated && !isLoopContinue(repeated)) return repeated;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!nextCondition.known) return false;
@@ -2168,6 +2205,9 @@ function scanStaticStyleCalls(code, options = {}) {
                 scan(node.init, loopScope, lexicalInit ? loopScope : varScope, cssFile);
             }
             if (node.test) scan(node.test, loopScope, varScope, cssFile);
+            const loopLabel = labeledLoops.get(node);
+            const isLoopBreak = result => result === 'break' || (loopLabel && result === `break:${loopLabel}`);
+            const isLoopContinue = result => result === 'continue' || (loopLabel && result === `continue:${loopLabel}`);
             let iterations = 0;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
                 const condition = node.test
@@ -2191,8 +2231,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const bodyResult = scan(node.body, loopScope, varScope, cssFile);
-                if (bodyResult === 'break') return false;
-                if (bodyResult && bodyResult !== 'continue') return bodyResult;
+                if (isLoopBreak(bodyResult)) return false;
+                if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 if (node.update) scan(node.update, loopScope, varScope, cssFile);
                 iterations += 1;
             }
@@ -2242,6 +2282,9 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
             }
             const loopScope = createScope(scope);
+            const loopLabel = labeledLoops.get(node);
+            const isLoopBreak = result => result === 'break' || (loopLabel && result === `break:${loopLabel}`);
+            const isLoopContinue = result => result === 'continue' || (loopLabel && result === `continue:${loopLabel}`);
             if (node.left) {
                 if (node.left.type === 'VariableDeclaration') {
                     const lexical = node.left.kind === 'let' || node.left.kind === 'const';
@@ -2271,8 +2314,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
                     restoreScopeState(itemState);
                     invalidateSpeculativeWrites(node.body, loopScope);
-                    if (bodyResult === 'break') return false;
-                    if (bodyResult && bodyResult !== 'continue') return bodyResult;
+                    if (isLoopBreak(bodyResult)) return false;
+                    if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                     return false;
                 }
                 const bindLoopValue = value => {
@@ -2305,8 +2348,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     bindLoopValue(item);
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
-                    if (bodyResult === 'break') return false;
-                    if (bodyResult && bodyResult !== 'continue') return bodyResult;
+                    if (isLoopBreak(bodyResult)) return false;
+                    if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 }
                 return false;
             }

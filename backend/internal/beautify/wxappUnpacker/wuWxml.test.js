@@ -653,6 +653,20 @@ test('HTML frames without WXML registries report only the empty source diagnosti
 });
 
 
+test('stripLeadingBraceStatement handles regex after control blocks and nested templates', () => {
+    const cases = [
+        '{ "./a.js": function(){ if(x){y()} /}/.test(z); } }\nvar rest=1;',
+        '{ "./a.js": function(){ while(x){} /}/.test(z); } }\nvar rest=1;',
+        '{ "./a.js": function(){ {x()} /}/.test(z); } }\nvar rest=1;',
+        '{ "./a.js": function(){ if(x) /}/.test(z); } }\nvar rest=1;',
+        '{ "./a.js": function(){ var s = `a${`}`}`; } }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
+    }
+    assert.equal(stripLeadingBraceStatement('`a${`{`}``;\nvar rest=1;'), '`a${`{`}``;\nvar rest=1;');
+});
+
 test('stripLeadingBraceStatement skips regex literals containing braces', () => {
     const code = '{"p_a/reg.wxs":function(){var re=/[}]/;return re;}};\nvar d_={"a":"a.wxml"};\nvar e_={"a":function(e,t,n){}};';
     const stripped = stripLeadingBraceStatement(code);

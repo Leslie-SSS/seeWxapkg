@@ -913,6 +913,24 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /mystery|decoy/,
     },
     {
+      name: 'labeled-break-exits-outer-loop-before-unreachable-rules',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};outer: for(var i=0;i<3;i++){ for(var j=0;j<3;j++){ if(j===1) break outer; __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"i"+i+"j"+j+"{}"]); } }</script><script src="app-wxss.js"></script></head></html>',
+      expect: /^\.i0j0\{\}$/,
+      reject: /i0j1|i1j0|i2j0|sibling/,
+    },
+    {
+      name: 'labeled-loop-modern-syntax-preserved',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};outer: for(var i=0;i<1;i++){ if(window?.flag){} __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"x{}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.x\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'speculative-loop-does-not-exhaust-real-cache',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};function f(i){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"n"+i+"{}"]);} if(window.flag){for(var i=0;i<100;i++){f(i);}} f(999);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.n999\{\}/,
+      reject: /sibling/,
+    },
+    {
       name: 'speculative-recursive-call-graph-is-bounded',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};if (external) { function fib(n) { if (n <= 1) return 1; return fib(n - 1) + fib(n - 1); } fib(unknown); } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);</script><script src="app-wxss.js"></script></head></html>',
       expect: /\.real\{\}/,
@@ -1536,6 +1554,46 @@ test('static table extraction tracks mutable outer state and known switch branch
   assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
     'var _C={"./base.wxss":[".",[1],"base{}"]}; _C=getDynamic(); var t=_C; t["./after.wxss"]=[".",[1],"after{}"];',
   ].join('\n'))), ['./base.wxss']);
+
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    '(function(){ var __COMMON_STYLESHEETS__;',
+    '  __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {};',
+    '  __COMMON_STYLESHEETS__["./x.wxss"] = [".",[1],"x{}"]; })();',
+  ].join('\n'))), ['./x.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    'var __COMMON_STYLESHEETS__ = {"./real.wxss": [".",[1],"real{}"]};',
+    'var shared = __COMMON_STYLESHEETS__;',
+    '(function(){ var shared = {}; shared["./decoy.wxss"] = [".",[1],"decoy{}"]; })();',
+  ].join('\n'))), ['./real.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    'var __COMMON_STYLESHEETS__ = {"./real.wxss": [".",[1],"real{}"]};',
+    'var shared = __COMMON_STYLESHEETS__;',
+    '(function(){ var shared = window.x; shared["./decoy.wxss"] = [".",[1],"decoy{}"]; })();',
+  ].join('\n'))), ['./real.wxss']);
+});
+
+test('scanner recovers more than 64 distinct helper invocations', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-many-pages-'));
+  let calls = '';
+  for (let index = 0; index < 70; index += 1) {
+    fs.mkdirSync(path.join(directory, 'pages', `p${index}`), { recursive: true });
+    calls += `assign("pages/p${index}/index.wxss",[".",[1],"p${index}{}"]);`;
+  }
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    `<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};function assign(name,data){__wxAppCode__[name]=setCssToHead(data);}${calls}</script></head></html>`
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    for (let index = 0; index < 70; index += 1) {
+      assert.match(fs.readFileSync(path.join(directory, 'pages', `p${index}`, 'index.wxss'), 'utf8'), new RegExp(`p${index}\\{`));
+    }
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('scanner computes exact state for loops beyond old iteration caps', async () => {

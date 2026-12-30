@@ -288,6 +288,10 @@ function sanitizeModernScript(code) {
                 }
                 return output;
             }
+            if (node.type === 'LabeledStatement') {
+                if (!node.body) return ';';
+                return code.slice(node.start, node.body.start) + sanitizeNode(node.body);
+            }
             if (node.type === 'SwitchStatement') {
                 if (!node.discriminant) return ';';
                 const discriminant = sanitizeExpression(node.discriminant);

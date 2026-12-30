@@ -826,44 +826,97 @@ function doWxs(code, name) {
 // (the nnm require-map literal) that would otherwise fail the script parse at
 // statement position. Returns the input unchanged on any uncertainty so the
 // caller falls back to the existing failure diagnostics.
+function skipStringLike(code, start) {
+    const quote = code[start];
+    if (quote !== '`') {
+        let i = start + 1;
+        while (i < code.length) {
+            if (code[i] === '\\') {
+                i += 2;
+                continue;
+            }
+            if (code[i] === quote) return i + 1;
+            i += 1;
+        }
+        return i;
+    }
+    let i = start + 1;
+    while (i < code.length) {
+        const ch = code[i];
+        if (ch === '\\') {
+            i += 2;
+            continue;
+        }
+        if (ch === '`') return i + 1;
+        if (ch === '$' && code[i + 1] === '{') {
+            i += 2;
+            let depth = 1;
+            while (i < code.length && depth > 0) {
+                const exprChar = code[i];
+                const exprNext = code[i + 1];
+                if (exprChar === '/' && exprNext === '/') {
+                    while (i < code.length && code[i] !== '\n') i += 1;
+                    continue;
+                }
+                if (exprChar === '/' && exprNext === '*') {
+                    i += 2;
+                    while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+                    i += 2;
+                    continue;
+                }
+                if (exprChar === '"' || exprChar === "'" || exprChar === '`') {
+                    i = skipStringLike(code, i);
+                    continue;
+                }
+                if (exprChar === '{') depth += 1;
+                else if (exprChar === '}') depth -= 1;
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+function findRegexLiteralEnd(code, start) {
+    let i = start + 1;
+    let inClass = false;
+    while (i < code.length) {
+        const ch = code[i];
+        if (ch === '\\') {
+            i += 2;
+            continue;
+        }
+        if (ch === '\n') return -1;
+        if (ch === '[') inClass = true;
+        else if (ch === ']') inClass = false;
+        else if (ch === '/' && !inClass) {
+            i += 1;
+            while (i < code.length && /[A-Za-z]/.test(code[i])) i += 1;
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
 function stripLeadingBraceStatement(code) {
     let i = 0;
     while (i < code.length && /\s/.test(code[i])) i++;
     if (code[i] !== '{') return code;
     let depth = 0;
-    let quote = null;
-    let lineComment = false;
-    let blockComment = false;
-    for (; i < code.length; i++) {
+    while (i < code.length) {
         const ch = code[i];
         const next = code[i + 1];
-        if (lineComment) {
-            if (ch === '\n') lineComment = false;
-            continue;
-        }
-        if (blockComment) {
-            if (ch === '*' && next === '/') {
-                blockComment = false;
-                i++;
-            }
-            continue;
-        }
-        if (quote) {
-            if (ch === '\\') {
-                i++;
-                continue;
-            }
-            if (ch === quote) quote = null;
-            continue;
-        }
         if (ch === '/' && next === '/') {
-            lineComment = true;
-            i++;
+            while (i < code.length && code[i] !== '\n') i += 1;
             continue;
         }
         if (ch === '/' && next === '*') {
-            blockComment = true;
-            i++;
+            i += 2;
+            while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+            i += 2;
             continue;
         }
         if (ch === '/' && next !== '/' && next !== '*') {
@@ -874,33 +927,16 @@ function stripLeadingBraceStatement(code) {
             const keywordBefore = wordMatch &&
                 ['return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete', 'void', 'new', 'else', 'do']
                     .includes(wordMatch[1]);
-            const regexAllowed = previous < 0 ||
-                /[([{:;,=!?&|+\-*%^~<>]/.test(previousChar) || Boolean(keywordBefore);
-            if (regexAllowed) {
-                let inClass = false;
-                i += 1;
-                for (; i < code.length; i += 1) {
-                    const regexChar = code[i];
-                    if (regexChar === '\\') {
-                        i += 1;
-                        continue;
-                    }
-                    if (regexChar === '[') inClass = true;
-                    else if (regexChar === ']') inClass = false;
-                    else if (regexChar === '/' && !inClass) {
-                        i += 1;
-                        while (i < code.length && /[A-Za-z]/.test(code[i])) i += 1;
-                        i -= 1;
-                        break;
-                    } else if (regexChar === '\n') {
-                        break;
-                    }
-                }
+            const contextAllowsRegex = previous < 0 ||
+                /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar) || previousChar === ')' || Boolean(keywordBefore);
+            const regexEnd = contextAllowsRegex ? findRegexLiteralEnd(code, i) : -1;
+            if (regexEnd >= 0) {
+                i = regexEnd;
                 continue;
             }
         }
         if (ch === '"' || ch === "'" || ch === '`') {
-            quote = ch;
+            i = skipStringLike(code, i);
             continue;
         }
         if (ch === '{') {
@@ -908,11 +944,12 @@ function stripLeadingBraceStatement(code) {
         } else if (ch === '}') {
             depth--;
             if (depth === 0) {
-                i++;
-                while (i < code.length && (code[i] === ';' || /\s/.test(code[i]))) i++;
+                i += 1;
+                while (i < code.length && (code[i] === ';' || /\s/.test(code[i]))) i += 1;
                 return code.slice(i);
             }
         }
+        i += 1;
     }
     return code;
 }
