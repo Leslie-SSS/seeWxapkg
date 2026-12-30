@@ -37,26 +37,87 @@ function sanitizeModernScript(code) {
                 return false;
             }
         };
+        const canParseExpression = text => canParse('var __seewx__ = (' + text + ');');
+        const sanitizeFunctionBody = node => {
+            const header = code.slice(node.start, node.body.start);
+            let inner = '';
+            for (const statement of node.body.body) inner += sanitizeNode(statement) + '\n';
+            return header + '{\n' + inner + '}';
+        };
+        const sanitizeExpression = node => {
+            if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
+            const piece = code.slice(node.start, node.end);
+            if (canParseExpression(piece)) return piece;
+            if ((node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') &&
+                node.body && node.body.type === 'BlockStatement') {
+                return sanitizeFunctionBody(node);
+            }
+            if (node.type === 'CallExpression' && node.callee &&
+                (node.callee.type === 'FunctionExpression' || node.callee.type === 'ArrowFunctionExpression') &&
+                node.callee.body && node.callee.body.type === 'BlockStatement') {
+                const callee = sanitizeFunctionBody(node.callee);
+                return code.slice(node.start, node.callee.start) + callee + code.slice(node.callee.end, node.end);
+            }
+            return null;
+        };
+        const sanitizeDeclarator = declaration => {
+            const piece = code.slice(declaration.start, declaration.end);
+            if (canParse('var ' + piece + ';')) return piece;
+            if (!declaration.id || declaration.id.type !== 'Identifier' || !declaration.init) return null;
+            const init = sanitizeExpression(declaration.init);
+            if (init === null) return null;
+            return code.slice(declaration.start, declaration.init.start) + init + code.slice(declaration.init.end, declaration.end);
+        };
         const sanitizeNode = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return '';
             const piece = code.slice(node.start, node.end);
             if (canParse(piece)) return piece;
             if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') {
                 if (canParse('function __seewx__(){' + piece + '}')) return piece;
+                return ';';
             }
-            if (node.type === 'VariableDeclaration' && Array.isArray(node.declarations) && node.declarations.length > 1) {
-                let output = '';
-                for (const declaration of node.declarations) {
-                    const text = node.kind + ' ' + code.slice(declaration.start, declaration.end) + ';';
-                    output += canParse(text) ? text : ';';
+            if (node.type === 'VariableDeclaration') {
+                if (Array.isArray(node.declarations) && node.declarations.length > 1) {
+                    let output = '';
+                    for (const declaration of node.declarations) {
+                        const text = sanitizeDeclarator(declaration);
+                        output += text === null ? ';' : node.kind + ' ' + text + ';';
+                    }
+                    return output;
+                }
+                if (node.declarations && node.declarations.length === 1) {
+                    const text = sanitizeDeclarator(node.declarations[0]);
+                    if (text !== null) return node.kind + ' ' + text + ';';
+                }
+                return ';';
+            }
+            if ((node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
+                 node.type === 'ArrowFunctionExpression') &&
+                node.body && node.body.type === 'BlockStatement') {
+                return sanitizeFunctionBody(node);
+            }
+            if (node.type === 'BlockStatement') {
+                let inner = '';
+                for (const statement of node.body || []) inner += sanitizeNode(statement) + '\n';
+                return '{\n' + inner + '}';
+            }
+            if (node.type === 'ExpressionStatement') {
+                const expression = sanitizeExpression(node.expression);
+                if (expression === null) return ';';
+                return code.slice(node.start, node.expression.start) + expression + code.slice(node.expression.end, node.end);
+            }
+            if (node.type === 'IfStatement') {
+                const consequent = sanitizeNode(node.consequent);
+                let output = code.slice(node.start, node.consequent.start) + consequent;
+                if (node.alternate) {
+                    output += code.slice(node.consequent.end, node.alternate.start) + sanitizeNode(node.alternate);
                 }
                 return output;
             }
-            if (node.type === 'FunctionDeclaration' && node.body && node.body.type === 'BlockStatement') {
-                const header = code.slice(node.start, node.body.start);
-                let inner = '';
-                for (const statement of node.body.body) inner += sanitizeNode(statement) + '\n';
-                return header + '{\n' + inner + '}';
+            if (node.type === 'WhileStatement' || node.type === 'DoWhileStatement' ||
+                node.type === 'ForStatement' || node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+                if (!node.body) return ';';
+                return code.slice(node.start, node.body.start) + sanitizeNode(node.body);
             }
             return ';';
         };

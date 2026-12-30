@@ -260,6 +260,7 @@ function parseScriptAttributes(source) {
 function isJavaScriptScriptType(type, language) {
     const normalizedType = typeof type === 'string' ? type.trim().toLowerCase() : '';
     if (normalizedType) {
+        if (normalizedType === 'module') return true;
         return /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:jscript|livescript))(?:[0-9.]*)?(?:\s*;.*)?$/.test(normalizedType);
     }
     const normalizedLanguage = typeof language === 'string' ? language.trim().toLowerCase() : '';
@@ -327,58 +328,70 @@ function extractInlineScripts(code) {
     };
     const findTemplateEnd = start => {
         let depth = 1;
-        let probe = code.indexOf('<', start);
-        while (probe !== -1) {
-            if (code.startsWith('<!--', probe)) {
-                const after = probe + 4;
+        let probe = start;
+        while (probe < code.length) {
+            const open = code.indexOf('<', probe);
+            if (open === -1) return -1;
+            if (code.startsWith('<!--', open)) {
+                const after = open + 4;
                 if (code.startsWith('>', after)) {
-                    probe = code.indexOf('<', after + 1);
+                    probe = after + 1;
                     continue;
                 }
                 if (code.startsWith('->', after)) {
-                    probe = code.indexOf('<', after + 2);
+                    probe = after + 2;
                     continue;
                 }
                 const close = code.indexOf('-->', after);
                 if (close === -1) return -1;
-                probe = code.indexOf('<', close + 3);
+                probe = close + 3;
                 continue;
             }
-            if (tagAt(probe + 1, 8, 'template')) {
-                const boundary = code[probe + 9];
+            if (tagAt(open + 1, 9, '/template')) {
+                const boundary = code[open + 10];
                 if (!boundary || /[\s/>]/.test(boundary)) {
-                    const end = findTagEnd(probe);
-                    if (end === -1) return -1;
-                    depth += 1;
-                    probe = code.indexOf('<', end + 1);
-                    continue;
-                }
-            }
-            if (tagAt(probe + 1, 9, '/template')) {
-                const boundary = code[probe + 10];
-                if (!boundary || /[\s/>]/.test(boundary)) {
-                    const end = findTagEnd(probe);
+                    const end = findTagEnd(open);
                     if (end === -1) return -1;
                     depth -= 1;
                     if (depth === 0) return end + 1;
-                    probe = code.indexOf('<', end + 1);
+                    probe = end + 1;
                     continue;
                 }
             }
-            if (code[probe + 1] && /[A-Za-z]/.test(code[probe + 1])) {
-                let nameEnd = probe + 1;
-                while (nameEnd < code.length && /[A-Za-z0-9-]/.test(code[nameEnd])) nameEnd += 1;
-                const name = code.slice(probe + 1, nameEnd).toLowerCase();
-                if (rawTextTags.includes(name) || name === 'script') {
-                    const end = findTagEnd(probe);
+            if (tagAt(open + 1, 8, 'template')) {
+                const boundary = code[open + 9];
+                if (!boundary || /[\s/>]/.test(boundary)) {
+                    const end = findTagEnd(open);
                     if (end === -1) return -1;
+                    depth += 1;
+                    probe = end + 1;
+                    continue;
+                }
+            }
+            const next = code[open + 1];
+            if (next && /[A-Za-z]/.test(next)) {
+                let nameEnd = open + 1;
+                while (nameEnd < code.length && /[A-Za-z0-9-]/.test(code[nameEnd])) nameEnd += 1;
+                const name = code.slice(open + 1, nameEnd).toLowerCase();
+                const end = findTagEnd(open);
+                if (end === -1) return -1;
+                if (rawTextTags.includes(name) || name === 'script') {
+                    if (name === 'plaintext') return -1;
                     const rawEnd = findRawTextEnd(end + 1, name);
                     if (rawEnd === -1) return -1;
-                    probe = code.indexOf('<', rawEnd);
+                    probe = rawEnd;
                     continue;
                 }
+                probe = end + 1;
+                continue;
             }
-            probe = code.indexOf('<', probe + 1);
+            if (next === '!' || next === '?' || next === '/') {
+                const end = findTagEnd(open);
+                if (end === -1) return -1;
+                probe = end + 1;
+                continue;
+            }
+            probe = open + 1;
         }
         return -1;
     };

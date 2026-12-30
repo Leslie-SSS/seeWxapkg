@@ -460,6 +460,7 @@ function mediaGroupStartsCondition(text, open, close) {
 function validateMediaFeatureGroup(text, open, close) {
   const inner = text.slice(open + 1, close);
   if (!inner.trim()) return false;
+  if (!isValidMediaFunctionContent(text, open, close)) return false;
   try {
     csstree.parse('@media (' + inner + ') { }', {
       positions: false,
@@ -479,6 +480,7 @@ function validateMediaGroup(text, open, close, pairs) {
   if (mediaGroupStartsCondition(text, open, close)) {
     return validateMediaConditionRange(text, open + 1, close, pairs, false);
   }
+  if (!isValidMediaFunctionContent(text, open, close)) return false;
   if (validateMediaFeatureGroup(text, open, close)) return true;
   return isValidSupportsPrelude('@supports (' + text.slice(open + 1, close) + ')');
 }
@@ -707,7 +709,10 @@ function containsSupportsOperator(children) {
 
 function isValidGeneralToken(node) {
   if (!node || typeof node !== 'object') return false;
-  if (node.type === 'Raw') return false;
+  if (node.type === 'Raw') {
+    const raw = String(node.value || '');
+    return isValidMediaFunctionContent('(' + raw + ')', 0, raw.length + 1);
+  }
   if (node.type === 'Condition' && node.kind === 'supports') {
     const children = node.children ? Array.from(node.children) : [];
     if (children.length === 0 || !children.every(isValidGeneralToken)) return false;
@@ -750,14 +755,23 @@ function stripCssComments(value) {
   const text = String(value || '');
   let output = '';
   let index = 0;
-  let hadTrivia = false;
+  let pendingTrivia = false;
   while (index < text.length) {
     if (text[index] === '/' && text[index + 1] === '*') {
       const close = text.indexOf('*/', index + 2);
       if (close === -1) return null;
-      hadTrivia = true;
+      pendingTrivia = true;
       index = close + 2;
       continue;
+    }
+    if (/\s/.test(text[index])) {
+      pendingTrivia = true;
+      index += 1;
+      continue;
+    }
+    if (pendingTrivia) {
+      if (output.length > 0) output += ' ';
+      pendingTrivia = false;
     }
     if (text[index] === '\\') {
       let cursor = index + 1;
@@ -777,19 +791,13 @@ function stripCssComments(value) {
         return null;
       }
       output += text.slice(index, cursor);
-      hadTrivia = true;
       index = cursor;
-      continue;
-    }
-    if (/\s/.test(text[index])) {
-      hadTrivia = true;
-      index += 1;
       continue;
     }
     output += text[index];
     index += 1;
   }
-  return {value: output, hadTrivia};
+  return {value: output};
 }
 
 function isValidCssIdentToken(raw) {
@@ -819,8 +827,7 @@ function isValidPartPseudoRaw(raw) {
     return false;
   }
   const nonSpace = types.filter(type => type && type !== 'whitespace-token');
-  if (nonSpace.length === 0 || nonSpace.some(type => type !== 'ident-token')) return false;
-  return true;
+  return nonSpace.length > 0 && nonSpace.every(type => type === 'ident-token');
 }
 
 function isValidNthPseudo(child, allowOfSelector) {
