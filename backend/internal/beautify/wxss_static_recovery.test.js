@@ -570,15 +570,69 @@ test('HTML page styles without a static table survive when a sibling is present'
       'var __wxAppCode__ = {};',
     ].join('\n')
   );
+  const before = diagnostics.snapshot().diagnostics.length;
   const originalLog = console.log;
   console.log = () => {};
   try {
     await runWxss(directory);
+    const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+    assert.equal(added.includes('fallback.wxss.data_parse_failed'), false);
     const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
     assert.match(css, /page-c\s*\{/);
   } finally {
     console.log = originalLog;
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('reachable function and .call styles survive while dead branches fall back', async () => {
+  const cases = [
+    {
+      name: 'dead-branch',
+      frame: '<html><head><script>window.__wcc_version__=4;if(false){var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy/,
+    },
+    {
+      name: 'hoisted-function',
+      frame: '<html><head><script>window.__wcc_version__=4;init();function init(){var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"page-c{color:blue}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /page-c/,
+      reject: /sibling/,
+    },
+    {
+      name: 'dot-call-iife',
+      frame: '<html><head><script>window.__wcc_version__=4;(function(){var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"page-c{color:blue}"]);}).call(this);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /page-c/,
+      reject: /sibling/,
+    },
+  ];
+  for (const testCase of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), `seewx-wxss-${testCase.name}-`));
+    fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), testCase.frame);
+    fs.writeFileSync(
+      path.join(directory, 'app-wxss.js'),
+      [
+        'var _C = {};',
+        'var setCssToHead = function(file, _xcInvalid, info) { return file; };',
+        'var __wxAppCode__ = {};',
+        '__wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "sibling{color:green}"], undefined, {path: "./pages/c/index.wxss"});',
+      ].join('\n')
+    );
+    const before = diagnostics.snapshot().diagnostics.length;
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+      assert.equal(added.includes('fallback.wxss.data_parse_failed'), false, testCase.name);
+      const css = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+      assert.match(css, testCase.expect, testCase.name);
+      assert.doesNotMatch(css, testCase.reject, testCase.name);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   }
 });
 

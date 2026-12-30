@@ -227,7 +227,11 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       String.raw`@media screen\( and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@media screen\,and and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@\6d edia ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
+      String.raw`@\6d edia screen { .a { color: red; } }`,
+      String.raw`@\6d edia not (color) { .a { color: red; } }`,
+      String.raw`@\6d edia screen, print { .a { color: red; } }`,
       String.raw`@\73 upports ((display: grid) or (display: flex)) { .a { color: red; } }`,
+      String.raw`@\73 upports (foo) { .a { color: red; } }`,
     ];
     valid.forEach((css, index) => {
       const file = join(dir, `valid-${index}.wxss`);
@@ -254,6 +258,16 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       String.raw`@\73 upports foo bar { .a { color: red; } }`,
       String.raw`@media ((min-width: 1px) a\6e d (max-width: 2px) or (height: 3px)) { .a { color: red; } }`,
       String.raw`@media n\6ft (min-width: 1px) and (max-width: 2px) { .a { color: red; } }`,
+      '@supports ((foo) and) { }',
+      '@supports ((foo) or ) { }',
+      '@supports ((foo) or or (bar)) { }',
+      '@supports ((foo) and (bar) or (baz)) { }',
+      '@supports (not (foo) and (bar)) { }',
+      '@supports ((foo) not (bar)) { }',
+      '@media screen, { .a { color: red; } }',
+      '@media screen, print, { }',
+      '@media only screen, { }',
+      '@media screen and (color), { }',
     ];
     invalid.forEach((css, index) => {
       const file = join(dir, `invalid-${index}.wxss`);

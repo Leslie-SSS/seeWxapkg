@@ -480,8 +480,8 @@ function hasRecoverableStyleData(scriptCode) {
     } catch (error) {
         return false;
     }
-    const env = Object.create(null);
-    if (table && typeof table === 'object') env._C = table;
+    const rootScope = Object.create(null);
+    if (table && typeof table === 'object') rootScope._C = table;
     const namedFunctions = new Map();
     const scannedFunctions = new Set();
     let found = false;
@@ -489,15 +489,63 @@ function hasRecoverableStyleData(scriptCode) {
         if (Array.isArray(data)) return data.length > 0;
         return Boolean(data && typeof data === 'object' && Object.keys(data).length > 0);
     };
-    const scanFunction = fn => {
+    const copyScope = parent => {
+        const scope = Object.create(null);
+        for (const key of Object.keys(parent)) scope[key] = parent[key];
+        return scope;
+    };
+    const scanStatements = (statements, scope) => {
+        if (!Array.isArray(statements)) return;
+        for (const statement of statements) {
+            if (
+                statement && statement.type === 'FunctionDeclaration' &&
+                statement.id && statement.id.name
+            ) namedFunctions.set(statement.id.name, statement);
+        }
+        for (const statement of statements) scan(statement, scope);
+    };
+    const scanFunction = (fn, parentScope) => {
         if (found || !fn || !fn.body || scannedFunctions.has(fn)) return;
         scannedFunctions.add(fn);
-        scan(fn.body);
+        const scope = copyScope(parentScope);
+        if (fn.body.type === 'BlockStatement') scanStatements(fn.body.body, scope);
+        else scan(fn.body, scope);
     };
-    const scan = node => {
+    const scanCall = (node, scope) => {
+        const callee = node.callee;
+        if (
+            callee && callee.type === 'Identifier' &&
+            callee.name === 'setCssToHead' &&
+            node.arguments && node.arguments.length > 0
+        ) {
+            try {
+                if (hasStylePayload(staticEvaluate(node.arguments[0], scope))) found = true;
+            } catch (error) {
+                // Non-static calls cannot contribute recoverable styles.
+            }
+        }
+        if (callee && (callee.type === 'FunctionExpression' || callee.type === 'ArrowFunctionExpression')) {
+            scanFunction(callee, scope);
+        } else if (callee && callee.type === 'Identifier' && namedFunctions.has(callee.name)) {
+            scanFunction(namedFunctions.get(callee.name), scope);
+        } else if (
+            callee && callee.type === 'MemberExpression' &&
+            callee.property && callee.property.type === 'Identifier' &&
+            (callee.property.name === 'call' || callee.property.name === 'apply')
+        ) {
+            if (callee.object && (callee.object.type === 'FunctionExpression' || callee.object.type === 'ArrowFunctionExpression')) {
+                scanFunction(callee.object, scope);
+            } else if (callee.object && callee.object.type === 'Identifier' && namedFunctions.has(callee.object.name)) {
+                scanFunction(namedFunctions.get(callee.object.name), scope);
+            }
+        }
+        scan(callee, scope);
+        scan(node.arguments, scope);
+    };
+    const scan = (node, scope) => {
         if (found || !node || typeof node !== 'object') return;
         if (Array.isArray(node)) {
-            for (const item of node) scan(item);
+            for (const item of node) scan(item, scope);
             return;
         }
         if (node.type === 'FunctionDeclaration') {
@@ -515,46 +563,48 @@ function hasRecoverableStyleData(scriptCode) {
                 return;
             }
             try {
-                const value = staticEvaluate(node.init, env);
-                if (value !== undefined) env[node.id.name] = value;
+                const value = staticEvaluate(node.init, scope);
+                if (value !== undefined) scope[node.id.name] = value;
             } catch (error) {
                 // Dynamic initializers are intentionally ignored.
             }
-            scan(node.init);
+            scan(node.init, scope);
+            return;
+        }
+        if (node.type === 'IfStatement') {
+            const condition = evaluateKnownCondition(node.test, scope);
+            if (condition.known) {
+                if (condition.value) scan(node.consequent, scope);
+                else if (node.alternate) scan(node.alternate, scope);
+                return;
+            }
+            scan(node.test, scope);
+            scan(node.consequent, scope);
+            scan(node.alternate, scope);
+            return;
+        }
+        if (node.type === 'ConditionalExpression') {
+            const condition = evaluateKnownCondition(node.test, scope);
+            if (condition.known) {
+                scan(condition.value ? node.consequent : node.alternate, scope);
+                return;
+            }
+            scan(node.test, scope);
+            scan(node.consequent, scope);
+            scan(node.alternate, scope);
             return;
         }
         if (node.type === 'CallExpression') {
-            if (
-                node.callee && node.callee.type === 'Identifier' &&
-                node.callee.name === 'setCssToHead' &&
-                node.arguments && node.arguments.length > 0
-            ) {
-                try {
-                    if (hasStylePayload(staticEvaluate(node.arguments[0], env))) found = true;
-                } catch (error) {
-                    // Non-static calls cannot contribute recoverable styles.
-                }
-            }
-            if (node.callee && node.callee.type === 'Identifier' && namedFunctions.has(node.callee.name)) {
-                scanFunction(namedFunctions.get(node.callee.name));
-            } else if (
-                node.callee &&
-                (node.callee.type === 'FunctionExpression' || node.callee.type === 'ArrowFunctionExpression')
-            ) {
-                scanFunction(node.callee);
-            } else {
-                scan(node.callee);
-            }
-            scan(node.arguments);
+            scanCall(node, scope);
             return;
         }
         for (const key of Object.keys(node)) {
             if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
             const value = node[key];
-            if (value && typeof value === 'object') scan(value);
+            if (value && typeof value === 'object') scan(value, scope);
         }
     };
-    for (const statement of program.body) scan(statement);
+    scanStatements(program.body, rootScope);
     return found;
 }
 
@@ -931,8 +981,11 @@ function doWxss(dir, cb, mainDir, nowDir) {
                 try {
                     pureData = extractStaticStylesheetData(scriptCode);
                 } catch (err) {
-                    diagnostics.partial('fallback.wxss.data_parse_failed', `WXSS _C data could not be parsed statically: ${err.message}`, frameFile);
-                    console.error("WXSS extraction failed to parse _C statically. Defaulting to empty pureData.");
+                    const missingTable = /No statically recoverable _C stylesheet table/.test(err.message || '');
+                    if (!missingTable || !hasRecoverableStyleData(scriptCode)) {
+                        diagnostics.partial('fallback.wxss.data_parse_failed', `WXSS _C data could not be parsed statically: ${err.message}`, frameFile);
+                        console.error("WXSS extraction failed to parse _C statically. Defaulting to empty pureData.");
+                    }
                     pureData = Object.create(null);
                 }
             } else {

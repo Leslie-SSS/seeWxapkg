@@ -71,7 +71,7 @@ function parseWXSS(file) {
   let ast;
   try {
     ast = csstree.parse(sanitized, {
-      positions: false,
+      positions: true,
       parseValue: true,
       parseRulePrelude: true,
       onParseError(error) {
@@ -91,30 +91,28 @@ function parseWXSS(file) {
     if (!hasOnlyRecoverableConditionGrouping(sanitized)) throw error;
     return;
   }
-  if (!hasValidConditionStructure(ast)) {
+  if (!hasValidConditionStructure(ast, sanitized)) {
     throw new Error('Invalid conditional rule in WXSS');
   }
 }
 
-function hasValidConditionStructure(ast) {
+function hasValidConditionStructure(ast, source) {
   let valid = true;
   csstree.walk(ast, node => {
     if (!valid) return;
     if (node.type === 'Atrule') {
       const name = normalizeCssIdentifier(node.name);
-      const children = node.prelude && node.prelude.children ? Array.from(node.prelude.children) : [];
-      if (name === 'supports') {
-        if (children.length !== 1 || children[0].type !== 'Condition' || children[0].kind !== 'supports') {
+      if (name === 'supports' || name === 'media') {
+        if (!node.block || !node.loc || !node.block.loc) {
+          valid = false;
+          return;
+        }
+        const header = source.slice(node.loc.start.offset, node.block.loc.start.offset);
+        if (name === 'supports') {
+          if (!isValidSupportsPrelude(header)) valid = false;
+        } else if (!isValidMediaPrelude(header)) {
           valid = false;
         }
-        return;
-      }
-      if (name === 'media') {
-        if (children.length !== 1 || children[0].type !== 'MediaQueryList' ||
-            !children[0].children || children[0].children.size === 0) {
-          valid = false;
-        }
-        return;
       }
       return;
     }
@@ -123,6 +121,10 @@ function hasValidConditionStructure(ast) {
       return;
     }
     if (node.type === 'MediaQuery') {
+      if (!node.mediaType && !node.condition) {
+        valid = false;
+        return;
+      }
       if (node.mediaType && !isMediaTypeWord(decodeCssIdentifier(node.mediaType), node.mediaType)) {
         valid = false;
         return;
@@ -655,7 +657,12 @@ function isSupportsOperand(node) {
   if (node.type === 'Condition' && node.kind === 'supports') {
     if (validateSupportsCondition(node)) return true;
     const children = node.children ? Array.from(node.children) : [];
-    return children.length > 0 && children.every(isValidGeneralToken);
+    if (children.length === 0 || !children.every(isValidGeneralToken)) return false;
+    if (children.some(child =>
+      child && child.type === 'Identifier' && typeof child.name === 'string' &&
+      ['and', 'or', 'not'].includes(normalizeCssIdentifier(child.name))
+    )) return false;
+    return true;
   }
   return false;
 }
