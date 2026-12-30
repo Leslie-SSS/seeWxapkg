@@ -1294,13 +1294,34 @@ function attributesRemainderValid(text) {
   return true;
 }
 
+function findTagEndIndex(text) {
+  let cursor = 0;
+  let quote = '';
+  while (cursor < text.length) {
+    const char = text[cursor];
+    if (quote) {
+      if (char === quote && isAttributeQuoteCloser(text, cursor)) quote = '';
+      cursor += 1;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      cursor += 1;
+      continue;
+    }
+    if (char === '>') return cursor;
+    cursor += 1;
+  }
+  return -1;
+}
+
 function isAttributeQuoteCloser(content, index) {
   if (!isEscapedQuote(content, index)) return true;
   const rest = content.slice(index + 1);
   if (/^\s*\/?>/.test(rest)) return true;
   if (/^\s*$/.test(rest)) return true;
   if (!/^\s+[A-Za-z_:][\w:.-]*\s*=/.test(rest)) return false;
-  const tagEnd = rest.indexOf('>');
+  const tagEnd = findTagEndIndex(rest);
   const segment = tagEnd >= 0 ? rest.slice(0, tagEnd) : rest;
   return attributesRemainderValid(segment);
 }

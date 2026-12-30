@@ -913,6 +913,36 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /mystery|decoy/,
     },
     {
+      name: 'known-bounded-loop-over-cap-terminates-normally',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};function f(){var i=0;while(i<100){i++;}__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]);}f();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /sibling/,
+    },
+    {
+      name: 'speculative-for-update-does-not-leak-state',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};for (var i=0; window.flag; i++) {} __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"w"+i+"{}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /w\d/,
+    },
+    {
+      name: 'for-of-known-array-iterates-all-elements',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var n=0;for (var x of ["a","b"]) { n++; }__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"n"+n+"{}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.n2\{\}/,
+      reject: /\.n1\{|sibling/,
+    },
+    {
+      name: 'switch-dynamic-earlier-case-is-uncertain',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};switch(1){case unknown(): __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{}"]); break; case 1: __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{}"]); break;}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy|real/,
+    },
+    {
+      name: 'unknown-branch-lexical-let-does-not-invalidate-outer',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var key="./pages/c/index.wxss";if(unknown){let key="./decoy.wxss";}__wxAppCode__[key]=setCssToHead([".",[1],"real{}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.real\{\}/,
+      reject: /sibling/,
+    },
+    {
       name: 'while-break-stops-before-unreachable-body-code',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};var styles=[".",[1],"real{}"]; while(true){break; styles=[".",[1],"decoy{}"];} __wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);</script><script src="app-wxss.js"></script></head></html>',
       expect: /\.real\{\}/,
@@ -932,9 +962,9 @@ test('reachable function and .call styles survive while dead branches fall back'
     },
     {
       name: 'for-of-var-loop-variable-not-undefined',
-      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};for(var x of ["a"]){__wxAppCode__[x+".wxss"]=setCssToHead([".",[1],"loop{}"]);}</script><script src="app-wxss.js"></script></head></html>',
-      expect: /sibling/,
-      reject: /undefined|loop/,
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};for(var x of ["a"]){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],x+"{}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.a\{\}/,
+      reject: /undefined|sibling/,
     },
     {
       name: 'certain-throw-catch-style-recovered',
@@ -1434,6 +1464,16 @@ test('static table extraction tracks mutable outer state and known switch branch
   assert.deepEqual(_internals.extractStaticStylesheetData([
     'var _C={}; var color="red"; var color; _C["./a.wxss"]=[".",[1],color];',
   ].join('\n'))['./a.wxss'], ['.', [1], 'red']);
+
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    'var _C={}; var key="./real.wxss"; if(unknown){ let key="./decoy.wxss"; } _C[key]=[".",[1],"real{}"];',
+  ].join('\n'))), ['./real.wxss']);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    'var _C={}; switch(1){case unknown(): _C["./decoy.wxss"]=[".",[1],"decoy{}"]; break; case 1: _C["./real.wxss"]=[".",[1],"real{}"]; break;}',
+  ].join('\n'))), []);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData([
+    'var _C={"./a.wxss":[".",[1],"a{}"]}; { let alias=_C; } _C["./b.wxss"]=alias["./a.wxss"];',
+  ].join('\n'))), ['./a.wxss']);
 });
 
 test('scanner cache keys include full tracked table state', async () => {
