@@ -301,6 +301,9 @@ function extractInlineScripts(code) {
                 if (!boundary || /[\s/>]/.test(boundary)) {
                     const end = findTagEnd(probe);
                     if (end >= 0) return end + 1;
+                    // No `>` exists after this candidate, so no later candidate
+                    // can close either; avoid rescanning the remainder.
+                    return -1;
                 }
             }
             probe = code.indexOf('<', probe + 1);

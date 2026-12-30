@@ -420,7 +420,16 @@ function isValidMediaFunctionContent(text, open, close) {
     }
     if (depth === 0 && (ch === ';' || ch === '!')) return false;
   }
-  return depth === 0 && !quote && !comment;
+  if (depth !== 0 || quote || comment) return false;
+  let badToken = false;
+  try {
+    csstree.tokenize(text.slice(open + 1, close), type => {
+      if (type === csstree.tokenTypes.BadUrl || type === csstree.tokenTypes.BadString) badToken = true;
+    });
+  } catch {
+    return false;
+  }
+  return !badToken;
 }
 
 function mediaGroupStartsCondition(text, open, close) {
@@ -722,32 +731,121 @@ function isValidGeneralEnclosed(node) {
   return children.every(isValidGeneralToken);
 }
 
-function isValidSelectorSupport(value) {
-  if (!value || (value.type !== 'Selector' && value.type !== 'SelectorList')) return false;
-  let valid = true;
-  csstree.walk(value, node => {
-    if (!valid) return;
-    if (node.type === 'Raw') {
-      valid = false;
-      return;
+function isValidPartPseudoRaw(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return false;
+  // `::part()` accepts a whitespace-separated list of CSS identifiers (with escapes).
+  return /^(?:(?:-?(?:[A-Za-z_]|[^\x00-\x7f])|\\.)(?:[A-Za-z0-9_-]|[^\x00-\x7f]|\\.)*)(?:\s+(?:-?(?:[A-Za-z_]|[^\x00-\x7f])|\\.)(?:[A-Za-z0-9_-]|[^\x00-\x7f]|\\.)*)*$/.test(value);
+}
+
+function isValidNthPseudo(child, allowOfSelector) {
+  if (!child || child.type !== 'Nth') return false;
+  const nth = child.nth;
+  if (!nth) return false;
+  if (nth.type === 'Identifier') {
+    const name = normalizeCssIdentifier(nth.name);
+    if (name !== 'odd' && name !== 'even') return false;
+  } else if (nth.type !== 'AnPlusB') {
+    return false;
+  }
+  if (child.selector !== null && child.selector !== undefined) {
+    if (!allowOfSelector) return false;
+    if (!validateSelectorNode(child.selector, {relative: false, compoundOnly: false})) return false;
+  }
+  return true;
+}
+
+function validatePseudoChildren(node, children) {
+  if (children.length === 0) return false;
+  if (node.type === 'PseudoElementSelector') {
+    const name = normalizeCssIdentifier(node.name || '');
+    if (name === 'slotted') {
+      if (children.length !== 1) return false;
+      return validateSelectorNode(children[0], {relative: false, compoundOnly: true});
     }
-    if (node.type !== 'Selector') return;
+    if (name === 'part') {
+      if (children.length !== 1 || children[0].type !== 'Raw') return false;
+      return isValidPartPseudoRaw(children[0].value);
+    }
+  } else if (node.type === 'PseudoClassSelector') {
+    const name = normalizeCssIdentifier(node.name || '');
+    if (name === 'has') {
+      if (children.length !== 1) return false;
+      return validateSelectorNode(children[0], {relative: true, compoundOnly: false});
+    }
+    if (name === 'not' || name === 'is' || name === 'where' || name === 'matches' || name === 'any') {
+      if (children.length !== 1) return false;
+      return validateSelectorNode(children[0], {relative: false, compoundOnly: false});
+    }
+    if (name === 'nth-child' || name === 'nth-last-child') {
+      if (children.length !== 1) return false;
+      return isValidNthPseudo(children[0], true);
+    }
+    if (name === 'nth-of-type' || name === 'nth-last-of-type') {
+      if (children.length !== 1) return false;
+      return isValidNthPseudo(children[0], false);
+    }
+    if (name === 'lang' || name === 'dir' || name === 'state') {
+      return children.every(child => child && (child.type === 'Identifier' || child.type === 'String' || child.type === 'Raw'));
+    }
+  }
+  return children.every(child => {
+    if (!child) return false;
+    if (child.type === 'Raw') return String(child.value || '').trim().length > 0;
+    if (child.type === 'Selector' || child.type === 'SelectorList') {
+      return validateSelectorNode(child, {relative: false, compoundOnly: false});
+    }
+    if (child.type === 'Nth') return isValidNthPseudo(child, true);
+    return !['Combinator'].includes(child.type);
+  });
+}
+
+function validateSelectorNode(node, options) {
+  if (!node) return false;
+  if (node.type === 'SelectorList') {
+    const selectors = node.children ? Array.from(node.children) : [];
+    return selectors.length > 0 && selectors.every(child => validateSelectorNode(child, options));
+  }
+  if (node.type === 'Selector') {
     const children = node.children ? Array.from(node.children) : [];
-    if (children.length === 0) {
-      valid = false;
-      return;
-    }
+    if (children.length === 0) return false;
     let previousCombinator = false;
     for (let index = 0; index < children.length; index += 1) {
-      const combinator = Boolean(children[index] && children[index].type === 'Combinator');
-      if (combinator && (index === 0 || index === children.length - 1 || previousCombinator)) {
-        valid = false;
-        return;
+      const child = children[index];
+      if (!child) return false;
+      if (child.type === 'Combinator') {
+        if (options.compoundOnly) return false;
+        if (index === children.length - 1 || previousCombinator) return false;
+        if (index === 0 && !options.relative) return false;
+        previousCombinator = true;
+        continue;
       }
-      previousCombinator = combinator;
+      previousCombinator = false;
+      if (child.type === 'Raw') return false;
+      if (child.type === 'PseudoClassSelector' || child.type === 'PseudoElementSelector') {
+        if (child.children !== null && child.children !== undefined) {
+          const pseudoChildren = Array.from(child.children);
+          if (!validatePseudoChildren(child, pseudoChildren)) return false;
+        } else if (child.children === null) {
+          // Plain pseudo class such as `:hover` has no argument.
+          const original = typeof child.name === 'string' ? child.name : '';
+          if (!original) return false;
+        }
+        continue;
+      }
+      if (child.type === 'Selector' || child.type === 'SelectorList') {
+        if (!validateSelectorNode(child, {relative: false, compoundOnly: false})) return false;
+        continue;
+      }
     }
-  });
-  return valid;
+    return !previousCombinator;
+  }
+  return false;
+}
+
+function isValidSelectorSupport(value) {
+  if (!value || (value.type !== 'Selector' && value.type !== 'SelectorList')) return false;
+  return validateSelectorNode(value, {relative: false, compoundOnly: false});
 }
 
 function isSupportsOperand(node) {

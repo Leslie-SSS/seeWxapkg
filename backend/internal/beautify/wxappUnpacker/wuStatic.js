@@ -4,6 +4,7 @@
  */
 
 const esprima = require('esprima');
+const babelParser = require('@babel/parser');
 const path = require('path');
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -17,6 +18,42 @@ function parseScript(code) {
 }
 
 function sanitizeModernScript(code) {
+    let ast = null;
+    try {
+        ast = babelParser.parse(code, {
+            sourceType: 'script',
+            allowReturnOutsideFunction: true,
+            allowAwaitOutsideFunction: true,
+        });
+    } catch (error) {
+        ast = null;
+    }
+    if (ast && ast.program && Array.isArray(ast.program.body)) {
+        let output = '';
+        let cursor = 0;
+        let changed = false;
+        for (const node of ast.program.body) {
+            if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') continue;
+            if (node.start < cursor) continue;
+            const piece = code.slice(node.start, node.end);
+            let compatible = true;
+            try {
+                parseScript(piece);
+            } catch (error) {
+                compatible = false;
+            }
+            if (compatible) continue;
+            output += code.slice(cursor, node.start) + ';';
+            cursor = node.end;
+            changed = true;
+        }
+        if (!changed) return code;
+        return output + code.slice(cursor);
+    }
+    return sanitizeModernScriptTokens(code);
+}
+
+function sanitizeModernScriptTokens(code) {
     let tokens;
     try {
         tokens = esprima.tokenize(code, { range: true });

@@ -238,6 +238,9 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@media foo(a:b) { .a { color: red; } }',
       '@supports selector(.a > .b) { .a { color: red; } }',
       '@supports selector(:is(.a, .b)) { .a { color: red; } }',
+      '@supports selector(.a:has(+ .b)) { .a { color: red; } }',
+      '@supports selector(.a::part(foo bar)) { .a { color: red; } }',
+      '@media foo(url("a b")) { .a { color: red; } }',
       String.raw`@media screen\( and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@media screen\,and and ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
       String.raw`@\6d edia ((min-width: 1px) or (max-width: 2px)) { .a { color: red; } }`,
@@ -300,12 +303,16 @@ test('escaped identifiers, raw legacy values, and general-enclosed supports pars
       '@supports selector() { }',
       '@supports selector(,) { }',
       '@supports selector(>>) { }',
+      '@supports selector(.a:nth-child()) { }',
+      '@supports selector(.a::slotted(.b .c)) { }',
       '@supports (foo, and) { }',
       '@supports (foo/and) { }',
       '@supports (foo 1px and 2px) { }',
       '@media foo(;) { }',
       '@media foo(!important) { }',
       '@media foo(}) { }',
+      '@media foo(url(a b)) { }',
+      '@media foo(url(a\nb)) { }',
     ];
     invalid.forEach((css, index) => {
       const file = join(dir, `invalid-${index}.wxss`);

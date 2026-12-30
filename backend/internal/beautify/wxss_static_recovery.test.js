@@ -744,6 +744,48 @@ test('reachable function and .call styles survive while dead branches fall back'
       expect: /real/,
       reject: /sibling/,
     },
+    {
+      name: 'modern-object-literal-brace-sanitization',
+      frame: '<html><head><script>window.__wcc_version__=4;var cfg={x:window?.x}.x;var _C={};var __wxAppCode__={};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{color:blue}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /sibling/,
+    },
+    {
+      name: 'unknown-spread-preserves-earlier-parameter',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var __wxAppCode__={};function apply(styles,extra){__wxAppCode__["pages/c/index.wxss"]=setCssToHead(styles);}apply([".",[1],"real{color:blue}"],...unknownList);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /sibling/,
+    },
+    {
+      name: 'setCssToHead-apply-marker',
+      frame: '<html><head><script>window.__wcc_version__=4;var payload=[".",[1],"real{color:blue}"];__wxAppCode__["pages/c/index.wxss"]=setCssToHead.apply(null,[payload]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /sibling/,
+    },
+    {
+      name: 'setCssToHead-call-marker',
+      frame: '<html><head><script>window.__wcc_version__=4;var payload=[".",[1],"real{color:blue}"];__wxAppCode__["pages/c/index.wxss"]=setCssToHead.call(null,payload);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real/,
+      reject: /sibling/,
+    },
+    {
+      name: 'inline-function-reassignment-keeps-later-call',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};var apply=function(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"real{color:blue}"]);};apply();apply=function(){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"second{color:red}"]);};apply();</script><script src="app-wxss.js"></script></head></html>',
+      expect: /real[\s\S]*second/,
+      reject: /sibling|decoy/,
+    },
+    {
+      name: 'root-reassigned-marker-is-not-trusted',
+      frame: '<html><head><script>window.__wcc_version__=4;var setCssToHead=function(f){return f;};var __wxAppCode__={};setCssToHead=function(){};__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy|real/,
+    },
+    {
+      name: 'catch-parameter-shadows-marker',
+      frame: '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};try{throw undefined;}catch(setCssToHead){__wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"decoy{color:red}"]);}</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /decoy|real/,
+    },
   ];
   for (const testCase of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), `seewx-wxss-${testCase.name}-`));
@@ -833,6 +875,87 @@ test('static table extraction enters .call/.apply wrappers and local helpers', (
   ];
   for (const code of wrappers) {
     assert.deepEqual(_internals.extractStaticStylesheetData(code), expected);
+  }
+});
+
+test('static table helper extraction respects shadowing, reassignment, table arguments, and memoizes calls', () => {
+  assert.throws(
+    () => _internals.extractStaticStylesheetData('(function(){function fill(){var _C={"./decoy.wxss":[".",[1],"decoy{}"]};}(function(fill){fill();})(function(){});})();'),
+    /No statically recoverable _C stylesheet table was found/
+  );
+  assert.throws(
+    () => _internals.extractStaticStylesheetData('(function(){function fill(){var _C={"./decoy.wxss":[".",[1],"decoy{}"]};}fill=function(){};fill();})();'),
+    /No statically recoverable _C stylesheet table was found/
+  );
+  const table = _internals.extractStaticStylesheetData(
+    'var __COMMON_STYLESHEETS__={};(function(){function fill(t){t["./real.wxss"]=[".",[1],"real{}"];}fill(__COMMON_STYLESHEETS__);})();'
+  );
+  assert.deepEqual(Object.keys(table), ['./real.wxss']);
+  assert.deepEqual(table['./real.wxss'], ['.', [1], 'real{}']);
+
+  const depth = 24;
+  let functions = '';
+  for (let index = 0; index < depth; index += 1) {
+    functions += `function f${index}(){f${index + 1}();f${index + 1}();}`;
+  }
+  functions += `function f${depth}(){var _C={"./leaf.wxss":[".",[1],"leaf{}"]};}f0();`;
+  const started = Date.now();
+  const graphTable = _internals.extractStaticStylesheetData(`(function(){${functions}})();`);
+  assert.deepEqual(Object.keys(graphTable), ['./leaf.wxss']);
+  assert.ok(Date.now() - started < 1000, 'helper call graph should be memoized');
+});
+
+test('recursive style helper recovers styles until its known base case', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-recursive-helper-'));
+  fs.mkdirSync(path.join(directory, 'pages', '1'), { recursive: true });
+  fs.mkdirSync(path.join(directory, 'pages', '2'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    '<html><head><script>window.__wcc_version__=4;var __wxAppCode__={};function emit(n){if(n===0)return;__wxAppCode__["pages/"+n+"/index.wxss"]=setCssToHead([".",[1],"p"+n+"{color:blue}"]);emit(n-1);}emit(2);</script></head></html>'
+  );
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    assert.match(fs.readFileSync(path.join(directory, 'pages', '1', 'index.wxss'), 'utf8'), /p1\s*\{/);
+    assert.match(fs.readFileSync(path.join(directory, 'pages', '2', 'index.wxss'), 'utf8'), /p2\s*\{/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('modern syntax sanitizer preserves ASI-separated shared stylesheet declarations', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-wxss-asi-common-'));
+  fs.mkdirSync(path.join(directory, 'pages', 'c'), { recursive: true });
+  fs.writeFileSync(
+    path.join(directory, 'page-frame.html'),
+    [
+      '<html><head><script>',
+      'window.__wcc_version__=4;',
+      'const x=window?.x',
+      'var __COMMON_STYLESHEETS__={}',
+      '__COMMON_STYLESHEETS__["./shared.wxss"]=[".",[1],"shared{color:blue}"]',
+      'var __wxAppCode__={};',
+      '__wxAppCode__["pages/c/index.wxss"]=setCssToHead([[2,"./shared.wxss"]]);',
+      '</script></head></html>',
+    ].join('\n')
+  );
+  const before = diagnostics.snapshot().diagnostics.length;
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const added = diagnostics.snapshot().diagnostics.slice(before).map(item => item.code);
+    assert.equal(added.includes('fallback.wxss.unresolved_import'), false);
+    const files = listFiles(directory, '.wxss');
+    const combined = files.map(filename => fs.readFileSync(filename, 'utf8')).join('\n');
+    assert.match(combined, /shared\s*\{/);
+    const pageCss = fs.readFileSync(path.join(directory, 'pages', 'c', 'index.wxss'), 'utf8');
+    assert.match(pageCss, /shared\s*\{/);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 

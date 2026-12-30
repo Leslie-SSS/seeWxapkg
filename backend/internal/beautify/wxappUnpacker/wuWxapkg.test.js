@@ -154,5 +154,7 @@ test('inline HTML script extraction stays linear on repeated unclosed tags', () 
     const started = Date.now();
     assert.deepEqual(extractInlineScripts('<script'.repeat(50000)), []);
     assert.deepEqual(extractInlineScripts('<script>' + '</script '.repeat(50000)), []);
+    assert.deepEqual(extractInlineScripts('<style>' + '</style '.repeat(50000)), []);
+    assert.deepEqual(extractInlineScripts('<textarea>' + '</textarea '.repeat(50000)), []);
     assert.ok(Date.now() - started < 5000, 'extraction should not backtrack quadratically');
 });
