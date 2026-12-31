@@ -862,3 +862,20 @@ test('round42: template fallback tracks async/generator body context across para
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round43: template fallback tracks method contexts, ternary concise arrows, and nested concise arrows', () => {
+    const cases = [
+        '{ var s = `${({ async m(){ await /}/.test(x); } })() + `}`}`; }\nvar rest=1;',
+        '{ var s = `${({ *m(){ yield /}/.test(x); } })() + `}`}`; }\nvar rest=1;',
+        '{ var s = `${(class { async m(){ await /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${(async function(){ var o = { m(){ return await / "a/b" / 2; } }; })()}`; }\nvar rest=1;',
+        '{ var s = `${(async function(){ foo()\n{ await /\"/.test(x); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ var r = c ? async x => await /}/ : await / "a/b" / 2; return r; })()}`; }\nvar rest=1;',
+        '{ var s = `${(async x => y => 1) + await / "a/b" / 2}`; }\nvar rest=1;',
+        '{ var s = `${({ a: async x => y => 1 }) + await / "a/b" / 2}`; }\nvar rest=1;',
+        '{ var s = `${f(async x => y => 1, await / "a/b" / 2)}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

@@ -872,6 +872,11 @@ function skipStringLike(code, start) {
             let exprFunctionHeader = false;
             let exprFunctionAsync = false;
             let exprFunctionGenerator = false;
+            let exprLastMethodPrefix = false;
+            let exprLastMethodAsync = false;
+            let exprLastMethodGenerator = false;
+            let exprStarPending = false;
+            let exprTernaryDepth = 0;
             let exprPendingScope = null;
             const exprFunctionContexts = [];
             const exprCurrentFunctionContext = () => exprFunctionContexts.length > 0
@@ -927,13 +932,19 @@ function skipStringLike(code, start) {
                     i += 2;
                     continue;
                 }
+                if (!isIdentifierStartAt(code, i) && exprChar !== '*') exprStarPending = false;
                 if ((exprChar === ',' || exprChar === ';' || exprChar === ')' ||
-                    exprChar === ']' || exprChar === '}') && exprFunctionContexts.length > 0) {
-                    const topContext = exprFunctionContexts[exprFunctionContexts.length - 1];
-                    if (topContext.kind === 'concise' &&
-                        topContext.parenDepth === exprParenStack.length &&
-                        topContext.braceDepth === exprBraceStack.length &&
-                        topContext.bracketDepth === exprBracketDepth) {
+                    exprChar === ']' || exprChar === '}' || exprChar === ':') &&
+                    exprFunctionContexts.length > 0) {
+                    while (exprFunctionContexts.length > 0) {
+                        const topContext = exprFunctionContexts[exprFunctionContexts.length - 1];
+                        if (topContext.kind !== 'concise' ||
+                            topContext.parenDepth !== exprParenStack.length ||
+                            topContext.braceDepth !== exprBraceStack.length ||
+                            topContext.bracketDepth !== exprBracketDepth ||
+                            (exprChar === ':' && topContext.ternaryDepth !== exprTernaryDepth)) {
+                            break;
+                        }
                         exprFunctionContexts.pop();
                     }
                 }
@@ -976,6 +987,11 @@ function skipStringLike(code, start) {
                     const word = code.slice(startIndex, end);
                     const wasProperty = exprPropertyExpected;
                     const previousIdentifier = exprLastIdentifier;
+                    const isAsyncPrefix = previousIdentifier === 'async' && !exprLastWasProperty;
+                    const isAccessorPrefix = (previousIdentifier === 'get' || previousIdentifier === 'set') &&
+                        !exprLastWasProperty;
+                    const isGeneratorPrefix = exprStarPending && !wasProperty;
+                    exprStarPending = false;
                     const nextCharIndex = exprSkipSpace(end);
                     const nextChar = code[nextCharIndex];
                     const exprParenTop = exprParenStack.length ? exprParenStack[exprParenStack.length - 1] : null;
@@ -1038,6 +1054,7 @@ function skipStringLike(code, start) {
                                 parenDepth: exprParenStack.length,
                                 braceDepth: exprBraceStack.length,
                                 bracketDepth: exprBracketDepth,
+                                ternaryDepth: exprTernaryDepth,
                                 async: arrowAsync,
                                 generator: false,
                             });
@@ -1053,6 +1070,9 @@ function skipStringLike(code, start) {
                     exprExpectDeclarator = false;
                     exprLastIdentifier = word;
                     exprLastWasProperty = wasProperty;
+                    exprLastMethodPrefix = isAsyncPrefix || isAccessorPrefix || isGeneratorPrefix;
+                    exprLastMethodAsync = isAsyncPrefix;
+                    exprLastMethodGenerator = isGeneratorPrefix;
                     exprExpectValue = forOfOperator || contextualKeyword ||
                         (!wasProperty && REGEX_PRECEDING_KEYWORDS.has(word));
                     continue;
@@ -1140,6 +1160,9 @@ function skipStringLike(code, start) {
                         params,
                         asyncCandidate: !exprFunctionHeader && exprLastIdentifier === 'async' && !exprLastWasProperty,
                         functionContext,
+                        methodPrefix: exprLastMethodPrefix,
+                        methodAsync: exprLastMethodAsync,
+                        methodGenerator: exprLastMethodGenerator,
                         candidates: [],
                         paramDefaultActive: false,
                         defaultBraceBase: 0,
@@ -1149,6 +1172,9 @@ function skipStringLike(code, start) {
                     exprFunctionHeader = false;
                     exprFunctionAsync = false;
                     exprFunctionGenerator = false;
+                    exprLastMethodPrefix = false;
+                    exprLastMethodAsync = false;
+                    exprLastMethodGenerator = false;
                     exprExpectValue = true;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
@@ -1172,6 +1198,12 @@ function skipStringLike(code, start) {
                             } else if (closedParen.params) {
                                 functionContext = closedParen.functionContext ||
                                     {async: false, generator: false};
+                            } else if (closedParen.methodPrefix ||
+                                (looksLikeBody && !/[\r\n]/.test(code.slice(i + 1, afterParen)))) {
+                                functionContext = {
+                                    async: Boolean(closedParen.methodAsync),
+                                    generator: Boolean(closedParen.methodGenerator),
+                                };
                             }
                             exprPendingScope = {
                                 names: closedParen.candidates.slice(),
@@ -1185,6 +1217,7 @@ function skipStringLike(code, start) {
                                     parenDepth: exprParenStack.length,
                                     braceDepth: exprBraceStack.length,
                                     bracketDepth: exprBracketDepth,
+                                    ternaryDepth: exprTernaryDepth,
                                     async: Boolean(closedParen.asyncCandidate),
                                     generator: false,
                                 });
@@ -1291,7 +1324,15 @@ function skipStringLike(code, start) {
                 } else {
                     exprExpectValue = true;
                     exprExpectProperty = exprChar === '.';
-                    if (exprChar === '*' && exprFunctionHeader) exprFunctionGenerator = true;
+                    if (exprChar === '*') {
+                        exprStarPending = true;
+                        if (exprFunctionHeader) exprFunctionGenerator = true;
+                    }
+                    if (exprChar === '?' && exprNext !== '?' && exprNext !== '.') {
+                        exprTernaryDepth += 1;
+                    } else if (exprChar === ':' && exprTernaryDepth > 0) {
+                        exprTernaryDepth -= 1;
+                    }
                     if (exprChar !== '*') {
                         exprFunctionHeader = false;
                         exprFunctionAsync = false;

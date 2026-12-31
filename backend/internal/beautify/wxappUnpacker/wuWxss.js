@@ -1322,7 +1322,11 @@ function extractStaticStylesheetData(code) {
                 }
             };
             const propertyKey = property => {
-                if (!property || !property.key || property.computed) return null;
+                if (!property || !property.key) return null;
+                if (property.computed) {
+                    if (property.key.type === 'Literal') return String(property.key.value);
+                    return null;
+                }
                 if (property.key.type === 'Identifier') return property.key.name;
                 if (property.key.type === 'Literal') return String(property.key.value);
                 return null;
@@ -1344,12 +1348,12 @@ function extractStaticStylesheetData(code) {
                         if (property.type !== 'Property') continue;
                         if (property.computed) {
                             const key = propertyKey(property);
-                            if (key === keyName) {
-                                matched = property;
-                                unknownOverride = false;
-                            } else {
+                            if (key === null) {
                                 matched = null;
                                 unknownOverride = true;
+                            } else if (key === keyName) {
+                                matched = property;
+                                unknownOverride = false;
                             }
                             continue;
                         }
@@ -1734,15 +1738,13 @@ function extractStaticStylesheetData(code) {
     function ignoredStatementCompletion(stmt, depth = 0, overrides = null, getEnv = null) {
         if (!stmt || typeof stmt !== 'object' || depth > 12) return 'normal';
         const env = getEnv || localValueEnv;
-        if (stmt.type === 'ThrowStatement') {
-            return ignoredExpressionDefinitelyThrows(stmt.argument, depth, overrides, getEnv)
-                ? 'throw' : 'throw';
-        }
+        if (stmt.type === 'ThrowStatement') return 'throw';
         if (stmt.type === 'ReturnStatement') {
             return ignoredExpressionDefinitelyThrows(stmt.argument, depth, overrides, getEnv)
-                ? 'throw' : 'abrupt';
+                ? 'throw' : 'return';
         }
-        if (stmt.type === 'BreakStatement' || stmt.type === 'ContinueStatement') return 'abrupt';
+        if (stmt.type === 'BreakStatement') return 'break';
+        if (stmt.type === 'ContinueStatement') return 'continue';
         if (stmt.type === 'BlockStatement') {
             return ignoredStatementsCompletion(stmt.body, depth + 1, overrides, getEnv);
         }
@@ -1765,23 +1767,52 @@ function extractStaticStylesheetData(code) {
             const second = ignoredStatementCompletion(stmt.alternate, depth + 1, overrides, getEnv);
             return first === second ? first : 'maybe';
         }
+        if (stmt.type === 'LabeledStatement') {
+            const completion = ignoredStatementCompletion(stmt.body, depth + 1, overrides, getEnv);
+            if (completion === 'break' || completion === 'continue') return 'normal';
+            return completion;
+        }
+        if (stmt.type === 'TryStatement') {
+            let tryCompletion;
+            const blockCompletion = ignoredStatementCompletion(stmt.block, depth + 1, overrides, getEnv);
+            if (blockCompletion === 'throw') {
+                tryCompletion = stmt.handler
+                    ? ignoredStatementCompletion(stmt.handler.body, depth + 1, overrides, getEnv)
+                    : 'throw';
+            } else {
+                tryCompletion = blockCompletion;
+            }
+            if (stmt.finalizer) {
+                const finalizerCompletion = ignoredStatementCompletion(
+                    stmt.finalizer, depth + 1, overrides, getEnv);
+                if (finalizerCompletion !== 'normal') return finalizerCompletion;
+            }
+            return tryCompletion;
+        }
         if (stmt.type === 'WhileStatement' || stmt.type === 'ForStatement' || stmt.type === 'DoWhileStatement') {
+            const test = stmt.type === 'WhileStatement' || stmt.type === 'ForStatement' || stmt.type === 'DoWhileStatement'
+                ? stmt.test : null;
             const condition = stmt.type === 'ForStatement' && !stmt.test
                 ? {known: true, value: true}
-                : (stmt.type === 'DoWhileStatement'
-                    ? {known: false, value: false}
-                    : evaluateKnownCondition(stmt.test, env()));
-            if (condition.known && !condition.value && stmt.type !== 'DoWhileStatement') return 'normal';
-            const bodyCompletion = stmt.type === 'ForStatement'
-                ? ignoredStatementCompletion({
-                    type: 'BlockStatement',
-                    body: [stmt.body, ...(stmt.update ? [{type: 'ExpressionStatement', expression: stmt.update}] : [])],
-                }, depth + 1, overrides, getEnv)
-                : ignoredStatementCompletion(stmt.body, depth + 1, overrides, getEnv);
-            if (bodyCompletion === 'throw') return 'throw';
-            if (bodyCompletion === 'abrupt') return 'abrupt';
+                : evaluateKnownCondition(test, env());
+            if (stmt.type !== 'DoWhileStatement' && condition.known && !condition.value) return 'normal';
+            const bodyCompletion = ignoredStatementCompletion(stmt.body, depth + 1, overrides, getEnv);
+            if (stmt.type === 'DoWhileStatement') {
+                if (bodyCompletion === 'throw') return 'throw';
+                if (bodyCompletion === 'return') return 'return';
+                if (bodyCompletion === 'break') return 'normal';
+                if (bodyCompletion === 'maybe') return 'maybe';
+                if (condition.known && !condition.value) return 'normal';
+                return 'maybe';
+            }
+            if (bodyCompletion === 'break') return 'normal';
             if (!condition.known) return 'maybe';
-            if (condition.value) return 'maybe';
+            if (condition.value) {
+                if (bodyCompletion === 'throw') return 'throw';
+                if (bodyCompletion === 'return') return 'return';
+                if (bodyCompletion === 'maybe') return 'maybe';
+                return 'maybe';
+            }
             return 'normal';
         }
         return 'normal';
@@ -1791,9 +1822,13 @@ function extractStaticStylesheetData(code) {
         let uncertain = false;
         for (const statement of statements || []) {
             const completion = ignoredStatementCompletion(statement, depth, overrides, getEnv);
-            if (completion === 'throw') return 'throw';
-            if (completion === 'abrupt') return 'abrupt';
-            if (completion === 'maybe') uncertain = true;
+            if (completion === 'normal') continue;
+            if (completion === 'maybe') {
+                uncertain = true;
+                continue;
+            }
+            if (uncertain) return 'maybe';
+            return completion;
         }
         return uncertain ? 'maybe' : 'normal';
     }
@@ -2064,6 +2099,10 @@ function extractStaticStylesheetData(code) {
                         const control = walkPatternDefaults(property.argument);
                         if (control) return control;
                     } else {
+                        if (property.computed && property.key) {
+                            const keyControl = walkExpression(property.key);
+                            if (keyControl) return keyControl;
+                        }
                         const control = walkPatternDefaults(property.value || property);
                         if (control) return control;
                     }
@@ -2238,10 +2277,100 @@ function extractStaticStylesheetData(code) {
             }
             return null;
         };
-        const walkLoopControl = control => {
-            if (control === 'throw' || control === 'return') return control;
-            if (control && (control.startsWith('break:') || control.startsWith('continue:'))) return control;
-            return null;
+        const helperLoopLabels = new WeakMap();
+        const helperStateSignature = () => {
+            const parts = [];
+            for (const [name, value] of helperLocalValues) {
+                let description;
+                if (value === UNKNOWN_HELPER) description = '?';
+                else if (value === null) description = 'null';
+                else if (value === undefined) description = 'undefined';
+                else if (typeof value === 'object' || typeof value === 'function') description = typeof value;
+                else description = typeof value + ':' + String(value);
+                parts.push(name + '=' + description);
+            }
+            parts.sort();
+            parts.push('A:' + [...rootGlobalObjectAliases].sort().join(','));
+            parts.push('S:' + [...rootShadowedGlobalNames].sort().join(','));
+            for (const scope of localScopes) {
+                if (scope.globalObjectAliases) {
+                    parts.push('ga:' + [...scope.globalObjectAliases].sort().join(','));
+                }
+                if (scope.shadowedGlobalNames) {
+                    parts.push('gs:' + [...scope.shadowedGlobalNames].sort().join(','));
+                }
+            }
+            return parts.join('|');
+        };
+        const helperTestIsConstantTrue = (test, type) => {
+            if (type === 'ForStatement' && !test) return true;
+            if (!test) return false;
+            let hasIdentifier = false;
+            const visit = node => {
+                if (!node || typeof node !== 'object' || hasIdentifier) return;
+                if (Array.isArray(node)) {
+                    for (const item of node) visit(item);
+                    return;
+                }
+                if (node.type === 'Identifier') {
+                    hasIdentifier = true;
+                    return;
+                }
+                if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' ||
+                    node.type === 'FunctionDeclaration') return;
+                for (const key of Object.keys(node)) {
+                    if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+                    const value = node[key];
+                    if (value && typeof value === 'object') visit(value);
+                }
+            };
+            visit(test);
+            if (hasIdentifier) return false;
+            try {
+                return Boolean(staticEvaluate(test, helperEnv()));
+            } catch (error) {
+                return false;
+            }
+        };
+        const helperBodyHasBreak = body => {
+            let found = false;
+            const visit = node => {
+                if (!node || typeof node !== 'object' || found) return;
+                if (Array.isArray(node)) {
+                    for (const item of node) visit(item);
+                    return;
+                }
+                if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' ||
+                    node.type === 'FunctionDeclaration') return;
+                if (node.type === 'BreakStatement') {
+                    found = true;
+                    return;
+                }
+                for (const key of Object.keys(node)) {
+                    if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+                    const value = node[key];
+                    if (value && typeof value === 'object') visit(value);
+                }
+            };
+            visit(body);
+            return found;
+        };
+        const helperLoopBudgetExceeded = (statement, ownLabels) => {
+            for (const key of helperLocalValues.keys()) helperLocalValues.set(key, UNKNOWN_HELPER);
+            const control = walkStatement(statement.body);
+            const action = loopControlAction(control, ownLabels);
+            if (action === 'break' || action === 'continue') return null;
+            return control;
+        };
+        const loopControlAction = (control, ownLabels) => {
+            if (!control) return 'continue';
+            if (control === 'break') return 'break';
+            if (control === 'continue') return 'continue';
+            if (typeof control === 'string') {
+                if (control.startsWith('break:') && ownLabels.has(control.slice(6))) return 'break';
+                if (control.startsWith('continue:') && ownLabels.has(control.slice(9))) return 'continue';
+            }
+            return 'propagate';
         };
         const walkStatements = statements => {
             for (const statement of statements || []) {
@@ -2250,36 +2379,37 @@ function extractStaticStylesheetData(code) {
             }
             return null;
         };
-        const handleLoopBodyControl = control => {
-            if (!control) return 'continue';
-            if (control === 'break') return 'break';
-            if (control === 'continue') return 'continue';
-            return 'propagate';
-        };
         const walkWhile = statement => {
-            const MAX_HELPER_ITERATIONS = 64;
-            for (let iteration = 0; iteration < MAX_HELPER_ITERATIONS; iteration += 1) {
+            const ownLabels = helperLoopLabels.get(statement) || new Set();
+            const constantTest = helperTestIsConstantTrue(statement.test, 'WhileStatement');
+            const hasLexicalBreak = helperBodyHasBreak(statement.body);
+            let iterations = 0;
+            while (true) {
                 const testControl = walkExpression(statement.test);
                 if (testControl) return testControl;
                 const condition = evaluateKnownCondition(statement.test, helperEnv());
                 if (condition.known && !condition.value) return null;
                 if (!condition.known) {
-                    const control = runUnknownBranches([
+                    return runUnknownBranches([
                         null,
                         () => {
                             const bodyControl = walkStatement(statement.body);
-                            return bodyControl === 'break' || bodyControl === 'continue' ? null : bodyControl;
+                            const action = loopControlAction(bodyControl, ownLabels);
+                            return action === 'break' || action === 'continue' ? null : bodyControl;
                         },
                     ]);
-                    return control;
                 }
+                const beforeSignature = helperStateSignature();
                 const bodyControl = walkStatement(statement.body);
-                const action = handleLoopBodyControl(bodyControl);
+                const action = loopControlAction(bodyControl, ownLabels);
                 if (action === 'break') return null;
-                if (action === 'continue') continue;
                 if (action === 'propagate') return bodyControl;
+                if (constantTest && !hasLexicalBreak) return null;
+                const afterSignature = helperStateSignature();
+                if (afterSignature === beforeSignature) return null;
+                iterations += 1;
+                if (iterations > 100000) return helperLoopBudgetExceeded(statement, ownLabels);
             }
-            return null;
         };
         const walkFor = statement => {
             if (statement.init) {
@@ -2287,8 +2417,11 @@ function extractStaticStylesheetData(code) {
                     ? walkStatement(statement.init) : walkExpression(statement.init);
                 if (control) return control;
             }
-            const MAX_HELPER_ITERATIONS = 64;
-            for (let iteration = 0; iteration < MAX_HELPER_ITERATIONS; iteration += 1) {
+            const ownLabels = helperLoopLabels.get(statement) || new Set();
+            const constantTest = helperTestIsConstantTrue(statement.test, 'ForStatement');
+            const hasLexicalBreak = helperBodyHasBreak(statement.body);
+            let iterations = 0;
+            while (true) {
                 if (statement.test) {
                     const testControl = walkExpression(statement.test);
                     if (testControl) return testControl;
@@ -2302,34 +2435,39 @@ function extractStaticStylesheetData(code) {
                         null,
                         () => {
                             const bodyControl = walkStatement(statement.body);
-                            if (bodyControl === 'break' || bodyControl === 'continue') return null;
+                            const action = loopControlAction(bodyControl, ownLabels);
+                            if (action === 'break' || action === 'continue') return null;
                             if (bodyControl) return bodyControl;
                             if (statement.update) return walkExpression(statement.update);
                             return null;
                         },
                     ]);
                 }
+                const beforeSignature = helperStateSignature();
                 const bodyControl = walkStatement(statement.body);
-                const action = handleLoopBodyControl(bodyControl);
+                const action = loopControlAction(bodyControl, ownLabels);
                 if (action === 'break') return null;
                 if (action === 'propagate') return bodyControl;
                 if (statement.update) {
                     const updateControl = walkExpression(statement.update);
                     if (updateControl) return updateControl;
                 }
-                if (action === 'continue') continue;
+                if (constantTest && !hasLexicalBreak) return null;
+                const afterSignature = helperStateSignature();
+                if (afterSignature === beforeSignature) return null;
+                iterations += 1;
+                if (iterations > 100000) return helperLoopBudgetExceeded(statement, ownLabels);
             }
-            return null;
         };
         const walkStatement = statement => {
             if (!statement || typeof statement !== 'object') return null;
             if (statement.type === 'BlockStatement') return walkStatements(statement.body);
             if (statement.type === 'VariableDeclaration') {
                 for (const declaration of statement.declarations || []) {
-                    const defaultsControl = walkPatternDefaults(declaration.id);
-                    if (defaultsControl) return defaultsControl;
                     const initControl = walkExpression(declaration.init);
                     if (initControl) return initControl;
+                    const defaultsControl = walkPatternDefaults(declaration.id);
+                    if (defaultsControl) return defaultsControl;
                     applyGlobalDeclaration(declaration, statement.kind);
                 }
                 return null;
@@ -2365,9 +2503,12 @@ function extractStaticStylesheetData(code) {
             }
             if (statement.type === 'WhileStatement') return walkWhile(statement);
             if (statement.type === 'DoWhileStatement') {
-                for (let iteration = 0; iteration < 64; iteration += 1) {
+                const ownLabels = helperLoopLabels.get(statement) || new Set();
+                let iterations = 0;
+                while (true) {
+                    const beforeSignature = helperStateSignature();
                     const bodyControl = walkStatement(statement.body);
-                    const action = handleLoopBodyControl(bodyControl);
+                    const action = loopControlAction(bodyControl, ownLabels);
                     if (action === 'break') return null;
                     if (action === 'propagate') return bodyControl;
                     const testControl = walkExpression(statement.test);
@@ -2380,8 +2521,11 @@ function extractStaticStylesheetData(code) {
                             () => walkStatement(statement.body),
                         ]);
                     }
+                    const afterSignature = helperStateSignature();
+                    if (afterSignature === beforeSignature) return null;
+                    iterations += 1;
+                    if (iterations > 100000) return helperLoopBudgetExceeded(statement, ownLabels);
                 }
-                return null;
             }
             if (statement.type === 'ForStatement') return walkFor(statement);
             if (statement.type === 'ForInStatement' || statement.type === 'ForOfStatement') {
@@ -2440,7 +2584,7 @@ function extractStaticStylesheetData(code) {
                         const leftControl = bindLeft();
                         if (leftControl) return leftControl;
                         const bodyControl = walkStatement(statement.body);
-                        const action = handleLoopBodyControl(bodyControl);
+                        const action = loopControlAction(bodyControl, helperLoopLabels.get(statement) || new Set());
                         if (action === 'break') return null;
                         if (action === 'propagate') return bodyControl;
                     }
@@ -2462,38 +2606,54 @@ function extractStaticStylesheetData(code) {
                 }
                 const runCaseBody = switchCase => {
                     for (const item of switchCase.consequent || []) {
-                        if (item.type === 'BreakStatement' && !item.label) return null;
+                        if (item.type === 'BreakStatement' && !item.label) return 'switch-break';
                         const control = walkStatement(item);
-                        if (control === 'break') return null;
+                        if (control === 'break') return 'switch-break';
                         if (control) return control;
                     }
                     return null;
                 };
+                const caseBranch = switchCase => () => {
+                    const control = runCaseBody(switchCase);
+                    return control === 'switch-break' ? null : control;
+                };
                 if (!discriminantKnown) {
-                    const branches = cases.map(switchCase => () => runCaseBody(switchCase));
+                    const branches = cases.map(caseBranch);
                     branches.push(null);
                     return runUnknownBranches(branches);
                 }
                 let startIndex = -1;
                 let defaultIndex = -1;
+                let unknownTest = false;
+                let unknownTestIndex = -1;
                 for (let index = 0; index < cases.length; index += 1) {
                     const switchCase = cases[index];
                     if (!switchCase.test) {
                         if (defaultIndex === -1) defaultIndex = index;
                         continue;
                     }
+                    const testControl = walkExpression(switchCase.test);
+                    if (testControl) return testControl;
+                    let testKnown = false;
+                    let testValue;
                     try {
-                        if (staticEvaluate(switchCase.test, helperEnv()) === discriminant) {
-                            startIndex = index;
-                            break;
-                        }
+                        testValue = staticEvaluate(switchCase.test, helperEnv());
+                        testKnown = true;
                     } catch (error) {
-                        startIndex = -2;
+                        testKnown = false;
+                    }
+                    if (!testKnown) {
+                        unknownTest = true;
+                        unknownTestIndex = index;
+                        break;
+                    }
+                    if (testValue === discriminant) {
+                        startIndex = index;
                         break;
                     }
                 }
-                if (startIndex === -2) {
-                    const branches = cases.map(switchCase => () => runCaseBody(switchCase));
+                if (unknownTest) {
+                    const branches = cases.slice(unknownTestIndex).map(caseBranch);
                     branches.push(null);
                     return runUnknownBranches(branches);
                 }
@@ -2501,6 +2661,7 @@ function extractStaticStylesheetData(code) {
                 if (startIndex === -1) return null;
                 for (let index = startIndex; index < cases.length; index += 1) {
                     const control = runCaseBody(cases[index]);
+                    if (control === 'switch-break') return null;
                     if (control) return control;
                 }
                 return null;
@@ -2549,6 +2710,17 @@ function extractStaticStylesheetData(code) {
                 while (target && target.type === 'LabeledStatement' && target.body) {
                     if (target.label && target.label.name) labels.push(target.label.name);
                     target = target.body;
+                }
+                if (target && ['WhileStatement', 'DoWhileStatement', 'ForStatement',
+                    'ForInStatement', 'ForOfStatement'].includes(target.type)) {
+                    const previousLabels = helperLoopLabels.get(target);
+                    helperLoopLabels.set(target, new Set([...(previousLabels || []), ...labels]));
+                    try {
+                        return walkStatement(target);
+                    } finally {
+                        if (previousLabels) helperLoopLabels.set(target, previousLabels);
+                        else helperLoopLabels.delete(target);
+                    }
                 }
                 const control = walkStatement(target);
                 if (control === 'break' || control === 'continue') return null;
@@ -3013,16 +3185,49 @@ function scanStaticStyleCalls(code, options = {}) {
         const owner = bindingScopeFor(scope, name);
         if (owner && owner.iteratorAugmented) owner.iteratorAugmented.delete(name);
     };
+    const ITERABLE_PROTOTYPE_OWNERS = new Set([
+        'Array', 'String', 'Map', 'Set',
+        'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+        'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+    ]);
+    const iteratorMemberObjectName = node => {
+        if (!node || node.type !== 'MemberExpression' || !node.computed) return null;
+        if (!node.object || node.object.type !== 'Identifier') return null;
+        if (!node.property || node.property.type !== 'MemberExpression') return null;
+        if (!node.property.object || node.property.object.type !== 'Identifier' ||
+            node.property.object.name !== 'Symbol') return null;
+        if (!node.property.property || node.property.property.type !== 'Identifier' ||
+            node.property.property.name !== 'iterator') return null;
+        return node.object.name;
+    };
+    const sameIteratorMember = (left, right) => {
+        const leftName = iteratorMemberObjectName(left);
+        return Boolean(leftName && leftName === iteratorMemberObjectName(right));
+    };
     const iteratorAugmentationIsCallable = (expression, scope) => {
         if (!expression) return false;
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
             expression.type === 'FunctionDeclaration') return true;
+        if (expression.type === 'LogicalExpression') {
+            const rightCallable = iteratorAugmentationIsCallable(expression.right, scope);
+            const leftIteratorName = iteratorMemberObjectName(expression.left);
+            if (leftIteratorName) {
+                const leftAugmented = isIteratorAugmented(scope, leftIteratorName);
+                if (expression.operator === '&&') return leftAugmented && rightCallable;
+                return leftAugmented || rightCallable;
+            }
+            const leftCallable = iteratorAugmentationIsCallable(expression.left, scope);
+            if (expression.operator === '&&') return leftCallable && rightCallable;
+            return leftCallable || rightCallable;
+        }
         if (expression.type === 'Identifier') {
             const evaluated = tryEvaluate(expression, scope);
             if (evaluated.known) return typeof evaluated.value === 'function';
             return Boolean(lookupFunction(scope, expression.name));
         }
         if (expression.type === 'MemberExpression') {
+            const iteratorName = iteratorMemberObjectName(expression);
+            if (iteratorName) return isIteratorAugmented(scope, iteratorName);
             const evaluated = tryEvaluate(expression, scope);
             if (evaluated.known) return typeof evaluated.value === 'function';
             if (expression.computed && expression.property &&
@@ -3032,6 +3237,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 expression.property.property && expression.property.property.type === 'Identifier' &&
                 expression.property.property.name === 'iterator' &&
                 expression.object && expression.object.type === 'MemberExpression' &&
+                expression.object.object && expression.object.object.type === 'Identifier' &&
+                ITERABLE_PROTOTYPE_OWNERS.has(expression.object.object.name) &&
                 expression.object.property && expression.object.property.type === 'Identifier' &&
                 expression.object.property.name === 'prototype') {
                 return true;
@@ -3204,7 +3411,16 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         const varPart = [...resolved].map(([key, value]) => `${key}=${stableSerialize(value)}`).join(';');
         const fnPart = [...resolvedFunctions].map(([key, id]) => `${key}:fn=${id}`).join(';');
-        return varPart + (varPart && fnPart ? ';' : '') + fnPart;
+        const augmentedPart = [];
+        let scopeDepth = 0;
+        for (let current = scope; current; current = current.parent, scopeDepth += 1) {
+            if (current.iteratorAugmented && current.iteratorAugmented.size > 0) {
+                augmentedPart.push(`#${scopeDepth}:${[...current.iteratorAugmented].sort().join(',')}`);
+            }
+        }
+        const augPart = augmentedPart.join(';');
+        return varPart + (varPart && fnPart ? ';' : '') + fnPart +
+            (augPart ? (varPart || fnPart ? ';' : '') + 'aug=' + augPart : '');
     };
     const lookupFunction = (scope, name) => {
         for (let current = scope; current; current = current.parent) {
@@ -3600,7 +3816,6 @@ function scanStaticStyleCalls(code, options = {}) {
         const id = declaration.id;
         const init = declaration.init;
         if (id && id.type === 'Identifier') {
-            clearIteratorAugmented(scope, id.name);
             if (!init) {
                 if (!targetScope.functions.has(id.name) &&
                     !Object.prototype.hasOwnProperty.call(targetScope.vars, id.name)) {
@@ -3608,6 +3823,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 return false;
             }
+            const selfReference = init.type === 'Identifier' && init.name === id.name;
+            if (!selfReference) clearIteratorAugmented(scope, id.name);
             if (init.type === 'FunctionExpression' || init.type === 'ArrowFunctionExpression') {
                 targetScope.functions.set(id.name, { fn: init, scope });
                 delete targetScope.vars[id.name];
@@ -3795,7 +4012,15 @@ function scanStaticStyleCalls(code, options = {}) {
         return true;
     }
 
-    function loopBodyCanBreakOut(bodyNode, ownLabels) {
+    function loopBodyCanBreakOut(bodyNode, ownLabels, scope) {
+        let switchEnv = Object.create(null);
+        if (scope) {
+            try {
+                switchEnv = scopeEnv(scope);
+            } catch (error) {
+                switchEnv = Object.create(null);
+            }
+        }
         const labels = ownLabels || new Set();
         const outerLabels = new Set();
         for (const active of activeBreakLabels) {
@@ -3870,7 +4095,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 let discriminant;
                 let discriminantKnown = false;
                 try {
-                    discriminant = staticEvaluate(node.discriminant, Object.create(null));
+                    discriminant = staticEvaluate(node.discriminant, switchEnv);
                     discriminantKnown = true;
                 } catch (error) {
                     discriminantKnown = false;
@@ -3901,7 +4126,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         continue;
                     }
                     try {
-                        if (staticEvaluate(switchCase.test, Object.create(null)) === discriminant) {
+                        if (staticEvaluate(switchCase.test, switchEnv) === discriminant) {
                             startIndex = index;
                             break;
                         }
@@ -4119,21 +4344,28 @@ function scanStaticStyleCalls(code, options = {}) {
             return false;
         }
         if (node.type === 'AssignmentExpression') {
-            if (node.left && node.left.type === 'MemberExpression' && node.left.computed &&
-                node.left.object && node.left.object.type === 'Identifier' &&
-                node.left.property && node.left.property.type === 'MemberExpression' &&
-                node.left.property.object && node.left.property.object.type === 'Identifier' &&
-                node.left.property.object.name === 'Symbol' &&
-                node.left.property.property && node.left.property.property.type === 'Identifier' &&
-                node.left.property.property.name === 'iterator') {
-                if (node.operator === '=' && iteratorAugmentationIsCallable(node.right, scope)) {
-                    markIteratorAugmented(scope, node.left.object.name);
-                } else {
-                    clearIteratorAugmented(scope, node.left.object.name);
+            const iteratorTargetName = iteratorMemberObjectName(node.left);
+            if (iteratorTargetName) {
+                const wasAugmented = isIteratorAugmented(scope, iteratorTargetName);
+                let shouldAugment = false;
+                if (sameIteratorMember(node.left, node.right)) {
+                    shouldAugment = wasAugmented;
+                } else if (node.operator === '=') {
+                    shouldAugment = iteratorAugmentationIsCallable(node.right, scope);
+                } else if (node.operator === '||=' || node.operator === '??=') {
+                    shouldAugment = wasAugmented || iteratorAugmentationIsCallable(node.right, scope);
+                } else if (node.operator === '&&=') {
+                    shouldAugment = wasAugmented && iteratorAugmentationIsCallable(node.right, scope);
                 }
+                if (shouldAugment) markIteratorAugmented(scope, iteratorTargetName);
+                else clearIteratorAugmented(scope, iteratorTargetName);
             }
             if (node.operator !== '=' && node.left && node.left.type === 'Identifier') {
                 const name = node.left.name;
+                if (node.right && node.right.type === 'Identifier' && node.right.name === name &&
+                    (node.operator === '||=' || node.operator === '&&=' || node.operator === '??=')) {
+                    return false;
+                }
                 const target = assignmentTargetScope(scope, name);
                 if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
                 const previous = tryEvaluate(node.left, scope);
@@ -4165,6 +4397,9 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             if (node.operator === '=' && node.left && node.left.type === 'Identifier') {
                 const name = node.left.name;
+                if (node.right && node.right.type === 'Identifier' && node.right.name === name) {
+                    return false;
+                }
                 const target = assignmentTargetScope(scope, name);
                 if (name === 'setCssToHead' && target === rootScope) {
                     markerInvalidated = true;
@@ -4311,6 +4546,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 let dynamicBeforeMatch = false;
                 for (let index = 0; index < cases.length; index += 1) {
                     if (!cases[index].test) continue;
+                    const testResult = scan(cases[index].test, scope, varScope, cssFile);
+                    if (testResult) return testResult;
                     const testValue = tryEvaluate(cases[index].test, scope);
                     if (!testValue.known) {
                         dynamicBeforeMatch = true;
@@ -4444,7 +4681,7 @@ function scanStaticStyleCalls(code, options = {}) {
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             const constantTrue = isAlwaysTruthyLoopTest(node.test, scope, node.body, null);
-            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set());
+            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set(), scope);
             const bodyCanBreak = breakTargets.own;
             const outerBreakLabels = breakTargets.outer;
             const outerBreakResult = () => makeTerminalResult(
@@ -4496,7 +4733,7 @@ function scanStaticStyleCalls(code, options = {}) {
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             const constantTrue = isAlwaysTruthyLoopTest(node.test, scope, node.body, null);
-            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set());
+            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set(), scope);
             const bodyCanBreak = breakTargets.own;
             const outerBreakLabels = breakTargets.outer;
             const outerBreakResult = () => makeTerminalResult(
@@ -4582,7 +4819,7 @@ function scanStaticStyleCalls(code, options = {}) {
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             const constantTrue = isAlwaysTruthyLoopTest(node.test, loopScope, node.body, node.update);
-            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set());
+            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set(), loopScope);
             const bodyCanBreak = breakTargets.own;
             const outerBreakLabels = breakTargets.outer;
             const outerBreakResult = () => makeTerminalResult(
