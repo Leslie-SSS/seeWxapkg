@@ -556,6 +556,34 @@ function extractStaticStylesheetData(code) {
         return null;
     }
 
+    function resolveSharedArgumentValue(node) {
+        if (!node) return null;
+        let value = null;
+        try {
+            value = staticEvaluate(node, localValueEnv());
+        } catch (error) {
+            value = null;
+        }
+        if (value && typeof value === 'object' && trackedNameForObject(value)) return value;
+        if (node.type === 'ConditionalExpression') {
+            const consequent = resolveSharedArgumentValue(node.consequent);
+            const alternate = resolveSharedArgumentValue(node.alternate);
+            if (consequent && consequent === alternate) return consequent;
+            return null;
+        }
+        if (node.type === 'MemberExpression') {
+            const property = node.property;
+            const key = property && !node.computed && property.type === 'Identifier'
+                ? property.name
+                : property && property.type === 'Literal' ? String(property.value) : null;
+            if (key && hasOwn(env, key) && isTracked(key) &&
+                env[key] && typeof env[key] === 'object' && trackedNameForObject(env[key])) {
+                return env[key];
+            }
+        }
+        return null;
+    }
+
     function currentFunctionParameterIsShared(name) {
         for (let index = localScopes.length - 1; index >= 0; index -= 1) {
             if (localScopes[index].kind === 'function') {
@@ -806,6 +834,22 @@ function extractStaticStylesheetData(code) {
             }
             if (shadowed.has(name)) return;
             const kind = trackedKind(name);
+            if (kind === 'base' && currentFunctionParameterIsShared(name)) {
+                const rhsAliases = aliasIdentifiers(assignment.right);
+                const rhsAliasesShared = rhsAliases.some(alias =>
+                    alias !== name && isTracked(alias) && hasOwn(env, alias));
+                if (!rhsAliasesShared) {
+                    let value = null;
+                    try {
+                        value = evaluateStylesheetInitializer(assignment.right, name, env);
+                    } catch (error) {
+                        value = null;
+                    }
+                    if (!Array.isArray(value) && (!value || typeof value !== 'object')) value = {};
+                    markAlias(name, value, 'assign');
+                    return;
+                }
+            }
             if (kind === 'base' && reassignTrackedAlias(name, assignment)) return;
             if (kind === 'local') {
                 const aliases = aliasIdentifiers(assignment.right);
@@ -1015,21 +1059,11 @@ function extractStaticStylesheetData(code) {
             if (!param) continue;
             const target = param.type === 'AssignmentPattern' ? param.left : param;
             const argument = args[index] || null;
-            if (target && target.type === 'Identifier' && argument) {
+            if (target && target.type === 'Identifier') {
+                const effectiveArgument = argument || (param.type === 'AssignmentPattern' ? param.right : null);
                 try {
-                    const argumentValue = argument.type === 'Identifier' &&
-                        hasOwn(env, argument.name) && !shadowed.has(argument.name) &&
-                        isTracked(argument.name)
-                        ? env[argument.name]
-                        : staticEvaluate(argument, localValueEnv());
-                    if (argumentValue && typeof argumentValue === 'object') {
-                        for (const trackedName of tracked) {
-                            if (hasOwn(env, trackedName) && env[trackedName] === argumentValue) {
-                                paramSharedAliases.add(target.name);
-                                break;
-                            }
-                        }
-                    }
+                    const argumentValue = resolveSharedArgumentValue(effectiveArgument);
+                    if (argumentValue) paramSharedAliases.add(target.name);
                 } catch (error) {
                     // Dynamic arguments cannot be proven to alias the shared table.
                 }
@@ -1560,10 +1594,8 @@ function scanStaticStyleCalls(code, options = {}) {
     const tryThrowStack = [];
     const loopContextStack = [];
     const markThrowUpward = () => {
-        for (let index = tryThrowStack.length - 1; index >= 0; index -= 1) {
-            const entry = tryThrowStack[index];
-            entry.mayThrow = true;
-            if (entry.functionBoundary || entry.hasHandler) break;
+        if (tryThrowStack.length > 0) {
+            tryThrowStack[tryThrowStack.length - 1].mayThrow = true;
         }
     };
     const replayThrow = () => markThrowUpward();
@@ -1875,9 +1907,20 @@ function scanStaticStyleCalls(code, options = {}) {
             }
         }
     };
+    const recordedCallKeys = new Set();
     const recordCallData = (data, cssFile) => {
         if (speculativeCallDepth > 0) return;
         if (hasStylePayload(data)) found = true;
+        let callKey = null;
+        try {
+            callKey = cssFile + '\u0000' + stableSerialize(data);
+        } catch (error) {
+            callKey = null;
+        }
+        if (callKey !== null) {
+            if (recordedCallKeys.has(callKey)) return;
+            recordedCallKeys.add(callKey);
+        }
         if (onCall) {
             try {
                 onCall(cssFile, data);
@@ -2100,6 +2143,22 @@ function scanStaticStyleCalls(code, options = {}) {
             return false;
         }
         if (node.type === 'CallExpression' && names.size > 0) return true;
+        if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+            if (node.left) {
+                if (node.left.type === 'VariableDeclaration') {
+                    for (const declaration of node.left.declarations || []) {
+                        for (const name of collectPatternNames(declaration.id)) {
+                            if (names.has(name)) return true;
+                        }
+                    }
+                } else if (nodeReferencesAnyName(node.left, names)) {
+                    return true;
+                }
+            }
+            if (node.right && nodeMutatesNames(node.right, names)) return true;
+            if (node.body && nodeMutatesNames(node.body, names)) return true;
+            return false;
+        }
         for (const key of Object.keys(node)) {
             if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
             if (nodeMutatesNames(node[key], names)) return true;
@@ -2123,7 +2182,8 @@ function scanStaticStyleCalls(code, options = {}) {
         if (node.type === 'CallExpression' || node.type === 'NewExpression' ||
             node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' ||
             node.type === 'AwaitExpression' || node.type === 'YieldExpression' ||
-            node.type === 'TaggedTemplateExpression') return true;
+            node.type === 'TaggedTemplateExpression' ||
+            node.type === 'ForInStatement' || node.type === 'ForOfStatement') return true;
         if (node.type === 'UnaryExpression' && node.operator === 'delete') return true;
         for (const key of Object.keys(node)) {
             if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
@@ -2567,6 +2627,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 ? scan(node.finalizer, scope, varScope, cssFile)
                 : false;
             if (finalResult) return finalResult;
+            if (!node.handler && tryContext.mayThrow) markThrowUpward();
             if (certainThrow) {
                 return node.handler ? handlerResult : 'throw';
             }
@@ -2634,7 +2695,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!nextCondition.known) return false;
-                if (!mayBreak && scopeSnapshot(scope) === beforeState) {
+                if (scopeSnapshot(scope) === beforeState) {
+                    if (mayBreak) return false;
                     return nodeHasPossibleSideEffects(node.body) ? false : true;
                 }
                 iterations += 1;
@@ -2677,7 +2739,8 @@ function scanStaticStyleCalls(code, options = {}) {
             const condition = evaluateKnownCondition(node.test, scopeEnv(scope));
             if (condition.known && !condition.value) return false;
             if (!condition.known) return false;
-            if (!initialBreak && scopeSnapshot(scope) === beforeInitialState) {
+            if (scopeSnapshot(scope) === beforeInitialState) {
+                if (initialBreak) return false;
                 return nodeHasPossibleSideEffects(node.body) ? false : true;
             }
             let iterations = 1;
@@ -2695,7 +2758,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!nextCondition.known) return false;
-                if (!mayBreak && scopeSnapshot(scope) === beforeState) {
+                if (scopeSnapshot(scope) === beforeState) {
+                    if (mayBreak) return false;
                     return nodeHasPossibleSideEffects(node.body) ? false : true;
                 }
                 iterations += 1;
@@ -2776,7 +2840,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     ? evaluateKnownCondition(node.test, scopeEnv(loopScope))
                     : {known: true, value: true};
                 if (nextCondition.known && !nextCondition.value) return false;
-                if (!mayBreak && nextCondition.known && scopeSnapshot(loopScope) === beforeState) {
+                if (nextCondition.known && scopeSnapshot(loopScope) === beforeState) {
+                    if (mayBreak) return false;
                     return nodeHasPossibleSideEffects(node.body) ||
                         (node.update && nodeHasPossibleSideEffects(node.update)) ? false : true;
                 }

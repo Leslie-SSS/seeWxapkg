@@ -697,6 +697,21 @@ test('stripLeadingBraceStatement handles regex after control blocks and nested t
         '{ async function f(){ await /}/.test(x); } }\nvar rest=1;',
         '{ function* f(){ yield /}/.test(x); } }\nvar rest=1;',
         '{ var s = `${o.return / "/" / 2}`; var t = "}"; }\nvar rest=1;',
+        '{ var r = a ?? b; lbl: {foo()} /}/.test(z); var t = "}"; }\nvar rest=1;',
+        '{ var z = a ? {x:1} : {y:2} / "a/b" / 2; var t = "}"; }\nvar rest=1;',
+        '{ var z = a ? (b) : {y:2} / "a/b" / 2; var t = "}"; }\nvar rest=1;',
+        '{ var z = a ? b / 2 : {y:2} / "a/b" / 2; var t = "}"; }\nvar rest=1;',
+        '{ var z = a ? b ? {x:1} : {y:2} : {z:3} / "a/b" / 2; var t = "}"; }\nvar rest=1;',
+        '{ var z = o.return\n/ "a/b" / 2; var t = "}"; }\nvar rest=1;',
+        '{ var a, await; var z = await / "a/b" / 2; }\nvar rest=1;',
+        '{ var {a: await} = o; var z = await / "a/b" / 2; }\nvar rest=1;',
+        '{ function f(await){ return await / "a/b" / 2; } }\nvar rest=1;',
+        '{ function g(){ var await = 1; } async function f(){ await /}/.test(x); } var t = "}"; }\nvar rest=1;',
+        '{ async function f(){ await {a:1} / "x/y"; } var t = "}"; }\nvar rest=1;',
+        '{ function* f(){ yield {a:1} / "x/y"; } var t = "}"; }\nvar rest=1;',
+        '{ for (var of = 1; of / "a/b" / 2 < 3; ) {} }\nvar rest=1;',
+        '{ var s = `${o./*c*/return / "/" / 2}`; var t = "}"; }\nvar rest=1;',
+        '{ var s = `${ {a:1} / "x/y" }`; var t = "}"; }\nvar rest=1;',
     ];
     for (const code of cases) {
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);

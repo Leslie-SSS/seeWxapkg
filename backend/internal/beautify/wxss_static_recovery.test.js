@@ -2264,6 +2264,70 @@ test('round34: member-mutation loops, dynamic parameters, caught cached throws, 
   }
 });
 
+test('round35: shared table member/default/conditional parameters, finally suppression, and loop side effects', async () => {
+  const member = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+    '(function(_C){ var _C = _C || {}; _C["./extra.wxss"] = [".", [1], "extra{}"]; })(window.__COMMON_STYLESHEETS__);',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(member).sort(), ['./common.wxss', './extra.wxss', './page.wxss']);
+
+  const defaultParam = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+    '(function(_C = __COMMON_STYLESHEETS__){ var _C = _C || {}; _C["./extra.wxss"] = [".", [1], "extra{}"]; })();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(defaultParam).sort(), ['./common.wxss', './extra.wxss', './page.wxss']);
+
+  const conditionalParam = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    '(function(_C){ var _C = _C || {}; _C["./extra.wxss"] = [".", [1], "extra{}"]; })(window.flag ? _C : _C);',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(conditionalParam).sort(), ['./extra.wxss', './page.wxss']);
+
+  const paramRebind = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    '(function(_C){ var _C = _C || {}; _C = {"./decoy.wxss": [".", [1], "decoy{}"]}; _C["./extra.wxss"] = [".", [1], "extra{}"]; })(_C);',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(paramRebind), ['./page.wxss']);
+
+  const cases = [
+    ['function f(){ try { try { throw 1; } finally { return; } } catch(e) { __wxAppCode__["pages/a/index.wxss"]=setCssToHead([".",[1],"catch{}"]); } } f();', /sibling/, /catch/],
+    ['function f(){ try { throw 1; } finally { return; } } try { f(); } catch(e) { __wxAppCode__["pages/a/index.wxss"]=setCssToHead([".",[1],"catch{}"]); }', /sibling/, /catch/],
+    ['function f(){ var o={x:0}; while(o.x<2){ __wxAppCode__["pages/a/index.wxss"]=setCssToHead([".",[1],"body{}"]); if(window.flag) break; } __wxAppCode__["pages/a/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /body\{\}[\s\S]*after/, /body\{\}[\s\S]*body\{\}/],
+    ['function f(){ var x=true; while(x){ for (x of [false]) {} } __wxAppCode__["pages/a/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+    ['function f(){ var o={x:0}; while(o.x<2){ for (o.x of [2]) {} } __wxAppCode__["pages/a/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round35-loop-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
 test('idle I/O callbacks run immediately through CntEvent.check', () => {
   const event = new wu.CntEvent();
   const calls = [];

@@ -853,6 +853,7 @@ function skipStringLike(code, start) {
             let depth = 1;
             let exprExpectValue = true;
             let exprExpectProperty = false;
+            const exprBraceStack = [];
             while (i < code.length && depth > 0) {
                 const exprChar = code[i];
                 const exprNext = code[i + 1];
@@ -860,8 +861,6 @@ function skipStringLike(code, start) {
                     i += 1;
                     continue;
                 }
-                const exprPropertyExpected = exprExpectProperty;
-                exprExpectProperty = false;
                 if (exprChar === '/' && exprNext === '/') {
                     while (i < code.length && code[i] !== '\n') i += 1;
                     continue;
@@ -872,6 +871,8 @@ function skipStringLike(code, start) {
                     i += 2;
                     continue;
                 }
+                const exprPropertyExpected = exprExpectProperty;
+                exprExpectProperty = false;
                 if (exprChar === '"' || exprChar === "'" || exprChar === '`') {
                     i = skipStringLike(code, i);
                     exprExpectValue = false;
@@ -912,15 +913,17 @@ function skipStringLike(code, start) {
                     continue;
                 }
                 if (exprChar === '{') {
+                    exprBraceStack.push(exprExpectValue ? 'object' : 'block');
                     depth += 1;
                     exprExpectValue = true;
                 } else if (exprChar === '}') {
+                    const closedKind = exprBraceStack.pop() || 'block';
                     depth -= 1;
                     if (depth === 0) {
                         i += 1;
                         break;
                     }
-                    exprExpectValue = true;
+                    exprExpectValue = closedKind === 'object' ? false : true;
                 } else if (exprChar === ')' || exprChar === ']') {
                     exprExpectValue = false;
                     exprExpectProperty = false;
@@ -1003,14 +1006,29 @@ function stripLeadingBraceStatement(code) {
     let blockExpected = false;
     let ternaryDepth = 0;
     let expectDeclaratorName = false;
+    let inDeclaration = false;
+    let declarationAssigned = false;
+    let patternDepth = 0;
+    let functionKeywordSeen = false;
+    let expectFunctionBody = false;
+    let pendingParamDeclarations = null;
     let lastIdentifier = '';
     let lastIdentifierWasProperty = false;
-    const nonKeywordIdentifiers = new Set();
+    const declaredScopes = [new Set()];
     const parenStack = [];
     const braceStack = [];
     const resetIdentifier = () => {
         lastIdentifier = '';
         lastIdentifierWasProperty = false;
+    };
+    const markDeclared = name => {
+        if (declaredScopes.length > 0) declaredScopes[declaredScopes.length - 1].add(name);
+    };
+    const isDeclared = name => declaredScopes.some(scope => scope.has(name));
+    const skipSpaceForward = position => {
+        let pos = position;
+        while (pos < code.length && /\s/.test(code[pos])) pos += 1;
+        return pos;
     };
     while (i < code.length) {
         const ch = code[i];
@@ -1037,7 +1055,6 @@ function stripLeadingBraceStatement(code) {
             i = skipStringLike(code, i);
             expectValue = false;
             objectLiteralAllowed = false;
-            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
@@ -1055,8 +1072,6 @@ function stripLeadingBraceStatement(code) {
             i += 1;
             expectValue = true;
             objectLiteralAllowed = false;
-            ternaryDepth = 0;
-            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
@@ -1071,13 +1086,12 @@ function stripLeadingBraceStatement(code) {
             const word = code.slice(start, end);
             const previousIdentifier = lastIdentifier;
             const wasProperty = propertyExpected;
-            const wasDeclaratorName = expectDeclaratorName;
-            expectDeclaratorName = false;
             let lineBreakAfter = false;
-            const needsAsiLookahead = word === 'break' || word === 'continue' ||
-                word === 'debugger' || word === 'return' ||
-                previousIdentifier === 'break' || previousIdentifier === 'continue';
-            if (needsAsiLookahead) {
+            const asiCandidate = !wasProperty && (
+                word === 'break' || word === 'continue' || word === 'debugger' || word === 'return' ||
+                previousIdentifier === 'break' || previousIdentifier === 'continue'
+            );
+            if (asiCandidate) {
                 let look = end;
                 while (look < code.length) {
                     const c = code[look];
@@ -1105,16 +1119,32 @@ function stripLeadingBraceStatement(code) {
                     break;
                 }
             }
-            if (wasDeclaratorName && (word === 'await' || word === 'yield' || word === 'of')) {
-                nonKeywordIdentifiers.add(word);
+            const afterWord = skipSpaceForward(end);
+            const isBareArrowParam = !wasProperty && code[afterWord] === '=' && code[afterWord + 1] === '>';
+            if (parenStack.length > 0) {
+                parenStack[parenStack.length - 1].candidates.push(word);
             }
+            const declaratorName = inDeclaration && !wasProperty &&
+                (expectDeclaratorName || patternDepth > 0);
+            if (word === 'var' || word === 'let' || word === 'const') {
+                inDeclaration = true;
+                declarationAssigned = false;
+                expectDeclaratorName = false;
+                patternDepth = 0;
+            } else {
+                if (declaratorName) markDeclared(word);
+                if (isBareArrowParam) markDeclared(word);
+                if (expectDeclaratorName) expectDeclaratorName = false;
+            }
+            const declared = isDeclared(word);
             i = end;
             const parenTop = parenStack.length ? parenStack[parenStack.length - 1] : null;
-            const forOfOperator = word === 'of' && !wasProperty && parenTop &&
-                parenTop.control && parenTop.keyword === 'for';
-            const deferredKeyword = (word === 'await' || word === 'yield') &&
-                !wasProperty && !nonKeywordIdentifiers.has(word);
-            if (word === 'await' && previousIdentifier === 'for' && !wasProperty) {
+            const forOfOperator = word === 'of' && !wasProperty && !declaratorName &&
+                !declared && parenTop && parenTop.control && parenTop.keyword === 'for';
+            const forAwaitKeyword = word === 'await' && previousIdentifier === 'for' && !wasProperty;
+            const deferredKeyword = !forAwaitKeyword && (word === 'await' || word === 'yield') &&
+                !wasProperty && !declared;
+            if (forAwaitKeyword) {
                 lastIdentifier = 'for';
                 lastIdentifierWasProperty = false;
                 expectValue = false;
@@ -1129,12 +1159,14 @@ function stripLeadingBraceStatement(code) {
             if (word === 'var' || word === 'let' || word === 'const') {
                 expectDeclaratorName = true;
             }
+            if (word === 'function') functionKeywordSeen = true;
             if (word === 'else' || word === 'do' || word === 'try' || word === 'finally') {
                 blockExpected = true;
             }
             objectLiteralAllowed = !wasProperty && !blockWasExpected && !lineBreakAfter &&
+                !forAwaitKeyword && (deferredKeyword ||
                 ['return', 'throw', 'case', 'new', 'delete', 'void', 'typeof', 'in', 'instanceof']
-                    .includes(word);
+                    .includes(word));
             continue;
         }
         if ((ch >= '0' && ch <= '9') || (ch === '.' && next && next >= '0' && next <= '9')) {
@@ -1143,14 +1175,12 @@ function stripLeadingBraceStatement(code) {
             i = end;
             expectValue = false;
             objectLiteralAllowed = false;
-            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
         if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
             i += 2;
             objectLiteralAllowed = false;
-            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
@@ -1159,6 +1189,15 @@ function stripLeadingBraceStatement(code) {
             expectValue = true;
             blockExpected = true;
             objectLiteralAllowed = true;
+            if (!isBareArrowParam && pendingParamDeclarations) {
+                const bodyStart = skipSpaceForward(i);
+                if (code[bodyStart] === '{') {
+                    expectFunctionBody = true;
+                } else {
+                    for (const name of pendingParamDeclarations) markDeclared(name);
+                    pendingParamDeclarations = null;
+                }
+            }
             resetIdentifier();
             continue;
         }
@@ -1166,28 +1205,50 @@ function stripLeadingBraceStatement(code) {
             parenStack.push({
                 control: CONTROL_HEADER_KEYWORDS.has(lastIdentifier) && !lastIdentifierWasProperty,
                 keyword: lastIdentifier,
+                params: functionKeywordSeen,
+                candidates: [],
             });
+            functionKeywordSeen = false;
             i += 1;
             expectValue = true;
             objectLiteralAllowed = true;
-            ternaryDepth = 0;
-            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
         if (ch === ')') {
             const closedParen = parenStack.pop();
             const wasControlHeader = Boolean(closedParen && closedParen.control);
+            const candidates = closedParen ? closedParen.candidates.slice() : [];
+            const look = skipSpaceForward(i + 1);
+            if (closedParen && closedParen.params) {
+                if (code[look] === '{') {
+                    pendingParamDeclarations = candidates;
+                    expectFunctionBody = true;
+                } else {
+                    for (const name of candidates) markDeclared(name);
+                }
+            } else if (closedParen && closedParen.keyword === 'catch') {
+                for (const name of candidates) markDeclared(name);
+            } else if (code[look] === '=' && code[look + 1] === '>') {
+                const bodyStart = skipSpaceForward(look + 2);
+                if (code[bodyStart] === '{') {
+                    pendingParamDeclarations = candidates;
+                } else {
+                    for (const name of candidates) markDeclared(name);
+                }
+            }
             i += 1;
             expectValue = Boolean(wasControlHeader);
             blockExpected = Boolean(wasControlHeader);
             objectLiteralAllowed = false;
-            ternaryDepth = 0;
-            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
         if (ch === '[') {
+            if (inDeclaration && !declarationAssigned && (expectDeclaratorName || patternDepth > 0)) {
+                patternDepth += 1;
+                expectDeclaratorName = false;
+            }
             i += 1;
             expectValue = true;
             objectLiteralAllowed = true;
@@ -1195,6 +1256,7 @@ function stripLeadingBraceStatement(code) {
             continue;
         }
         if (ch === ']') {
+            if (patternDepth > 0) patternDepth -= 1;
             i += 1;
             expectValue = false;
             objectLiteralAllowed = false;
@@ -1202,8 +1264,21 @@ function stripLeadingBraceStatement(code) {
             continue;
         }
         if (ch === '{') {
-            const kind = !blockWasExpected && objectLiteralAllowed ? 'object' : 'block';
-            braceStack.push(kind);
+            const isFunctionBody = expectFunctionBody;
+            const isPattern = !isFunctionBody && inDeclaration && !declarationAssigned &&
+                (expectDeclaratorName || patternDepth > 0);
+            const kind = isFunctionBody ? 'block' :
+                (isPattern || (!blockWasExpected && objectLiteralAllowed) ? 'object' : 'block');
+            if (isPattern) {
+                patternDepth += 1;
+                expectDeclaratorName = false;
+            }
+            braceStack.push({kind, ternaryBase: ternaryDepth, functionScope: isFunctionBody});
+            if (isFunctionBody) {
+                declaredScopes.push(new Set(pendingParamDeclarations || []));
+                pendingParamDeclarations = null;
+                expectFunctionBody = false;
+            }
             depth += 1;
             i += 1;
             expectValue = true;
@@ -1212,7 +1287,9 @@ function stripLeadingBraceStatement(code) {
             continue;
         }
         if (ch === '}') {
-            const kind = braceStack.pop() || 'block';
+            const closed = braceStack.pop() || {kind: 'block', ternaryBase: 0, functionScope: false};
+            if (patternDepth > 0 && closed.kind === 'object') patternDepth -= 1;
+            if (closed.functionScope && declaredScopes.length > 1) declaredScopes.pop();
             depth -= 1;
             i += 1;
             resetIdentifier();
@@ -1220,27 +1297,48 @@ function stripLeadingBraceStatement(code) {
                 while (i < code.length && (code[i] === ';' || /\s/.test(code[i]))) i += 1;
                 return code.slice(i);
             }
-            expectValue = kind === 'object' ? false : true;
+            expectValue = closed.kind === 'object' ? false : true;
             objectLiteralAllowed = false;
             continue;
         }
         expectProperty = ch === '.';
         expectValue = true;
-        if (ch === '?' && next !== '.' && next !== '?') {
+        if (ch === '?' && next === '?') {
+            i += 2;
+            objectLiteralAllowed = true;
+            resetIdentifier();
+            continue;
+        }
+        if (ch === '?' && next !== '.') {
             ternaryDepth += 1;
             objectLiteralAllowed = true;
         } else if (ch === ':') {
-            if (ternaryDepth > 0) {
+            const braceTop = braceStack.length ? braceStack[braceStack.length - 1] : null;
+            const baseDepth = braceTop ? braceTop.ternaryBase : 0;
+            if (ternaryDepth > baseDepth) {
                 ternaryDepth -= 1;
                 objectLiteralAllowed = true;
             } else {
-                const braceTop = braceStack.length ? braceStack[braceStack.length - 1] : '';
-                objectLiteralAllowed = braceTop === 'object';
+                objectLiteralAllowed = Boolean(braceTop && braceTop.kind === 'object');
             }
+        } else if (ch === ';') {
+            inDeclaration = false;
+            declarationAssigned = false;
+            expectDeclaratorName = false;
+            patternDepth = 0;
+            objectLiteralAllowed = false;
+        } else if (ch === ',') {
+            if (inDeclaration && patternDepth === 0 && parenStack.length === 0) {
+                declarationAssigned = false;
+                expectDeclaratorName = true;
+            }
+            objectLiteralAllowed = true;
+        } else if (ch === '=') {
+            if (inDeclaration && !declarationAssigned) declarationAssigned = true;
+            objectLiteralAllowed = true;
         } else {
-            objectLiteralAllowed = /[=,+\-*%!~&|^<>]/.test(ch);
+            objectLiteralAllowed = /[+\-*%!~&|^<>]/.test(ch);
         }
-        expectDeclaratorName = false;
         resetIdentifier();
         i += 1;
     }
