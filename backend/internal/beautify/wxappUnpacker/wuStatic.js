@@ -169,7 +169,8 @@ function sanitizeModernScript(code) {
             (node.type === 'Identifier' ||
              (node.type === 'MemberExpression' && !node.computed &&
               node.object && node.object.type === 'Identifier' &&
-              node.property && node.property.type === 'Identifier')));
+              node.property && node.property.type === 'Identifier' &&
+              node.property.name === 'prototype')));
         const sanitizeExpression = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);

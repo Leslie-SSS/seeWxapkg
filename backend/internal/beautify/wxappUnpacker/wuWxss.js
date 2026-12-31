@@ -1779,7 +1779,7 @@ function extractStaticStylesheetData(code) {
         return false;
     }
 
-    function ignoredStatementCompletion(stmt, depth = 0, overrides = null, getEnv = null) {
+    function ignoredStatementCompletion(stmt, depth = 0, overrides = null, getEnv = null, labels = null) {
         if (!stmt || typeof stmt !== 'object' || depth > 12) return 'normal';
         const env = getEnv || localValueEnv;
         if (stmt.type === 'ThrowStatement') return 'throw';
@@ -1817,7 +1817,13 @@ function extractStaticStylesheetData(code) {
         }
         if (stmt.type === 'LabeledStatement') {
             const label = stmt.label && stmt.label.type === 'Identifier' ? stmt.label.name : '';
-            const completion = ignoredStatementCompletion(stmt.body, depth + 1, overrides, getEnv);
+            const bodyIsLoop = Boolean(stmt.body) && (
+                stmt.body.type === 'WhileStatement' || stmt.body.type === 'DoWhileStatement' ||
+                stmt.body.type === 'ForStatement' || stmt.body.type === 'ForInStatement' ||
+                stmt.body.type === 'ForOfStatement');
+            const completion = ignoredStatementCompletion(
+                stmt.body, depth + 1, overrides, getEnv,
+                bodyIsLoop && label ? new Set([label]) : null);
             if (completion === 'break' || completion === 'continue') return completion;
             if (label && (completion === 'break:' + label || completion === 'continue:' + label)) {
                 return 'normal';
@@ -1967,7 +1973,12 @@ function extractStaticStylesheetData(code) {
                     return bodyCompletion;
                 }
                 if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('continue:')) {
-                    return 'maybe';
+                    const target = bodyCompletion.slice('continue:'.length);
+                    if (labels && labels.has(target)) {
+                        if (condition.known && !condition.value) return 'normal';
+                        return 'maybe';
+                    }
+                    return bodyCompletion;
                 }
                 if (condition.known && !condition.value) return 'normal';
                 return 'maybe';
@@ -3909,7 +3920,7 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             const leftCallable = iteratorAugmentationIsCallable(expression.left, scope);
             if (expression.operator === '&&') return leftCallable && rightCallable;
-            return leftCallable || rightCallable;
+            return leftCallable;
         }
         if (expression.type === 'Identifier') {
             const evaluated = tryEvaluate(expression, scope);
@@ -4058,10 +4069,12 @@ function scanStaticStyleCalls(code, options = {}) {
                 maybeCallableIteratorPrototypeMembers.add(key);
             }
         }
-        for (const key of baseState.knownCallable) {
-            if (isIteratorPrototypeMemberKey(key)) continue;
-            if (branchStates.every(state => state.knownCallable.has(key))) {
-                knownCallableIteratorMembers.add(key);
+        if (branchStates.length > 0) {
+            for (const key of branchStates[0].knownCallable) {
+                if (isIteratorPrototypeMemberKey(key)) continue;
+                if (branchStates.every(state => state.knownCallable.has(key))) {
+                    knownCallableIteratorMembers.add(key);
+                }
             }
         }
     };
@@ -5433,6 +5446,10 @@ function scanStaticStyleCalls(code, options = {}) {
                 restoreIteratorPrototypeStateExact(basePrototypeState);
                 mergeBranchIteratorStates(
                     basePrototypeState, [consequentPrototypeState, alternatePrototypeState]);
+            } else {
+                restoreIteratorPrototypeStateExact(basePrototypeState);
+                mergeBranchIteratorStates(
+                    basePrototypeState, [consequentPrototypeState, basePrototypeState]);
             }
             if (consequentResult && alternateResult) {
                 if (consequentResult === alternateResult) return consequentResult;

@@ -1006,3 +1006,14 @@ test('round54: template fallback handles string/computed method keys, comments, 
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round55: template fallback ignores quoted/block-comment slashes and prefers inner function bodies', () => {
+    const cases = [
+        '{ var s = `${(() => { async function f(){ ({ a: "http://x",\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ ({ a: 1 /* http://x */,\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(a = (function(){ await / 2 })){ var t = "a/"; } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

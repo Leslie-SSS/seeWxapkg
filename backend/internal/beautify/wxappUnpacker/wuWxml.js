@@ -887,6 +887,7 @@ function skipStringLike(code, start) {
             const exprTernaryStack = [];
             let exprPendingScope = null;
             const exprFunctionContexts = [];
+            let exprContextSeq = 0;
             const exprCurrentFunctionContext = () => exprFunctionContexts.length > 0
                 ? exprFunctionContexts[exprFunctionContexts.length - 1]
                 : {async: false, generator: false};
@@ -923,6 +924,73 @@ function skipStringLike(code, start) {
                 }
                 return pos;
             };
+            const findLineCommentStart = text => {
+                let index = 0;
+                const skipQuoted = quote => {
+                    index += 1;
+                    while (index < text.length) {
+                        if (text[index] === '\\') {
+                            index += 2;
+                        } else if (text[index] === quote) {
+                            index += 1;
+                            return;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                };
+                const scanTemplate = () => {
+                    index += 1;
+                    while (index < text.length) {
+                        const ch = text[index];
+                        if (ch === '\\') {
+                            index += 2;
+                        } else if (ch === '`') {
+                            index += 1;
+                            return -1;
+                        } else if (ch === '$' && text[index + 1] === '{') {
+                            index += 2;
+                            const commentIndex = scanCode(true);
+                            if (commentIndex >= 0) return commentIndex;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    return -1;
+                };
+                const scanCode = stopAtBrace => {
+                    let braceDepth = stopAtBrace ? 1 : 0;
+                    while (index < text.length) {
+                        const ch = text[index];
+                        if (ch === '"' || ch === "'") {
+                            skipQuoted(ch);
+                        } else if (ch === '`') {
+                            const commentIndex = scanTemplate();
+                            if (commentIndex >= 0) return commentIndex;
+                        } else if (ch === '/' && text[index + 1] === '*') {
+                            const end = text.indexOf('*/', index + 2);
+                            if (end < 0) {
+                                index = text.length;
+                                return -1;
+                            }
+                            index = end + 2;
+                        } else if (ch === '/' && text[index + 1] === '/') {
+                            return index;
+                        } else if (stopAtBrace && ch === '{') {
+                            braceDepth += 1;
+                            index += 1;
+                        } else if (stopAtBrace && ch === '}') {
+                            braceDepth -= 1;
+                            index += 1;
+                            if (braceDepth === 0) return -1;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    return -1;
+                };
+                return scanCode(false);
+            };
             const exprSkipTriviaBackward = position => {
                 let pos = position;
                 let crossedLineBreak = false;
@@ -938,7 +1006,7 @@ function skipStringLike(code, start) {
                     } else if (crossedLineBreak) {
                         let lineStart = pos;
                         while (lineStart > 0 && !/[\n\r\u2028\u2029]/.test(code[lineStart - 1])) lineStart -= 1;
-                        const commentIndex = code.slice(lineStart, pos).lastIndexOf('//');
+                        const commentIndex = findLineCommentStart(code.slice(lineStart, pos));
                         if (commentIndex < 0) break;
                         pos = lineStart + commentIndex;
                     } else {
@@ -1185,23 +1253,31 @@ function skipStringLike(code, start) {
                                 ternaryDepth: exprTernaryDepth,
                                 async: arrowAsync,
                                 generator: false,
+                                contextSeq: ++exprContextSeq,
                             });
                         }
                     }
                     const forOfOperator = word === 'of' && !wasProperty && exprParenTop &&
                         exprParenTop.control && exprParenTop.keyword === 'for' && !exprParenTop.hasSemicolon;
+                    const activeFunctionContext = exprFunctionContexts.length > 0
+                        ? exprFunctionContexts[exprFunctionContexts.length - 1] : null;
+                    const activeFunctionSeq = activeFunctionContext ? activeFunctionContext.contextSeq : -1;
                     let currentFunctionContext = null;
                     for (let parenIndex = exprParenStack.length - 1; parenIndex >= 0; parenIndex -= 1) {
                         const entry = exprParenStack[parenIndex];
                         if (entry.params || entry.methodPrefix || entry.methodAsync || entry.methodGenerator) {
-                            currentFunctionContext = entry.functionContext || {
-                                async: Boolean(entry.methodPrefix && entry.methodAsync),
-                                generator: Boolean(entry.methodPrefix && entry.methodGenerator),
-                            };
+                            if (entry.contextSeq > activeFunctionSeq) {
+                                currentFunctionContext = entry.functionContext || {
+                                    async: Boolean(entry.methodPrefix && entry.methodAsync),
+                                    generator: Boolean(entry.methodPrefix && entry.methodGenerator),
+                                };
+                            }
                             break;
                         }
                     }
-                    if (!currentFunctionContext) currentFunctionContext = exprCurrentFunctionContext();
+                    if (!currentFunctionContext) {
+                        currentFunctionContext = activeFunctionContext || {async: false, generator: false};
+                    }
                     const contextualKeyword = !wasProperty && (
                         (word === 'await' && currentFunctionContext.async) ||
                         (word === 'yield' && currentFunctionContext.generator)
@@ -1302,6 +1378,7 @@ function skipStringLike(code, start) {
                                 braceDepth: exprBraceStack.length,
                                 async: pendingScope.functionContext.async,
                                 generator: pendingScope.functionContext.generator,
+                                contextSeq: ++exprContextSeq,
                             });
                         }
                     }
@@ -1349,6 +1426,8 @@ function skipStringLike(code, start) {
                     const functionContext = exprFunctionHeader
                         ? {async: exprFunctionAsync, generator: exprFunctionGenerator}
                         : null;
+                    const hasParameterContext = params || exprLastMethodPrefix ||
+                        exprLastMethodAsync || exprLastMethodGenerator;
                     exprParenStack.push({
                         control: CONTROL_HEADER_KEYWORDS.has(exprLastIdentifier) && !exprLastWasProperty,
                         keyword: exprLastIdentifier,
@@ -1360,6 +1439,7 @@ function skipStringLike(code, start) {
                         methodPrefix: exprLastMethodPrefix,
                         methodAsync: exprLastMethodAsync,
                         methodGenerator: exprLastMethodGenerator,
+                        contextSeq: hasParameterContext ? ++exprContextSeq : 0,
                         candidates: [],
                         paramDefaultActive: false,
                         defaultBraceBase: 0,
@@ -1424,6 +1504,7 @@ function skipStringLike(code, start) {
                                     ternaryDepth: exprTernaryDepth,
                                     async: Boolean(closedParen.asyncCandidate),
                                     generator: false,
+                                    contextSeq: ++exprContextSeq,
                                 });
                             }
                         }
