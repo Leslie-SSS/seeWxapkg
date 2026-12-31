@@ -1789,6 +1789,95 @@ function extractStaticStylesheetData(code) {
             }
             return tryCompletion;
         }
+        if (stmt.type === 'SwitchStatement') {
+            let discriminant;
+            let known = false;
+            try {
+                discriminant = staticEvaluate(stmt.discriminant, env());
+                known = true;
+            } catch (error) {
+                known = false;
+            }
+            if (!known) return 'maybe';
+            const cases = stmt.cases || [];
+            let startIndex = -1;
+            let defaultIndex = -1;
+            for (let index = 0; index < cases.length; index += 1) {
+                const switchCase = cases[index];
+                if (!switchCase.test) {
+                    if (defaultIndex === -1) defaultIndex = index;
+                    continue;
+                }
+                try {
+                    if (staticEvaluate(switchCase.test, env()) === discriminant) {
+                        startIndex = index;
+                        break;
+                    }
+                } catch (error) {
+                    return 'maybe';
+                }
+            }
+            if (startIndex === -1) startIndex = defaultIndex;
+            if (startIndex === -1) return 'normal';
+            let uncertain = false;
+            for (let index = startIndex; index < cases.length; index += 1) {
+                const completion = ignoredStatementsCompletion(
+                    cases[index].consequent || [], depth + 1, overrides, getEnv);
+                if (completion === 'normal') continue;
+                if (completion === 'break') return 'normal';
+                if (completion === 'maybe') {
+                    uncertain = true;
+                    continue;
+                }
+                return completion;
+            }
+            return uncertain ? 'maybe' : 'normal';
+        }
+        if (stmt.type === 'ForInStatement' || stmt.type === 'ForOfStatement') {
+            const bodyCompletion = ignoredStatementCompletion(stmt.body, depth + 1, overrides, getEnv);
+            let valueKnown = false;
+            let value;
+            try {
+                value = staticEvaluate(stmt.right, env());
+                valueKnown = true;
+            } catch (error) {
+                valueKnown = false;
+            }
+            if (valueKnown) {
+                if (stmt.type === 'ForOfStatement') {
+                    if (value === null || value === undefined ||
+                        (typeof value !== 'object' && typeof value !== 'string')) {
+                        return 'throw';
+                    }
+                    if ((Array.isArray(value) || typeof value === 'string') && value.length === 0) {
+                        return 'normal';
+                    }
+                    if (Array.isArray(value)) {
+                        if (bodyCompletion === 'throw') return 'throw';
+                        if (bodyCompletion === 'return') return 'return';
+                        if (bodyCompletion === 'maybe') return 'maybe';
+                        return 'normal';
+                    }
+                } else {
+                    if (value === null || value === undefined) return 'normal';
+                    if ((typeof value === 'object' || typeof value === 'function') &&
+                        Object.keys(value).length === 0) return 'normal';
+                    if (typeof value !== 'object' && typeof value !== 'function' && typeof value !== 'string') {
+                        return 'normal';
+                    }
+                    if (typeof value === 'object' && !Array.isArray(value)) {
+                        if (bodyCompletion === 'throw') return 'throw';
+                        if (bodyCompletion === 'return') return 'return';
+                        if (bodyCompletion === 'maybe') return 'maybe';
+                        return 'normal';
+                    }
+                }
+            }
+            if (bodyCompletion === 'throw' || bodyCompletion === 'return') return 'maybe';
+            if (bodyCompletion === 'maybe') return 'maybe';
+            if (bodyCompletion === 'break') return 'normal';
+            return 'normal';
+        }
         if (stmt.type === 'WhileStatement' || stmt.type === 'ForStatement' || stmt.type === 'DoWhileStatement') {
             const test = stmt.type === 'WhileStatement' || stmt.type === 'ForStatement' || stmt.type === 'DoWhileStatement'
                 ? stmt.test : null;
@@ -1886,6 +1975,7 @@ function extractStaticStylesheetData(code) {
                 if (ignoredStatementsDefinitelyThrow(stmt.finalizer.body, depth, overrides, getEnv)) return true;
                 const finalizerCompletion = ignoredStatementsCompletion(
                     stmt.finalizer.body, depth, overrides, getEnv);
+                if (finalizerCompletion === 'throw') return true;
                 if (finalizerCompletion !== 'normal') return false;
             }
             const blockThrows = stmt.block &&
@@ -2033,6 +2123,19 @@ function extractStaticStylesheetData(code) {
                 else helperFunctionOverrides.set(key, null);
             }
         };
+        const controlOutcomes = control => {
+            if (!control) return [];
+            if (typeof control === 'string' && control.startsWith('mixed:')) {
+                return control.slice('mixed:'.length).split(',').filter(Boolean);
+            }
+            return [control];
+        };
+        const combineControlOutcomes = outcomes => {
+            const unique = [...new Set(outcomes.filter(Boolean))].sort();
+            if (unique.length === 0) return null;
+            if (unique.length === 1) return unique[0];
+            return 'mixed:' + unique.join(',');
+        };
         const runUnknownBranches = branches => {
             const base = captureHelperState();
             const outcomes = [];
@@ -2046,9 +2149,8 @@ function extractStaticStylesheetData(code) {
             const selected = falling.length > 0 ? falling : outcomes;
             mergeHelperStates(selected.map(outcome => outcome.state));
             if (falling.length > 0) return null;
-            const controls = [...new Set(outcomes.map(outcome => outcome.control))];
-            if (controls.length === 1) return controls[0];
-            return controls.every(control => control === 'throw') ? 'throw' : 'return';
+            const allOutcomes = outcomes.flatMap(outcome => controlOutcomes(outcome.control));
+            return combineControlOutcomes(allOutcomes);
         };
         const setHelperLocalFromExpression = (name, expression) => {
             if (!expression) {
@@ -2342,7 +2444,8 @@ function extractStaticStylesheetData(code) {
                 }
                 if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' ||
                     node.type === 'FunctionDeclaration') return;
-                if (node.type === 'BreakStatement') {
+                if (node.type === 'BreakStatement' || node.type === 'ThrowStatement' ||
+                    node.type === 'ReturnStatement') {
                     found = true;
                     return;
                 }
@@ -2364,13 +2467,25 @@ function extractStaticStylesheetData(code) {
         };
         const loopControlAction = (control, ownLabels) => {
             if (!control) return 'continue';
-            if (control === 'break') return 'break';
-            if (control === 'continue') return 'continue';
-            if (typeof control === 'string') {
-                if (control.startsWith('break:') && ownLabels.has(control.slice(6))) return 'break';
-                if (control.startsWith('continue:') && ownLabels.has(control.slice(9))) return 'continue';
+            const outcomes = controlOutcomes(control);
+            let hasBreak = false;
+            let hasContinue = false;
+            let hasPropagate = false;
+            for (const outcome of outcomes) {
+                if (outcome === 'break' ||
+                    (outcome.startsWith('break:') && ownLabels.has(outcome.slice(6)))) {
+                    hasBreak = true;
+                } else if (outcome === 'continue' ||
+                    (outcome.startsWith('continue:') && ownLabels.has(outcome.slice(9)))) {
+                    hasContinue = true;
+                } else {
+                    hasPropagate = true;
+                }
             }
-            return 'propagate';
+            if (hasBreak && !hasPropagate) return 'break';
+            if (hasPropagate) return 'propagate';
+            if (hasContinue) return 'continue';
+            return 'break';
         };
         const walkStatements = statements => {
             for (const statement of statements || []) {
@@ -2504,6 +2619,8 @@ function extractStaticStylesheetData(code) {
             if (statement.type === 'WhileStatement') return walkWhile(statement);
             if (statement.type === 'DoWhileStatement') {
                 const ownLabels = helperLoopLabels.get(statement) || new Set();
+                const constantTest = helperTestIsConstantTrue(statement.test, 'DoWhileStatement');
+                const hasAbrupt = helperBodyHasBreak(statement.body);
                 let iterations = 0;
                 while (true) {
                     const beforeSignature = helperStateSignature();
@@ -2521,6 +2638,7 @@ function extractStaticStylesheetData(code) {
                             () => walkStatement(statement.body),
                         ]);
                     }
+                    if (constantTest && !hasAbrupt) return null;
                     const afterSignature = helperStateSignature();
                     if (afterSignature === beforeSignature) return null;
                     iterations += 1;
@@ -2562,6 +2680,10 @@ function extractStaticStylesheetData(code) {
                         return null;
                     }
                     if (statement.left && typeof statement.left === 'object') {
+                        for (const name of collectPatternNames(statement.left)) {
+                            if (GLOBAL_OBJECT_NAMES.has(name)) updateGlobalAliasBinding(name, false, 'assign');
+                            markHelperUnknown(name);
+                        }
                         return walkPatternDefaults(statement.left);
                     }
                     return null;
@@ -2613,12 +2735,22 @@ function extractStaticStylesheetData(code) {
                     }
                     return null;
                 };
-                const caseBranch = switchCase => () => {
-                    const control = runCaseBody(switchCase);
-                    return control === 'switch-break' ? null : control;
+                const runFromIndex = startIndex => {
+                    for (let index = startIndex; index < cases.length; index += 1) {
+                        const control = runCaseBody(cases[index]);
+                        if (control === 'switch-break') return null;
+                        if (control) return control;
+                    }
+                    return null;
                 };
+                const caseBranchFrom = index => () => runFromIndex(index);
                 if (!discriminantKnown) {
-                    const branches = cases.map(caseBranch);
+                    for (const switchCase of cases) {
+                        if (!switchCase.test) continue;
+                        const testControl = walkExpression(switchCase.test);
+                        if (testControl) return testControl;
+                    }
+                    const branches = cases.map((_, index) => caseBranchFrom(index));
                     branches.push(null);
                     return runUnknownBranches(branches);
                 }
@@ -2653,23 +2785,25 @@ function extractStaticStylesheetData(code) {
                     }
                 }
                 if (unknownTest) {
-                    const branches = cases.slice(unknownTestIndex).map(caseBranch);
+                    const starts = new Set();
+                    for (let index = unknownTestIndex; index < cases.length; index += 1) starts.add(index);
+                    if (defaultIndex !== -1) starts.add(defaultIndex);
+                    const branches = [...starts].map(index => caseBranchFrom(index));
                     branches.push(null);
                     return runUnknownBranches(branches);
                 }
                 if (startIndex === -1) startIndex = defaultIndex;
                 if (startIndex === -1) return null;
-                for (let index = startIndex; index < cases.length; index += 1) {
-                    const control = runCaseBody(cases[index]);
-                    if (control === 'switch-break') return null;
-                    if (control) return control;
-                }
-                return null;
+                return runFromIndex(startIndex);
             }
             if (statement.type === 'TryStatement') {
                 const tryControl = walkStatement(statement.block);
-                let propagated = null;
-                if (tryControl === 'throw') {
+                const tryOutcomes = controlOutcomes(tryControl);
+                const nonThrowOutcomes = tryOutcomes.filter(outcome => outcome !== 'throw');
+                const hasThrow = tryOutcomes.includes('throw');
+                const abruptOutcomes = [...nonThrowOutcomes];
+                let normalCompletion = tryControl === null;
+                if (hasThrow) {
                     if (statement.handler) {
                         const param = statement.handler.param;
                         const catchScope = {kind: 'block', aliases: new Set(), shadows: new Set(), values: new Map()};
@@ -2679,30 +2813,24 @@ function extractStaticStylesheetData(code) {
                             }
                         }
                         localScopes.push(catchScope);
+                        let catchControl = null;
                         try {
-                            const catchControl = walkStatement(statement.handler.body);
-                            if (catchControl === 'throw' || catchControl === 'return' ||
-                                catchControl === 'break' || catchControl === 'continue' ||
-                                (typeof catchControl === 'string' &&
-                                 (catchControl.startsWith('break:') || catchControl.startsWith('continue:')))) {
-                                propagated = catchControl;
-                            }
+                            catchControl = walkStatement(statement.handler.body);
                         } finally {
                             localScopes.pop();
                         }
+                        if (catchControl === null) normalCompletion = true;
+                        else abruptOutcomes.push(...controlOutcomes(catchControl));
                     } else {
-                        propagated = 'throw';
+                        abruptOutcomes.push('throw');
                     }
-                } else if (tryControl === 'return' || tryControl === 'break' || tryControl === 'continue' ||
-                    (typeof tryControl === 'string' &&
-                     (tryControl.startsWith('break:') || tryControl.startsWith('continue:')))) {
-                    propagated = tryControl;
                 }
                 if (statement.finalizer) {
                     const finalizerControl = walkStatement(statement.finalizer);
                     if (finalizerControl) return finalizerControl;
                 }
-                return propagated;
+                if (normalCompletion) return null;
+                return combineControlOutcomes(abruptOutcomes);
             }
             if (statement.type === 'LabeledStatement') {
                 const labels = [];
@@ -3175,21 +3303,29 @@ function scanStaticStyleCalls(code, options = {}) {
         const owner = bindingScopeFor(scope, name);
         return Boolean(owner && owner.iteratorAugmented && owner.iteratorAugmented.has(name));
     };
-    const markIteratorAugmented = (scope, name) => {
+    const markIteratorAugmented = (scope, name, kind) => {
         const owner = bindingScopeFor(scope, name);
         if (!owner) return;
         if (!owner.iteratorAugmented) owner.iteratorAugmented = new Set();
         owner.iteratorAugmented.add(name);
+        if (!owner.iteratorKinds) owner.iteratorKinds = new Map();
+        owner.iteratorKinds.set(name, kind === 'arrayLike' ? 'arrayLike' : 'custom');
     };
     const clearIteratorAugmented = (scope, name) => {
         const owner = bindingScopeFor(scope, name);
         if (owner && owner.iteratorAugmented) owner.iteratorAugmented.delete(name);
+        if (owner && owner.iteratorKinds) owner.iteratorKinds.delete(name);
+    };
+    const getIteratorKind = (scope, name) => {
+        const owner = bindingScopeFor(scope, name);
+        return owner && owner.iteratorKinds ? owner.iteratorKinds.get(name) || null : null;
     };
     const ITERABLE_PROTOTYPE_OWNERS = new Set([
         'Array', 'String', 'Map', 'Set',
         'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
         'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
     ]);
+    const knownCallableIteratorMembers = new Set();
     const iteratorMemberObjectName = node => {
         if (!node || node.type !== 'MemberExpression' || !node.computed) return null;
         if (!node.object || node.object.type !== 'Identifier') return null;
@@ -3200,16 +3336,228 @@ function scanStaticStyleCalls(code, options = {}) {
             node.property.property.name !== 'iterator') return null;
         return node.object.name;
     };
+    const iteratorMemberObjectKey = node => {
+        if (!node || node.type !== 'MemberExpression' || !node.computed) return null;
+        if (!node.property || node.property.type !== 'MemberExpression') return null;
+        if (!node.property.object || node.property.object.type !== 'Identifier' ||
+            node.property.object.name !== 'Symbol') return null;
+        if (!node.property.property || node.property.property.type !== 'Identifier' ||
+            node.property.property.name !== 'iterator') return null;
+        if (node.object && node.object.type === 'Identifier') return node.object.name;
+        if (node.object && node.object.type === 'MemberExpression' && !node.object.computed &&
+            node.object.object && node.object.object.type === 'Identifier' &&
+            node.object.property && node.object.property.type === 'Identifier') {
+            return node.object.object.name + '.' + node.object.property.name;
+        }
+        return null;
+    };
     const sameIteratorMember = (left, right) => {
         const leftName = iteratorMemberObjectName(left);
         return Boolean(leftName && leftName === iteratorMemberObjectName(right));
+    };
+    const callableIteratorMarker = function() {};
+    const iteratorOperandValue = (expression, scope) => {
+        const iteratorName = iteratorMemberObjectName(expression);
+        if (iteratorName) {
+            return {known: true, value: isIteratorAugmented(scope, iteratorName) ? callableIteratorMarker : undefined};
+        }
+        if (expression && expression.type === 'Identifier' && expression.name === 'undefined') {
+            return {known: true, value: undefined};
+        }
+        if (expression && expression.type === 'UnaryExpression' && expression.operator === 'void') {
+            return {known: true, value: undefined};
+        }
+        return tryEvaluate(expression, scope);
+    };
+    const iteratorTestResult = (expression, scope) => {
+        if (!expression) return false;
+        const evaluated = tryEvaluate(expression, scope);
+        if (evaluated.known) return Boolean(evaluated.value);
+        if (expression.type === 'UnaryExpression' && expression.operator === '!') {
+            const inner = iteratorTestResult(expression.argument, scope);
+            return inner === null ? null : !inner;
+        }
+        if (expression.type === 'LogicalExpression') {
+            if (expression.operator === '&&') {
+                const left = iteratorTestResult(expression.left, scope);
+                if (left === false) return false;
+                const right = iteratorTestResult(expression.right, scope);
+                if (right === false) return false;
+                if (left === true) return right;
+                return null;
+            }
+            if (expression.operator === '||') {
+                const left = iteratorTestResult(expression.left, scope);
+                if (left === true) return true;
+                const right = iteratorTestResult(expression.right, scope);
+                if (right === true) return true;
+                if (left === false) return right;
+                return null;
+            }
+        }
+        if (['===', '!==', '==', '!='].includes(expression.operator) &&
+            expression.type === 'BinaryExpression') {
+            const left = iteratorOperandValue(expression.left, scope);
+            const right = iteratorOperandValue(expression.right, scope);
+            if (left.known && right.known) {
+                switch (expression.operator) {
+                    case '===': return left.value === right.value;
+                    case '!==': return left.value !== right.value;
+                    case '==': return left.value == right.value;
+                    case '!=': return left.value != right.value;
+                    default: break;
+                }
+            }
+            return null;
+        }
+        if (expression.type === 'ConditionalExpression') {
+            const test = iteratorTestResult(expression.test, scope);
+            if (test === true) return iteratorTestResult(expression.consequent, scope);
+            if (test === false) return iteratorTestResult(expression.alternate, scope);
+            return null;
+        }
+        return null;
+    };
+    const iteratorExpressionStatus = (expression, scope) => {
+        if (!expression) return {known: false, truthy: false, nullish: false};
+        const iteratorName = iteratorMemberObjectName(expression);
+        if (iteratorName) {
+            const augmented = isIteratorAugmented(scope, iteratorName);
+            return {known: true, truthy: augmented, nullish: !augmented};
+        }
+        const key = iteratorMemberObjectKey(expression);
+        if (key && knownCallableIteratorMembers.has(key)) {
+            return {known: true, truthy: true, nullish: false};
+        }
+        const evaluated = tryEvaluate(expression, scope);
+        if (evaluated.known) {
+            const value = evaluated.value;
+            return {known: true, truthy: Boolean(value), nullish: value === null || value === undefined};
+        }
+        if (expression.type === 'LogicalExpression') {
+            const left = iteratorExpressionStatus(expression.left, scope);
+            if (left.known) {
+                if (expression.operator === '&&') {
+                    return left.truthy ? iteratorExpressionStatus(expression.right, scope) : left;
+                }
+                if (expression.operator === '||') {
+                    return left.truthy ? left : iteratorExpressionStatus(expression.right, scope);
+                }
+                if (expression.operator === '??') {
+                    return left.nullish ? iteratorExpressionStatus(expression.right, scope) : left;
+                }
+            }
+        }
+        if (expression.type === 'ConditionalExpression') {
+            const test = iteratorTestResult(expression.test, scope);
+            if (test === true) return iteratorExpressionStatus(expression.consequent, scope);
+            if (test === false) return iteratorExpressionStatus(expression.alternate, scope);
+        }
+        return {known: false, truthy: false, nullish: false};
+    };
+    const isArrayLikeIteratorMember = (expression, scope) => {
+        if (!expression || expression.type !== 'MemberExpression' || !expression.computed) return false;
+        const property = expression.property;
+        if (!property || property.type !== 'MemberExpression' || property.computed) return false;
+        if (!property.object || property.object.type !== 'Identifier' || property.object.name !== 'Symbol') return false;
+        if (!property.property || property.property.type !== 'Identifier' || property.property.name !== 'iterator') return false;
+        const object = expression.object;
+        if (!object) return false;
+        if (object.type === 'ArrayExpression' || object.type === 'TemplateLiteral' ||
+            (object.type === 'Literal' && typeof object.value === 'string')) return true;
+        if (object.type === 'MemberExpression' && !object.computed && object.object &&
+            object.object.type === 'Identifier' && ITERABLE_PROTOTYPE_OWNERS.has(object.object.name) &&
+            object.property && object.property.type === 'Identifier' && object.property.name === 'prototype') {
+            return true;
+        }
+        if (scope) {
+            try {
+                const evaluated = tryEvaluate(object, scope);
+                if (evaluated.known) {
+                    if (Array.isArray(evaluated.value) || typeof evaluated.value === 'string') return true;
+                }
+            } catch (error) {
+                // Dynamic object sources fall back to custom iterator behavior.
+            }
+        }
+        return false;
+    };
+    const iteratorSourceKind = (expression, scope, targetName, existingKind) => {
+        if (!expression) return 'custom';
+        if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
+            expression.type === 'FunctionDeclaration') return 'custom';
+        if (expression.type === 'MemberExpression') {
+            if (iteratorMemberObjectName(expression) === targetName) return existingKind || 'custom';
+            if (isArrayLikeIteratorMember(expression, scope)) return 'arrayLike';
+            return 'custom';
+        }
+        if (expression.type === 'LogicalExpression') {
+            if (iteratorMemberObjectName(expression.left) === targetName) {
+                if (expression.operator === '&&') return iteratorSourceKind(expression.right, scope, targetName, existingKind);
+                if (expression.operator === '||' || expression.operator === '??') {
+                    if (existingKind) return existingKind;
+                    return iteratorSourceKind(expression.right, scope, targetName, existingKind);
+                }
+            }
+            const leftStatus = iteratorExpressionStatus(expression.left, scope);
+            if (leftStatus.known) {
+                if (expression.operator === '&&') {
+                    return leftStatus.truthy
+                        ? iteratorSourceKind(expression.right, scope, targetName, existingKind)
+                        : iteratorSourceKind(expression.left, scope, targetName, existingKind);
+                }
+                if (expression.operator === '||') {
+                    return leftStatus.truthy
+                        ? iteratorSourceKind(expression.left, scope, targetName, existingKind)
+                        : iteratorSourceKind(expression.right, scope, targetName, existingKind);
+                }
+                if (expression.operator === '??') {
+                    return leftStatus.nullish
+                        ? iteratorSourceKind(expression.right, scope, targetName, existingKind)
+                        : iteratorSourceKind(expression.left, scope, targetName, existingKind);
+                }
+            }
+            return 'custom';
+        }
+        if (expression.type === 'ConditionalExpression') {
+            const test = iteratorTestResult(expression.test, scope);
+            if (test === true) return iteratorSourceKind(expression.consequent, scope, targetName, existingKind);
+            if (test === false) return iteratorSourceKind(expression.alternate, scope, targetName, existingKind);
+            return 'custom';
+        }
+        return 'custom';
     };
     const iteratorAugmentationIsCallable = (expression, scope) => {
         if (!expression) return false;
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
             expression.type === 'FunctionDeclaration') return true;
+        if (expression.type === 'ConditionalExpression') {
+            const test = iteratorTestResult(expression.test, scope);
+            if (test === true) return iteratorAugmentationIsCallable(expression.consequent, scope);
+            if (test === false) return iteratorAugmentationIsCallable(expression.alternate, scope);
+            return iteratorAugmentationIsCallable(expression.consequent, scope) &&
+                iteratorAugmentationIsCallable(expression.alternate, scope);
+        }
         if (expression.type === 'LogicalExpression') {
             const rightCallable = iteratorAugmentationIsCallable(expression.right, scope);
+            const leftStatus = iteratorExpressionStatus(expression.left, scope);
+            if (leftStatus.known) {
+                if (expression.operator === '&&') {
+                    return leftStatus.truthy
+                        ? rightCallable
+                        : iteratorAugmentationIsCallable(expression.left, scope);
+                }
+                if (expression.operator === '||') {
+                    return leftStatus.truthy
+                        ? iteratorAugmentationIsCallable(expression.left, scope)
+                        : rightCallable;
+                }
+                if (expression.operator === '??') {
+                    return leftStatus.nullish
+                        ? rightCallable
+                        : iteratorAugmentationIsCallable(expression.left, scope);
+                }
+            }
             const leftIteratorName = iteratorMemberObjectName(expression.left);
             if (leftIteratorName) {
                 const leftAugmented = isIteratorAugmented(scope, leftIteratorName);
@@ -3228,6 +3576,8 @@ function scanStaticStyleCalls(code, options = {}) {
         if (expression.type === 'MemberExpression') {
             const iteratorName = iteratorMemberObjectName(expression);
             if (iteratorName) return isIteratorAugmented(scope, iteratorName);
+            const iteratorKey = iteratorMemberObjectKey(expression);
+            if (iteratorKey && knownCallableIteratorMembers.has(iteratorKey)) return true;
             const evaluated = tryEvaluate(expression, scope);
             if (evaluated.known) return typeof evaluated.value === 'function';
             if (expression.computed && expression.property &&
@@ -3235,13 +3585,19 @@ function scanStaticStyleCalls(code, options = {}) {
                 expression.property.object && expression.property.object.type === 'Identifier' &&
                 expression.property.object.name === 'Symbol' &&
                 expression.property.property && expression.property.property.type === 'Identifier' &&
-                expression.property.property.name === 'iterator' &&
-                expression.object && expression.object.type === 'MemberExpression' &&
-                expression.object.object && expression.object.object.type === 'Identifier' &&
-                ITERABLE_PROTOTYPE_OWNERS.has(expression.object.object.name) &&
-                expression.object.property && expression.object.property.type === 'Identifier' &&
-                expression.object.property.name === 'prototype') {
-                return true;
+                expression.property.property.name === 'iterator') {
+                if (expression.object && (expression.object.type === 'ArrayExpression' ||
+                    (expression.object.type === 'Literal' && typeof expression.object.value === 'string') ||
+                    expression.object.type === 'TemplateLiteral')) {
+                    return true;
+                }
+                if (expression.object && expression.object.type === 'MemberExpression' &&
+                    expression.object.object && expression.object.object.type === 'Identifier' &&
+                    ITERABLE_PROTOTYPE_OWNERS.has(expression.object.object.name) &&
+                    expression.object.property && expression.object.property.type === 'Identifier' &&
+                    expression.object.property.name === 'prototype') {
+                    return true;
+                }
             }
             return false;
         }
@@ -3302,6 +3658,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 vars: Object.assign(Object.create(null), current.vars),
                 functions: new Map(current.functions),
                 iteratorAugmented: current.iteratorAugmented ? new Set(current.iteratorAugmented) : null,
+                iteratorKinds: current.iteratorKinds ? new Map(current.iteratorKinds) : null,
             });
         }
         return {
@@ -3321,6 +3678,8 @@ function scanStaticStyleCalls(code, options = {}) {
             for (const [key, value] of item.functions) item.scope.functions.set(key, value);
             if (item.iteratorAugmented) item.scope.iteratorAugmented = new Set(item.iteratorAugmented);
             else delete item.scope.iteratorAugmented;
+            if (item.iteratorKinds) item.scope.iteratorKinds = new Map(item.iteratorKinds);
+            else delete item.scope.iteratorKinds;
         }
         while (mutationLog.length > snapshot.mutationCheckpoint) {
             const mutation = mutationLog.pop();
@@ -3415,7 +3774,9 @@ function scanStaticStyleCalls(code, options = {}) {
         let scopeDepth = 0;
         for (let current = scope; current; current = current.parent, scopeDepth += 1) {
             if (current.iteratorAugmented && current.iteratorAugmented.size > 0) {
-                augmentedPart.push(`#${scopeDepth}:${[...current.iteratorAugmented].sort().join(',')}`);
+                const names = [...current.iteratorAugmented].sort().map(name =>
+                    `${name}:${(current.iteratorKinds && current.iteratorKinds.get(name)) || 'custom'}`);
+                augmentedPart.push(`#${scopeDepth}:${names.join(',')}`);
             }
         }
         const augPart = augmentedPart.join(';');
@@ -4029,12 +4390,57 @@ function scanStaticStyleCalls(code, options = {}) {
             }
         }
         const result = {own: false, outer: new Set()};
-        const evaluateCondition = node => {
+        const analysisEnv = Object.create(null);
+        for (const key of Object.keys(switchEnv)) {
             try {
-                return {known: true, value: Boolean(staticEvaluate(node, Object.create(null)))};
+                analysisEnv[key] = switchEnv[key];
             } catch (error) {
-                return {known: false, value: false};
+                delete analysisEnv[key];
             }
+        }
+        const mutatedNames = new Set();
+        const collectMutated = node => {
+            if (!node || typeof node !== 'object') return;
+            if (Array.isArray(node)) {
+                for (const item of node) collectMutated(item);
+                return;
+            }
+            if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
+                node.type === 'ArrowFunctionExpression') return;
+            if (node.type === 'AssignmentExpression' && node.left) {
+                if (node.left.type === 'Identifier') {
+                    mutatedNames.add(node.left.name);
+                } else if (node.left.type === 'ObjectPattern' || node.left.type === 'ArrayPattern') {
+                    for (const name of collectPatternNames(node.left)) mutatedNames.add(name);
+                }
+            } else if (node.type === 'UpdateExpression' && node.argument &&
+                node.argument.type === 'Identifier') {
+                mutatedNames.add(node.argument.name);
+            }
+            for (const key of Object.keys(node)) {
+                if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+                const value = node[key];
+                if (value && typeof value === 'object') collectMutated(value);
+            }
+        };
+        collectMutated(bodyNode);
+        const evaluateValue = node => {
+            if (!node) return {known: false, value: undefined};
+            const identifiers = collectExpressionIdentifiers(node, new Set());
+            for (const name of identifiers) {
+                if (mutatedNames.has(name)) return {known: false, value: undefined};
+            }
+            try {
+                return {known: true, value: staticEvaluate(node, analysisEnv)};
+            } catch (error) {
+                return {known: false, value: undefined};
+            }
+        };
+        const evaluateCondition = node => {
+            const evaluated = evaluateValue(node);
+            return evaluated.known
+                ? {known: true, value: Boolean(evaluated.value)}
+                : {known: false, value: false};
         };
         const statementAlwaysStops = node => {
             if (!node || typeof node !== 'object') return false;
@@ -4080,6 +4486,20 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 return;
             }
+            if (node.type === 'VariableDeclaration') {
+                for (const declaration of node.declarations || []) {
+                    if (declaration.id && declaration.id.type === 'Identifier' && declaration.init) {
+                        try {
+                            analysisEnv[declaration.id.name] = staticEvaluate(declaration.init, analysisEnv);
+                        } catch (error) {
+                            delete analysisEnv[declaration.id.name];
+                        }
+                    } else if (declaration.id) {
+                        for (const name of collectPatternNames(declaration.id)) delete analysisEnv[name];
+                    }
+                }
+                return;
+            }
             if (node.type === 'IfStatement') {
                 const condition = evaluateCondition(node.test);
                 if (condition.known) {
@@ -4092,14 +4512,9 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             if (node.type === 'SwitchStatement') {
                 const cases = node.cases || [];
-                let discriminant;
-                let discriminantKnown = false;
-                try {
-                    discriminant = staticEvaluate(node.discriminant, switchEnv);
-                    discriminantKnown = true;
-                } catch (error) {
-                    discriminantKnown = false;
-                }
+                const discriminantResult = evaluateValue(node.discriminant);
+                const discriminant = discriminantResult.value;
+                const discriminantKnown = discriminantResult.known;
                 const walkCaseBody = (switchCase, stopAtBreak) => {
                     for (const statement of switchCase.consequent || []) {
                         if (statement && statement.type === 'BreakStatement') {
@@ -4125,13 +4540,13 @@ function scanStaticStyleCalls(code, options = {}) {
                         if (defaultIndex === -1) defaultIndex = index;
                         continue;
                     }
-                    try {
-                        if (staticEvaluate(switchCase.test, switchEnv) === discriminant) {
-                            startIndex = index;
-                            break;
-                        }
-                    } catch (error) {
+                    const testResult = evaluateValue(switchCase.test);
+                    if (!testResult.known) {
                         testsKnown = false;
+                        break;
+                    }
+                    if (testResult.value === discriminant) {
+                        startIndex = index;
                         break;
                     }
                 }
@@ -4357,8 +4772,22 @@ function scanStaticStyleCalls(code, options = {}) {
                 } else if (node.operator === '&&=') {
                     shouldAugment = wasAugmented && iteratorAugmentationIsCallable(node.right, scope);
                 }
-                if (shouldAugment) markIteratorAugmented(scope, iteratorTargetName);
-                else clearIteratorAugmented(scope, iteratorTargetName);
+                if (shouldAugment) {
+                    const existingKind = wasAugmented ? getIteratorKind(scope, iteratorTargetName) : null;
+                    const kind = sameIteratorMember(node.left, node.right)
+                        ? existingKind || 'custom'
+                        : iteratorSourceKind(node.right, scope, iteratorTargetName, existingKind);
+                    markIteratorAugmented(scope, iteratorTargetName, kind);
+                } else clearIteratorAugmented(scope, iteratorTargetName);
+            } else {
+                const iteratorTargetKey = iteratorMemberObjectKey(node.left);
+                if (iteratorTargetKey && node.operator === '=') {
+                    if (iteratorAugmentationIsCallable(node.right, scope)) {
+                        knownCallableIteratorMembers.add(iteratorTargetKey);
+                    } else {
+                        knownCallableIteratorMembers.delete(iteratorTargetKey);
+                    }
+                }
             }
             if (node.operator !== '=' && node.left && node.left.type === 'Identifier') {
                 const name = node.left.name;
@@ -4551,7 +4980,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     const testValue = tryEvaluate(cases[index].test, scope);
                     if (!testValue.known) {
                         dynamicBeforeMatch = true;
-                        continue;
+                        break;
                     }
                     if (testValue.value === discriminant.value) {
                         startIndex = index;
@@ -4588,8 +5017,18 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 return false;
             }
+            let firstTest = true;
             for (const switchCase of cases) {
                 const caseState = snapshotScopeState(scope);
+                if (switchCase.test) {
+                    if (firstTest) {
+                        firstTest = false;
+                        const testResult = scan(switchCase.test, scope, varScope, cssFile);
+                        if (testResult) return testResult;
+                    } else {
+                        scanSpeculative(switchCase.test, scope, varScope, cssFile);
+                    }
+                }
                 for (const statement of switchCase.consequent || []) {
                     if (statement.type === 'BreakStatement') break;
                     scanSpeculative(statement, scope, varScope, cssFile);
@@ -4890,6 +5329,8 @@ function scanStaticStyleCalls(code, options = {}) {
             let definitelyNonEmpty = false;
             let definitelyThrows = false;
             let knownItems = null;
+            let augmentedIteratorKind = null;
+            let augmentedIteratorFunction = null;
             if (node.type === 'ForOfStatement' && node.right) {
                 const right = node.right;
                 if (right.type === 'NewExpression' && right.callee && right.callee.type === 'Identifier' &&
@@ -4903,6 +5344,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 } else if (right.type === 'Identifier' && lookupFunction(scope, right.name) &&
                     !isIteratorAugmented(scope, right.name)) {
                     definitelyThrows = true;
+                } else if (right.type === 'Identifier' && lookupFunction(scope, right.name) &&
+                    isIteratorAugmented(scope, right.name)) {
+                    const record = lookupFunction(scope, right.name);
+                    augmentedIteratorKind = getIteratorKind(scope, right.name) || 'custom';
+                    augmentedIteratorFunction = record && record.fn ? record.fn : null;
                 } else if (right.type === 'UnaryExpression' &&
                     ['!', '+', '-', '~', 'delete', 'void'].includes(right.operator)) {
                     definitelyThrows = true;
@@ -4950,6 +5396,19 @@ function scanStaticStyleCalls(code, options = {}) {
                             definitelyThrows = true;
                         }
                     }
+                }
+            }
+            if (augmentedIteratorKind && node.right && node.right.type === 'Identifier') {
+                if (augmentedIteratorKind === 'arrayLike') {
+                    const params = augmentedIteratorFunction && Array.isArray(augmentedIteratorFunction.params)
+                        ? augmentedIteratorFunction.params : [];
+                    knownItems = Array.from({length: params.length}, () => undefined);
+                    definitelyEmpty = knownItems.length === 0;
+                    definitelyNonEmpty = knownItems.length > 0;
+                } else {
+                    knownItems = null;
+                    definitelyEmpty = false;
+                    definitelyNonEmpty = true;
                 }
             }
             const loopScope = createScope(scope);

@@ -150,7 +150,15 @@ function sanitizeModernScript(code) {
                 return wrapExpression(node.operator + gap + wrapExpression(argument));
             }
             if (node.type === 'BinaryExpression' || node.type === 'LogicalExpression') {
-                if (node.operator === '??') return modernPlaceholder;
+                if (node.operator === '??') {
+                    const left = sanitizeExpression(node.left) || modernPlaceholder;
+                    const right = sanitizeExpression(node.right) || modernPlaceholder;
+                    const leftText = wrapExpression(left);
+                    return wrapExpression(
+                        '(' + leftText + ' !== null && ' + leftText + ' !== undefined) ? ' +
+                        leftText + ' : ' + wrapExpression(right)
+                    );
+                }
                 const left = sanitizeExpression(node.left) || modernPlaceholder;
                 const right = sanitizeExpression(node.right) || modernPlaceholder;
                 return wrapExpression(wrapExpression(left) + ' ' + node.operator + ' ' + wrapExpression(right));

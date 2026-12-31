@@ -879,3 +879,26 @@ test('round43: template fallback tracks method contexts, ternary concise arrows,
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round44: template fallback handles modifier names, private/generator methods, and ternary contexts', () => {
+    const cases = [
+        '{ var s = `${({ async [m](){ await /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${({ *[m](){ yield /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${({ async "m"(){ await /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${({ async 1(){ await /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${({ async *[m](){ yield /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${(class { async #m(){ await /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${(class { *#m(){ yield /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${(class { async *#m(){ yield /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${(class { async\nm(){ await /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${(class { get\nm(){ return /}/.test(x); } })}`; }\nvar rest=1;',
+        '{ var s = `${(async function(){ var x = a * b; class C { async m(){ await /}/.test(x); } } })}`; }\nvar rest=1;',
+        '{ var s = `${(async function(){ var x = a ** b; class C { async m(){ await /}/.test(x); } } })}`; }\nvar rest=1;',
+        '{ var s = `${(async function(){ var r = c ? {m(){ return await /}/.test(x); }} : 0; })}`; }\nvar rest=1;',
+        '{ var s = `${({ async [a ? b : c](){ await /}/.test(x); } })}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+        assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
+    }
+});
