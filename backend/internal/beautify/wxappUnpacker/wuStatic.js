@@ -158,19 +158,6 @@ function sanitizeModernScript(code) {
             node.type === 'BigIntLiteral' || node.type === 'RegExpLiteral' ||
             node.type === 'Identifier' || node.type === 'ThisExpression'
         ));
-        const isSymbolIteratorMember = node => Boolean(node &&
-            node.type === 'MemberExpression' && node.computed &&
-            node.property && node.property.type === 'MemberExpression' && !node.property.computed &&
-            node.property.object && node.property.object.type === 'Identifier' &&
-            node.property.object.name === 'Symbol' &&
-            node.property.property && node.property.property.type === 'Identifier' &&
-            node.property.property.name === 'iterator');
-        const isSimpleSymbolIteratorObject = node => Boolean(node &&
-            (node.type === 'Identifier' ||
-             (node.type === 'MemberExpression' && !node.computed &&
-              node.object && node.object.type === 'Identifier' &&
-              node.property && node.property.type === 'Identifier' &&
-              node.property.name === 'prototype')));
         const sanitizeExpression = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);
@@ -235,9 +222,7 @@ function sanitizeModernScript(code) {
                     return wrapExpression(pattern + ' = ' + wrapExpression(right));
                 }
                 if ((node.operator === '||=' || node.operator === '&&=' || node.operator === '??=') &&
-                    node.left && node.left.type === 'MemberExpression' &&
-                    (!isSymbolIteratorMember(node.left) ||
-                     !isSimpleSymbolIteratorObject(node.left.object))) {
+                    node.left && node.left.type === 'MemberExpression') {
                     const objectTemp = allocateNullishTemp();
                     const keyTemp = allocateNullishTemp();
                     const valueTemp = allocateNullishTemp();

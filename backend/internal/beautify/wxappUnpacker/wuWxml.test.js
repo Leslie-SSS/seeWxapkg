@@ -1017,3 +1017,15 @@ test('round55: template fallback ignores quoted/block-comment slashes and prefer
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round56: template fallback handles regex literals, static class methods, and ASI class fields', () => {
+    const cases = [
+        '{ var s = `${(() => { async function f(){ ({ re: /a\\//,\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ ({ re: /"/, // real comment\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { static m(a = await / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { x = 1\n m(a = await / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

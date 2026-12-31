@@ -884,6 +884,8 @@ function skipStringLike(code, start) {
             let exprTernaryDepth = 0;
             const exprComputedMethodStack = [];
             const exprComputedKeyStack = [];
+            const exprBraceParenDepths = [];
+            const exprBraceBracketDepths = [];
             const exprTernaryStack = [];
             let exprPendingScope = null;
             const exprFunctionContexts = [];
@@ -926,6 +928,10 @@ function skipStringLike(code, start) {
             };
             const findLineCommentStart = text => {
                 let index = 0;
+                const regexPrefixKeywords = new Set([
+                    'return', 'case', 'throw', 'typeof', 'void', 'delete', 'new', 'in', 'of',
+                    'instanceof', 'else', 'do', 'yield', 'await',
+                ]);
                 const skipQuoted = quote => {
                     index += 1;
                     while (index < text.length) {
@@ -938,6 +944,34 @@ function skipStringLike(code, start) {
                             index += 1;
                         }
                     }
+                };
+                const skipRegex = () => {
+                    const start = index;
+                    index += 1;
+                    let inClass = false;
+                    while (index < text.length) {
+                        const ch = text[index];
+                        if (ch === '\\') {
+                            index += 2;
+                        } else if (ch === '\n' || ch === '\r') {
+                            index = start;
+                            return false;
+                        } else if (ch === '[') {
+                            inClass = true;
+                            index += 1;
+                        } else if (ch === ']') {
+                            inClass = false;
+                            index += 1;
+                        } else if (ch === '/' && !inClass) {
+                            index += 1;
+                            while (index < text.length && /[A-Za-z]/.test(text[index])) index += 1;
+                            return true;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    index = start;
+                    return false;
                 };
                 const scanTemplate = () => {
                     index += 1;
@@ -960,32 +994,100 @@ function skipStringLike(code, start) {
                 };
                 const scanCode = stopAtBrace => {
                     let braceDepth = stopAtBrace ? 1 : 0;
+                    let lastWasValue = false;
+                    let lastKeyword = '';
                     while (index < text.length) {
                         const ch = text[index];
-                        if (ch === '"' || ch === "'") {
-                            skipQuoted(ch);
-                        } else if (ch === '`') {
-                            const commentIndex = scanTemplate();
-                            if (commentIndex >= 0) return commentIndex;
-                        } else if (ch === '/' && text[index + 1] === '*') {
+                        if (/\s/.test(ch)) {
+                            index += 1;
+                            continue;
+                        }
+                        if (ch === '"' || ch === "'" || ch === '`') {
+                            if (ch === '`') {
+                                const commentIndex = scanTemplate();
+                                if (commentIndex >= 0) return commentIndex;
+                            } else {
+                                skipQuoted(ch);
+                            }
+                            lastWasValue = true;
+                            lastKeyword = '';
+                            continue;
+                        }
+                        if (ch === '/' && text[index + 1] === '*') {
                             const end = text.indexOf('*/', index + 2);
                             if (end < 0) {
                                 index = text.length;
                                 return -1;
                             }
                             index = end + 2;
-                        } else if (ch === '/' && text[index + 1] === '/') {
-                            return index;
-                        } else if (stopAtBrace && ch === '{') {
-                            braceDepth += 1;
-                            index += 1;
-                        } else if (stopAtBrace && ch === '}') {
-                            braceDepth -= 1;
-                            index += 1;
-                            if (braceDepth === 0) return -1;
-                        } else {
-                            index += 1;
+                            continue;
                         }
+                        if (ch === '/' && text[index + 1] === '/') return index;
+                        if (ch === '/' && (!lastWasValue || regexPrefixKeywords.has(lastKeyword))) {
+                            if (skipRegex()) {
+                                lastWasValue = true;
+                                lastKeyword = '';
+                                continue;
+                            }
+                        }
+                        if (/[A-Za-z_$]/.test(ch)) {
+                            const wordStart = index;
+                            index += 1;
+                            while (index < text.length && /[A-Za-z0-9_$]/.test(text[index])) index += 1;
+                            lastKeyword = text.slice(wordStart, index);
+                            lastWasValue = !regexPrefixKeywords.has(lastKeyword);
+                            continue;
+                        }
+                        if (/[0-9]/.test(ch)) {
+                            index += 1;
+                            while (index < text.length && /[A-Za-z0-9_.]/.test(text[index])) index += 1;
+                            lastWasValue = true;
+                            lastKeyword = '';
+                            continue;
+                        }
+                        if (ch === '{') {
+                            if (stopAtBrace) braceDepth += 1;
+                            index += 1;
+                            lastWasValue = false;
+                            lastKeyword = '';
+                            continue;
+                        }
+                        if (ch === '}') {
+                            if (stopAtBrace) {
+                                braceDepth -= 1;
+                                index += 1;
+                                lastWasValue = true;
+                                lastKeyword = '';
+                                if (braceDepth === 0) return -1;
+                                continue;
+                            }
+                            index += 1;
+                            lastWasValue = true;
+                            lastKeyword = '';
+                            continue;
+                        }
+                        if ((ch === '+' && text[index + 1] === '+') ||
+                            (ch === '-' && text[index + 1] === '-')) {
+                            index += 2;
+                            lastWasValue = true;
+                            lastKeyword = '';
+                            continue;
+                        }
+                        if (ch === ')' || ch === ']') {
+                            index += 1;
+                            lastWasValue = true;
+                            lastKeyword = '';
+                            continue;
+                        }
+                        if (ch === '/') {
+                            index += 1;
+                            lastWasValue = false;
+                            lastKeyword = '';
+                            continue;
+                        }
+                        index += 1;
+                        lastWasValue = false;
+                        lastKeyword = '';
                     }
                     return -1;
                 };
@@ -1016,15 +1118,37 @@ function skipStringLike(code, start) {
                 return pos;
             };
             const exprIsPlainMethodKeyStart = position => {
-                const kind = exprBraceStack.length > 0
-                    ? exprBraceStack[exprBraceStack.length - 1] : null;
+                const stackIndex = exprBraceStack.length - 1;
+                const kind = stackIndex >= 0 ? exprBraceStack[stackIndex] : null;
                 if (kind !== 'object' && kind !== 'classExpression' && kind !== 'classDeclaration') {
+                    return false;
+                }
+                if (exprBraceParenDepths[stackIndex] !== exprParenStack.length ||
+                    exprBraceBracketDepths[stackIndex] !== exprBracketDepth) {
                     return false;
                 }
                 const previous = exprSkipTriviaBackward(position);
                 const previousChar = previous > 0 ? code[previous - 1] : '';
-                return previousChar === '{' || previousChar === ',' ||
-                    previousChar === ';' || previousChar === '}';
+                if (previousChar === '{' || previousChar === ',' ||
+                    previousChar === ';' || previousChar === '}') {
+                    return true;
+                }
+                if (kind === 'classExpression' || kind === 'classDeclaration') {
+                    if (isIdentifierPartAt(code, previous - 1)) {
+                        let wordStart = previous - 1;
+                        while (wordStart > 0 && isIdentifierPartAt(code, wordStart - 1)) wordStart -= 1;
+                        const previousWord = code.slice(wordStart, previous);
+                        if (previousWord === 'static') return true;
+                    }
+                    if (/[\r\n\u2028\u2029]/.test(code.slice(previous, position)) &&
+                        (isIdentifierPartAt(code, previous - 1) ||
+                         (previousChar >= '0' && previousChar <= '9') ||
+                         previousChar === ')' || previousChar === ']' ||
+                         previousChar === '"' || previousChar === "'" || previousChar === '`')) {
+                        return true;
+                    }
+                }
+                return false;
             };
             while (i < code.length && depth > 0) {
                 const exprChar = code[i];
@@ -1368,6 +1492,8 @@ function skipStringLike(code, start) {
                         }
                     }
                     exprBraceStack.push(openedBraceKind);
+                    exprBraceParenDepths.push(exprParenStack.length);
+                    exprBraceBracketDepths.push(exprBracketDepth);
                     exprStatementPosition = openedBraceKind === 'block' || openedBraceKind === 'functionExpression';
                     exprPreviousCanEndStatement = false;
                     if (opensFunctionScope) {
@@ -1389,6 +1515,8 @@ function skipStringLike(code, start) {
                 } else if (exprChar === '}') {
                     const closedBraceDepth = exprBraceStack.length;
                     const closedKind = exprBraceStack.pop() || 'block';
+                    exprBraceParenDepths.pop();
+                    exprBraceBracketDepths.pop();
                     if (exprScopeBraceDepths.length > 0 &&
                         exprScopeBraceDepths[exprScopeBraceDepths.length - 1] === closedBraceDepth) {
                         exprScopeBraceDepths.pop();

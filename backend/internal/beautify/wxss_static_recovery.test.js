@@ -4101,3 +4101,84 @@ test('round55: comment-aware method detection, inner function contexts, callable
     }
   }
 });
+
+test('round56: single-evaluation logical members, iterator value states, and nested label conditions', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const getterSource = 'var log=0; var a={get prototype(){ log++; return {}; }}; a.prototype[Symbol.iterator] ||= function(){};';
+  assert.equal(new Function(combineParseableScripts([getterSource]) + ' return log;')(), 1);
+  const definePropertySource = 'var log=0; var o={}; Object.defineProperty(o, Symbol.iterator, {get(){ log++; return function(){}; }, configurable:true}); o[Symbol.iterator] ??= function(){};';
+  assert.equal(new Function(combineParseableScripts([definePropertySource]) + ' return log;')(), 1);
+  const arrayAccessorSource = [
+    'var log=0;',
+    'var orig=Object.getOwnPropertyDescriptor(Array.prototype, Symbol.iterator);',
+    'try {',
+    '  Object.defineProperty(Array.prototype, Symbol.iterator, {',
+    '    get(){ log++; return function(){ return [][Symbol.iterator](); }; },',
+    '    set(){ log+=10; },',
+    '    configurable: true,',
+    '  });',
+    '  Array.prototype[Symbol.iterator] ||= function(){};',
+    '} finally {',
+    '  Object.defineProperty(Array.prototype, Symbol.iterator, orig);',
+    '}',
+  ].join('\n');
+  assert.equal(new Function(combineParseableScripts([arrayAccessorSource]) + ' return log;')(), 1);
+
+  const base = [
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+  ];
+  const extract = lines => Object.keys(_internals.extractStaticStylesheetData(lines.join('\n'))).sort();
+  const evilCall = '(function(_C){ _C["./evil.wxss"] = [".",[1],"evil{}"]; })(window.__COMMON_STYLESHEETS__);';
+  assert.deepEqual(extract([
+    ...base,
+    'function g(){ a: b: do { continue a; } while (true); throw 2; } try { g(); window = {}; } catch(e) {}',
+    evilCall,
+  ]), ['./common.wxss', './page.wxss']);
+
+  const cases = [
+    [
+      'Array.prototype[Symbol.iterator] = 0; Array.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator] || function(){ return { next: function(){ return {done:true}; } }; }; try { for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+      /body|caught|sibling/,
+    ],
+    [
+      'Array.prototype[Symbol.iterator] ??= 1; try { for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+      /caught|sibling/,
+    ],
+    [
+      'var g = {}; g[Symbol.iterator] = 1; Array.prototype[Symbol.iterator] = g[Symbol.iterator] || function(){ return { next: function(){ return {done:true}; } }; }; try { for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+      /body|sibling/,
+    ],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round56-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
