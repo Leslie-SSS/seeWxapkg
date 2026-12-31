@@ -3671,7 +3671,7 @@ function scanStaticStyleCalls(code, options = {}) {
         'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
     ]);
     const normalizeIteratorKind = kind =>
-        kind === 'arrayLike' || kind === 'incompatible' ? kind : 'custom';
+        kind === 'arrayLike' || kind === 'incompatible' || kind === 'empty' ? kind : 'custom';
     const isIteratorPrototypeMemberKey = key =>
         Boolean(key && key.endsWith('.prototype') &&
             ITERABLE_PROTOTYPE_OWNERS.has(key.slice(0, -'.prototype'.length)));
@@ -3909,10 +3909,73 @@ function scanStaticStyleCalls(code, options = {}) {
         return Boolean(owner && INCOMPATIBLE_ITERATOR_PROTOTYPE_OWNERS.has(owner) &&
             !modifiedIteratorPrototypeMembers.has(owner + '.prototype'));
     };
+    const iteratorPropertyName = property => {
+        if (!property || property.computed) return null;
+        if (property.key && property.key.type === 'Identifier') return property.key.name;
+        if (property.key && property.key.type === 'Literal' && typeof property.key.value === 'string') {
+            return property.key.value;
+        }
+        return null;
+    };
+    const iteratorObjectProperty = (objectExpression, name) => {
+        if (!objectExpression || objectExpression.type !== 'ObjectExpression') return null;
+        for (const property of objectExpression.properties || []) {
+            if (!property || !['ObjectProperty', 'ObjectMethod', 'Property'].includes(property.type)) continue;
+            if (iteratorPropertyName(property) === name) return property;
+        }
+        return null;
+    };
+    const functionAlwaysReturnsDoneTrue = fn => {
+        if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration', 'ObjectMethod']
+            .includes(fn.type)) return false;
+        const doneTrueObject = expression => {
+            if (!expression || expression.type !== 'ObjectExpression') return false;
+            const doneProperty = iteratorObjectProperty(expression, 'done');
+            return Boolean(doneProperty && (doneProperty.type === 'ObjectProperty' || doneProperty.type === 'Property') &&
+                doneProperty.value && doneProperty.value.type === 'Literal' &&
+                doneProperty.value.value === true);
+        };
+        if (!fn.body) return false;
+        if (fn.body.type !== 'BlockStatement') return doneTrueObject(fn.body);
+        let foundReturn = false;
+        for (const statement of fn.body.body || []) {
+            if (!statement || statement.type === 'EmptyStatement' ||
+                statement.type === 'VariableDeclaration') continue;
+            if (statement.type !== 'ReturnStatement' || foundReturn ||
+                !doneTrueObject(statement.argument)) return false;
+            foundReturn = true;
+        }
+        return foundReturn;
+    };
+    const functionCertainlyEmptyIterator = fn => {
+        if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration']
+            .includes(fn.type) || !fn.body) return false;
+        const returned = [];
+        if (fn.body.type !== 'BlockStatement') {
+            returned.push(fn.body);
+        } else {
+            for (const statement of fn.body.body || []) {
+                if (!statement || statement.type === 'EmptyStatement' ||
+                    statement.type === 'VariableDeclaration') continue;
+                if (statement.type !== 'ReturnStatement' || !statement.argument) return false;
+                returned.push(statement.argument);
+            }
+        }
+        if (returned.length === 0) return false;
+        return returned.every(expression => {
+            const nextProperty = iteratorObjectProperty(expression, 'next');
+            if (!nextProperty) return false;
+            const nextValue = nextProperty.type === 'ObjectProperty' || nextProperty.type === 'Property'
+                ? nextProperty.value : nextProperty;
+            return functionAlwaysReturnsDoneTrue(nextValue);
+        });
+    };
     const iteratorSourceKind = (expression, scope, targetName, existingKind) => {
         if (!expression) return 'custom';
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
-            expression.type === 'FunctionDeclaration') return 'custom';
+            expression.type === 'FunctionDeclaration') {
+            return functionCertainlyEmptyIterator(expression) ? 'empty' : 'custom';
+        }
         if (expression.type === 'MemberExpression') {
             if (iteratorMemberObjectName(expression) === targetName) return existingKind || 'custom';
             if (isArrayLikeIteratorMember(expression, scope)) return 'arrayLike';
@@ -6243,14 +6306,12 @@ function scanStaticStyleCalls(code, options = {}) {
                     NON_ITERABLE_CALL_BUILTINS.has(right.callee.name) &&
                     !identifierIsBound(scope, right.callee.name)) {
                     definitelyThrows = true;
-                } else if (right.type === 'Identifier' && lookupFunction(scope, right.name) &&
-                    !isIteratorAugmented(scope, right.name)) {
-                    definitelyThrows = true;
-                } else if (right.type === 'Identifier' && lookupFunction(scope, right.name) &&
-                    isIteratorAugmented(scope, right.name)) {
+                } else if (right.type === 'Identifier' && isIteratorAugmented(scope, right.name)) {
                     const record = lookupFunction(scope, right.name);
                     augmentedIteratorKind = getIteratorKind(scope, right.name) || 'custom';
                     augmentedIteratorFunction = record && record.fn ? record.fn : null;
+                } else if (right.type === 'Identifier' && lookupFunction(scope, right.name)) {
+                    definitelyThrows = true;
                 } else if (right.type === 'UnaryExpression' &&
                     ['!', '+', '-', '~', 'delete', 'void'].includes(right.operator)) {
                     definitelyThrows = true;
@@ -6313,7 +6374,15 @@ function scanStaticStyleCalls(code, options = {}) {
                     definitelyEmpty = false;
                     definitelyNonEmpty = false;
                     definitelyThrows = true;
+                } else if (augmentedIteratorKind === 'empty') {
+                    definitelyThrows = false;
+                    maybeThrows = false;
+                    knownItems = [];
+                    definitelyEmpty = true;
+                    definitelyNonEmpty = false;
                 } else if (augmentedIteratorKind === 'arrayLike') {
+                    definitelyThrows = false;
+                    maybeThrows = false;
                     const params = augmentedIteratorFunction && Array.isArray(augmentedIteratorFunction.params)
                         ? augmentedIteratorFunction.params : [];
                     let declaredLength = 0;
@@ -6325,6 +6394,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     definitelyEmpty = knownItems.length === 0;
                     definitelyNonEmpty = knownItems.length > 0;
                 } else {
+                    definitelyThrows = false;
+                    maybeThrows = false;
                     knownItems = null;
                     definitelyEmpty = false;
                     definitelyNonEmpty = true;

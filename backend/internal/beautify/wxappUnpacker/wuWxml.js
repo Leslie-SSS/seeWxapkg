@@ -1001,6 +1001,9 @@ function skipStringLike(code, start) {
                     let lastWasDot = false;
                     let lastClosedParen = false;
                     let lastWasBlockClose = false;
+                    let classHeader = false;
+                    let classHeaderDepth = 0;
+                    let classHeaderStage = 0;
                     const parenControlStack = [];
                     const braceBlockStack = [];
                     while (index < text.length) {
@@ -1040,7 +1043,6 @@ function skipStringLike(code, start) {
                             lastWasValue = false;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1059,6 +1061,15 @@ function skipStringLike(code, start) {
                             index += 1;
                             while (index < text.length && /[A-Za-z0-9_$]/.test(text[index])) index += 1;
                             const word = text.slice(wordStart, index);
+                            if (!lastWasDot) {
+                                if (word === 'class') {
+                                    classHeader = true;
+                                    classHeaderDepth = 0;
+                                    classHeaderStage = 1;
+                                } else if (classHeader) {
+                                    classHeaderStage = 2;
+                                }
+                            }
                             lastKeyword = lastWasDot ? '' : word;
                             lastWasValue = lastWasDot || !regexPrefixKeywords.has(word);
                             lastWasDot = false;
@@ -1077,6 +1088,10 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === '(') {
+                            if (classHeader) {
+                                if (classHeaderStage === 1) classHeader = false;
+                                else classHeaderDepth += 1;
+                            }
                             parenControlStack.push(controlKeywords.has(lastKeyword));
                             index += 1;
                             lastWasValue = false;
@@ -1087,6 +1102,7 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === ')') {
+                            if (classHeader && classHeaderDepth > 0) classHeaderDepth -= 1;
                             const wasControl = parenControlStack.pop() || false;
                             index += 1;
                             lastWasValue = !wasControl;
@@ -1097,6 +1113,7 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === '[') {
+                            if (classHeader) classHeaderDepth += 1;
                             index += 1;
                             lastWasValue = false;
                             lastKeyword = '';
@@ -1106,6 +1123,7 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === ']') {
+                            if (classHeader && classHeaderDepth > 0) classHeaderDepth -= 1;
                             index += 1;
                             lastWasValue = true;
                             lastKeyword = '';
@@ -1115,10 +1133,13 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === '{') {
-                            const isBlock = lastClosedParen || (!lastWasValue && (
+                            const classBody = classHeader && classHeaderDepth === 0 && classHeaderStage >= 1;
+                            if (classBody) classHeader = false;
+                            const isBlock = classBody || lastClosedParen || (!lastWasValue && (
                                 lastWasBlockClose ||
                                 lastKeyword === 'else' || lastKeyword === 'do' ||
-                                lastKeyword === 'try' || lastKeyword === 'finally'
+                                lastKeyword === 'try' || lastKeyword === 'finally' ||
+                                lastKeyword === 'static' || lastKeyword === '=>'
                             ));
                             if (stopAtBrace) braceDepth += 1;
                             braceBlockStack.push(isBlock);
@@ -1140,6 +1161,16 @@ function skipStringLike(code, start) {
                             lastWasDot = false;
                             lastClosedParen = false;
                             lastWasBlockClose = wasBlock;
+                            continue;
+                        }
+                        if (ch === '=' && text[index + 1] === '>') {
+                            classHeader = false;
+                            index += 2;
+                            lastWasValue = false;
+                            lastKeyword = '=>';
+                            lastWasDot = false;
+                            lastClosedParen = false;
+                            lastWasBlockClose = false;
                             continue;
                         }
                         if ((ch === '+' && text[index + 1] === '+') ||
@@ -1170,6 +1201,7 @@ function skipStringLike(code, start) {
                             lastWasBlockClose = false;
                             continue;
                         }
+                        if (classHeader && classHeaderDepth === 0 && classHeaderStage === 1) classHeader = false;
                         index += 1;
                         lastWasValue = false;
                         lastKeyword = '';
@@ -1768,7 +1800,7 @@ function skipStringLike(code, start) {
                                 };
                             }
                             const expressionBlock = isArrow
-                                ? true
+                                ? false
                                 : Boolean(closedParen && closedParen.params && closedParen.functionExpression);
                             exprPendingScope = {
                                 names: closedParen.candidates.slice(),

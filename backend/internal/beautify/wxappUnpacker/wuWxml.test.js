@@ -1076,3 +1076,14 @@ test('round60: template fallback treats function declaration braces as blocks be
     const code = '{ var s = `${(() => { async function f(){ function g(){} /"/.test(x); ({ a: 1, // comment\nm(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;';
     assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};');
 });
+
+test('round62: template fallback handles class bodies, comments before bodies, and arrow block ASI', () => {
+    const cases = [
+        '{ var s = `${(() => { async function f(){ class C {} /"/.test(x); ({ a: 1, // comment\nm(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ function g() // c\n{} /"/.test(x); ({ a: 1, // comment\nm(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ const g = () => {}\n/"/.test(x); ({ a: 1, // comment\nm(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});
