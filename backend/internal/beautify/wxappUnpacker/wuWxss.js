@@ -3905,8 +3905,10 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const restoreScopeState = snapshot => {
         markerInvalidated = snapshot.markerInvalidated;
-        const modifiedSurvivors = new Set(snapshot.modifiedIteratorPrototypeMembers || []);
-        for (const key of modifiedIteratorPrototypeMembers) modifiedSurvivors.add(key);
+        const modifiedSurvivors = new Set();
+        for (const key of snapshot.modifiedIteratorPrototypeMembers || []) {
+            if (modifiedIteratorPrototypeMembers.has(key)) modifiedSurvivors.add(key);
+        }
         modifiedIteratorPrototypeMembers.clear();
         for (const key of modifiedSurvivors) modifiedIteratorPrototypeMembers.add(key);
         const survivingCallables = new Set();

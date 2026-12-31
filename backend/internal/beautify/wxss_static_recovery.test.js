@@ -3575,3 +3575,43 @@ test('round48: static for-of iterators and prototype self-assignment', async () 
     }
   }
 });
+
+test('round49: parenthesized concise arrows and conditional prototype mutations', async () => {
+  const {combineParseableScripts, parseScript} = require('./wxappUnpacker/wuStatic.js');
+  for (const source of [
+    'var css = () => ([".", [1], window.__theme?.css || "base{}"]);',
+    'var f = x => ({ a: x?.y });',
+    'var f = x => (x ?? 2);',
+  ]) {
+    const sanitized = combineParseableScripts([source]);
+    assert.doesNotThrow(() => parseScript(sanitized), sanitized);
+    assert.match(sanitized, /=>\s*\(/, sanitized);
+  }
+  const body = 'setCssToHead([".",[1],"before{}"]); if (window.flag) { Array.prototype[Symbol.iterator] = function*(){}; } for (const x of [1]) {} setCssToHead([".",[1],"after{}"]);';
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round49-'));
+  fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+    '<html><head><script>',
+    'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+    body,
+    '</script><script src="app-wxss.js"></script></head></html>',
+  ].join(''));
+  fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+      const full = path.join(dir, entry.name);
+      return entry.isDirectory() ? walk(full) : [full];
+    });
+    const css = walk(directory)
+      .filter(file => file.endsWith('.wxss'))
+      .map(file => fs.readFileSync(file, 'utf8'))
+      .join('\n');
+    assert.match(css, /^\.before\{\}\.after\{\}$/, body);
+    assert.doesNotMatch(css, /sibling/, body);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});

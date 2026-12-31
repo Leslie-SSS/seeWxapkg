@@ -911,7 +911,7 @@ function skipStringLike(code, start) {
                         pos += 1;
                     } else if (code[pos] === '/' && code[pos + 1] === '/') {
                         pos += 2;
-                        while (pos < code.length && code[pos] !== '\n') pos += 1;
+                        while (pos < code.length && !/[\n\r\u2028\u2029]/.test(code[pos])) pos += 1;
                     } else if (code[pos] === '/' && code[pos + 1] === '*') {
                         pos += 2;
                         while (pos < code.length && !(code[pos] === '*' && code[pos + 1] === '/')) pos += 1;
@@ -948,7 +948,7 @@ function skipStringLike(code, start) {
                 if (exprModifierPending) {
                     const pending = exprModifierPending;
                     const between = code.slice(pending.end, i);
-                    if (/[\r\n]/.test(between) && !pending.generator) {
+                    if (/[\r\n\u2028\u2029]/.test(between) && !pending.generator) {
                         exprModifierPending = null;
                     } else if (!(isIdentifierStartAt(code, i) || exprChar === '[' || exprChar === '#' ||
                         exprChar === '"' || exprChar === "'" || exprChar === '`' ||
@@ -1337,7 +1337,7 @@ function skipStringLike(code, start) {
                                 functionContext = closedParen.functionContext ||
                                     {async: false, generator: false};
                             } else if (closedParen.methodPrefix ||
-                                (looksLikeBody && !/[\r\n]/.test(code.slice(i + 1, afterParen)))) {
+                                (looksLikeBody && !/[\r\n\u2028\u2029]/.test(code.slice(i + 1, afterParen)))) {
                                 functionContext = {
                                     async: Boolean(closedParen.methodAsync),
                                     generator: Boolean(closedParen.methodGenerator),
@@ -1567,7 +1567,7 @@ function findRegexLiteralEnd(code, start) {
             i += 2;
             continue;
         }
-        if (ch === '\n') return -1;
+        if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') return -1;
         if (ch === '[') inClass = true;
         else if (ch === ']') inClass = false;
         else if (ch === '/' && !inClass) {
@@ -1743,7 +1743,7 @@ function stripLeadingBraceStatement(code) {
             }
             if (code[pos] === '/' && code[pos + 1] === '/') {
                 pos += 2;
-                while (pos < code.length && code[pos] !== '\n') pos += 1;
+                while (pos < code.length && !/[\n\r\u2028\u2029]/.test(code[pos])) pos += 1;
                 continue;
             }
             if (code[pos] === '/' && code[pos + 1] === '*') {
@@ -1814,7 +1814,7 @@ function stripLeadingBraceStatement(code) {
             continue;
         }
         if (ch === '/' && next === '/') {
-            while (i < code.length && code[i] !== '\n') i += 1;
+            while (i < code.length && !/[\n\r\u2028\u2029]/.test(code[i])) i += 1;
             continue;
         }
         if (ch === '/' && next === '*') {
@@ -1887,7 +1887,7 @@ function stripLeadingBraceStatement(code) {
                     if (c === '/' && code[look + 1] === '*') {
                         look += 2;
                         while (look < code.length && !(code[look] === '*' && code[look + 1] === '/')) {
-                            if (code[look] === '\n') lineBreakAfter = true;
+                            if (/[\n\r\u2028\u2029]/.test(code[look])) lineBreakAfter = true;
                             look += 1;
                         }
                         look += 2;

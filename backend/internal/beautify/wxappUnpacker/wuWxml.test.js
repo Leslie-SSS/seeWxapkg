@@ -948,3 +948,8 @@ test('round48: template fallback handles class keys, identifier ASI, and unicode
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round49: template fallback clears async modifier across unicode line terminators', () => {
+    const code = '{ var s = `${(()=>{ async\u2028function f(){ return await / 2; var s = "/}"; } })()}`; }\nvar rest=1;';
+    assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+});

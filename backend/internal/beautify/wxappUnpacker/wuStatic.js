@@ -148,7 +148,7 @@ function sanitizeModernScript(code) {
                 if (node.body.type === 'BlockStatement') return sanitizeFunctionBody(node);
                 const body = sanitizeExpression(node.body);
                 if (body === null) return null;
-                return sanitizeFunctionHeader(node) + body;
+                return sanitizeFunctionHeader(node) + body + code.slice(node.body.end, node.end);
             }
             if (node.type === 'FunctionExpression' &&
                 node.body && node.body.type === 'BlockStatement') {
