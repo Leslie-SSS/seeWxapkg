@@ -605,9 +605,23 @@ function staticEvaluate(node, env = Object.create(null)) {
             }
             return object[key];
         }
+        case 'AssignmentExpression': {
+            if (node.operator === '=' && node.left && node.left.type === 'Identifier' &&
+                /^__seewx_nc_\d+$/.test(node.left.name)) {
+                const value = staticEvaluate(node.right, env);
+                env[node.left.name] = value;
+                return value;
+            }
+            throw new Error(`Unsupported assignment expression: ${node.operator}`);
+        }
         case 'SequenceExpression': {
+            const localEnv = Object.create(null);
+            for (const key of Object.keys(env)) {
+                const descriptor = Object.getOwnPropertyDescriptor(env, key);
+                if (descriptor) Object.defineProperty(localEnv, key, descriptor);
+            }
             let result;
-            for (const expression of node.expressions) result = staticEvaluate(expression, env);
+            for (const expression of node.expressions) result = staticEvaluate(expression, localEnv);
             return result;
         }
         default:

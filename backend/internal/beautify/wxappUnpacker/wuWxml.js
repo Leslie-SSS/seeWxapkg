@@ -878,6 +878,8 @@ function skipStringLike(code, start) {
             let exprModifierPending = null;
             let exprFunctionExpression = false;
             let exprStatementPosition = false;
+            let exprNewlinePending = false;
+            let exprPreviousCanEndStatement = false;
             const exprClassPendingStack = [];
             let exprTernaryDepth = 0;
             const exprComputedMethodStack = [];
@@ -924,6 +926,7 @@ function skipStringLike(code, start) {
                 const exprChar = code[i];
                 const exprNext = code[i + 1];
                 if (/\s/.test(exprChar)) {
+                    if (exprChar === '\n' || exprChar === '\r') exprNewlinePending = true;
                     i += 1;
                     continue;
                 }
@@ -932,11 +935,15 @@ function skipStringLike(code, start) {
                     continue;
                 }
                 if (exprChar === '/' && exprNext === '*') {
+                    const commentStart = i;
                     i += 2;
                     while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
                     i += 2;
+                    if (/[\r\n]/.test(code.slice(commentStart, i))) exprNewlinePending = true;
                     continue;
                 }
+                const exprLineBreakBeforeToken = exprNewlinePending;
+                exprNewlinePending = false;
                 if (exprModifierPending) {
                     const pending = exprModifierPending;
                     const between = code.slice(pending.end, i);
@@ -995,6 +1002,7 @@ function skipStringLike(code, start) {
                     }
                     exprExpectValue = false;
                     exprStatementPosition = false;
+                    exprPreviousCanEndStatement = true;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
                     continue;
@@ -1009,6 +1017,7 @@ function skipStringLike(code, start) {
                             i = regexEnd;
                             exprExpectValue = false;
                             exprStatementPosition = false;
+                            exprPreviousCanEndStatement = true;
                             exprLastIdentifier = '';
                             exprExpectDeclarator = false;
                             continue;
@@ -1017,6 +1026,7 @@ function skipStringLike(code, start) {
                     i += 1;
                     exprExpectValue = true;
                     exprStatementPosition = false;
+                    exprPreviousCanEndStatement = false;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
                     continue;
@@ -1033,6 +1043,8 @@ function skipStringLike(code, start) {
                     const wasProperty = exprPropertyExpected;
                     const previousIdentifier = exprLastIdentifier;
                     const wasStatementPosition = exprStatementPosition;
+                    const atStatementStart = wasStatementPosition ||
+                        (exprLineBreakBeforeToken && exprPreviousCanEndStatement);
                     const consumedModifier = exprModifierPending;
                     exprModifierPending = null;
                     const methodAsync = Boolean(consumedModifier && consumedModifier.async);
@@ -1066,7 +1078,7 @@ function skipStringLike(code, start) {
                         exprFunctionGenerator = false;
                         exprFunctionExpression = consumedModifier
                             ? Boolean(consumedModifier.expression)
-                            : !wasStatementPosition;
+                            : !atStatementStart;
                     }
                     if (word === 'class' && !wasProperty) {
                         const afterClass = exprSkipSpace(end);
@@ -1075,7 +1087,7 @@ function skipStringLike(code, start) {
                                 braceDepth: exprBraceStack.length,
                                 parenDepth: exprParenStack.length,
                                 bracketDepth: exprBracketDepth,
-                                expression: !wasStatementPosition,
+                                expression: !atStatementStart,
                             });
                         }
                     }
@@ -1147,13 +1159,14 @@ function skipStringLike(code, start) {
                             async: word === 'async',
                             generator: false,
                             accessor: word === 'get' || word === 'set',
-                            expression: !wasStatementPosition,
+                            expression: !atStatementStart,
                             end,
                         };
                     }
                     exprExpectValue = forOfOperator || contextualKeyword ||
                         (!wasProperty && REGEX_PRECEDING_KEYWORDS.has(word));
                     exprStatementPosition = word === 'else' || word === 'do';
+                    exprPreviousCanEndStatement = !STATEMENT_NON_ENDING_KEYWORDS.has(word);
                     continue;
                 }
                 if ((exprChar >= '0' && exprChar <= '9') ||
@@ -1176,6 +1189,7 @@ function skipStringLike(code, start) {
                     }
                     exprExpectValue = false;
                     exprStatementPosition = false;
+                    exprPreviousCanEndStatement = true;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
                     continue;
@@ -1213,6 +1227,7 @@ function skipStringLike(code, start) {
                     }
                     exprBraceStack.push(openedBraceKind);
                     exprStatementPosition = openedBraceKind === 'block' || openedBraceKind === 'functionExpression';
+                    exprPreviousCanEndStatement = false;
                     if (opensFunctionScope) {
                         exprScopeBraceDepths.push(exprBraceStack.length);
                         if (pendingScope.functionContext) {
@@ -1261,6 +1276,7 @@ function skipStringLike(code, start) {
                     const closedStatementBoundary = closedKind === 'block' || closedKind === 'classDeclaration';
                     exprExpectValue = closedStatementBoundary;
                     exprStatementPosition = closedStatementBoundary;
+                    exprPreviousCanEndStatement = true;
                     exprLastIdentifier = '';
                 } else if (exprChar === '(') {
                     const params = exprFunctionHeader || exprLastIdentifier === 'function';
@@ -1293,6 +1309,7 @@ function skipStringLike(code, start) {
                     exprLastMethodGenerator = false;
                     exprExpectValue = true;
                     exprStatementPosition = false;
+                    exprPreviousCanEndStatement = false;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
@@ -1347,6 +1364,7 @@ function skipStringLike(code, start) {
                     }
                     exprExpectValue = closedControl;
                     exprStatementPosition = closedControl;
+                    exprPreviousCanEndStatement = true;
                     exprBlockExpected = closedControl;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
@@ -1370,6 +1388,7 @@ function skipStringLike(code, start) {
                     exprBracketDepth += 1;
                     exprExpectValue = true;
                     exprStatementPosition = false;
+                    exprPreviousCanEndStatement = false;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
@@ -1403,6 +1422,7 @@ function skipStringLike(code, start) {
                     }
                     exprExpectValue = false;
                     exprStatementPosition = false;
+                    exprPreviousCanEndStatement = true;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
@@ -1416,6 +1436,7 @@ function skipStringLike(code, start) {
                     exprDeclPatternStack.length = 0;
                     exprExpectValue = true;
                     exprStatementPosition = true;
+                    exprPreviousCanEndStatement = true;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
@@ -1441,6 +1462,7 @@ function skipStringLike(code, start) {
                     }
                     exprExpectValue = true;
                     exprStatementPosition = false;
+                    exprPreviousCanEndStatement = false;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
                 } else if (exprChar === '=') {
@@ -1463,11 +1485,13 @@ function skipStringLike(code, start) {
                     }
                     exprExpectValue = true;
                     exprStatementPosition = false;
+                    exprPreviousCanEndStatement = false;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
                 } else if (exprChar === '+' && exprNext === '+' || exprChar === '-' && exprNext === '-') {
                     i += 2;
+                    exprPreviousCanEndStatement = true;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
@@ -1503,6 +1527,11 @@ function skipStringLike(code, start) {
                         if (exprTernaryStack.length > 0) exprTernaryStack.pop();
                         if (exprTernaryDepth > 0) exprTernaryDepth -= 1;
                     }
+                    const topBraceKind = exprBraceStack.length > 0
+                        ? exprBraceStack[exprBraceStack.length - 1] : 'block';
+                    const isPropertyBrace = topBraceKind === 'object' ||
+                        topBraceKind === 'classExpression' || topBraceKind === 'classDeclaration';
+                    const isStatementColon = exprChar === ':' && !isTernaryColon && !isPropertyBrace;
                     if (exprChar !== '*') {
                         exprFunctionHeader = false;
                         exprFunctionAsync = false;
@@ -1513,7 +1542,8 @@ function skipStringLike(code, start) {
                     exprLastMethodGenerator = false;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
-                    exprStatementPosition = false;
+                    exprStatementPosition = isStatementColon;
+                    exprPreviousCanEndStatement = false;
                 }
                 i += 1;
             }
@@ -1551,6 +1581,12 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
     'delete', 'void', 'new', 'else', 'do',
 ]);
 const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+const STATEMENT_NON_ENDING_KEYWORDS = new Set([
+    'var', 'let', 'const', 'function', 'class', 'if', 'else', 'for', 'while', 'do', 'switch',
+    'case', 'default', 'try', 'catch', 'finally', 'with', 'new', 'typeof', 'void', 'delete',
+    'in', 'instanceof', 'throw', 'yield', 'await', 'extends', 'import', 'export', 'from', 'as',
+    'of', 'async', 'get', 'set',
+]);
 const VALUE_END_KEYWORDS = new Set(['true', 'false', 'null', 'undefined', 'this']);
 
 function identifierCodePointAt(code, index) {

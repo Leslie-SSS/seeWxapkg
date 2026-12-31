@@ -1856,6 +1856,7 @@ function extractStaticStylesheetData(code) {
                         if (bodyCompletion === 'maybe') return 'maybe';
                         return 'normal';
                     }
+                    return 'throw';
                 } else {
                     if (value === null || value === undefined) return 'normal';
                     if ((typeof value === 'object' || typeof value === 'function') &&
@@ -2711,14 +2712,18 @@ function extractStaticStylesheetData(code) {
                 }
                 let items = null;
                 if (rightKnown) {
-                    if (statement.type === 'ForOfStatement' &&
-                        (rightValue === null || rightValue === undefined ||
-                         (typeof rightValue !== 'object' && typeof rightValue !== 'string'))) {
-                        return 'throw';
+                    if (statement.type === 'ForOfStatement') {
+                        if (rightValue === null || rightValue === undefined ||
+                            (typeof rightValue !== 'object' && typeof rightValue !== 'string')) {
+                            return 'throw';
+                        }
+                        if (!Array.isArray(rightValue) && typeof rightValue !== 'string') {
+                            return 'throw';
+                        }
+                        items = Array.from(rightValue);
+                    } else {
+                        items = rightValue === null || rightValue === undefined ? [] : Object.keys(rightValue);
                     }
-                    items = statement.type === 'ForInStatement'
-                        ? (rightValue === null || rightValue === undefined ? [] : Object.keys(rightValue))
-                        : (Array.isArray(rightValue) || typeof rightValue === 'string' ? Array.from(rightValue) : []);
                     if (items.length === 0) return null;
                 }
                 const bindLeft = () => {
@@ -3304,7 +3309,8 @@ function extractStaticStylesheetData(code) {
             } else if (
                 statement.type === 'ForStatement' || statement.type === 'ForInStatement' ||
                 statement.type === 'ForOfStatement' || statement.type === 'WhileStatement' ||
-                statement.type === 'DoWhileStatement' || statement.type === 'TryStatement'
+                statement.type === 'DoWhileStatement' || statement.type === 'TryStatement' ||
+                statement.type === 'LabeledStatement'
             ) {
                 shadowGlobalBindingsInIgnoredStatement(statement);
                 invalidateLocalAssignments(statement);
@@ -3454,7 +3460,11 @@ function scanStaticStyleCalls(code, options = {}) {
     ]);
     const normalizeIteratorKind = kind =>
         kind === 'arrayLike' || kind === 'incompatible' ? kind : 'custom';
+    const isIteratorPrototypeMemberKey = key =>
+        Boolean(key && key.endsWith('.prototype') &&
+            ITERABLE_PROTOTYPE_OWNERS.has(key.slice(0, -'.prototype'.length)));
     const knownCallableIteratorMembers = new Set();
+    const modifiedIteratorPrototypeMembers = new Set();
     const iteratorMemberObjectName = node => {
         if (!node || node.type !== 'MemberExpression' || !node.computed) return null;
         if (!node.object || node.object.type !== 'Identifier') return null;
@@ -3606,13 +3616,16 @@ function scanStaticStyleCalls(code, options = {}) {
         if (!expression || expression.type !== 'MemberExpression' || !expression.computed) return false;
         const object = expression.object;
         if (!object) return false;
-        if (object.type === 'ArrayExpression') return true;
+        if (object.type === 'ArrayExpression') {
+            return !modifiedIteratorPrototypeMembers.has('Array.prototype');
+        }
         const owner = iteratorMemberSourceOwner(expression);
-        if (owner && owner === 'Array') return true;
+        if (owner && owner === 'Array') return !modifiedIteratorPrototypeMembers.has('Array.prototype');
         if (scope) {
             try {
                 const evaluated = tryEvaluate(object, scope);
-                if (evaluated.known && Array.isArray(evaluated.value)) return true;
+                if (evaluated.known && Array.isArray(evaluated.value) &&
+                    !modifiedIteratorPrototypeMembers.has('Array.prototype')) return true;
             } catch (error) {
                 // Dynamic object sources fall back to custom iterator behavior.
             }
@@ -3621,7 +3634,8 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const isIncompatibleIteratorMember = expression => {
         const owner = iteratorMemberSourceOwner(expression);
-        return Boolean(owner && INCOMPATIBLE_ITERATOR_PROTOTYPE_OWNERS.has(owner));
+        return Boolean(owner && INCOMPATIBLE_ITERATOR_PROTOTYPE_OWNERS.has(owner) &&
+            !modifiedIteratorPrototypeMembers.has(owner + '.prototype'));
     };
     const iteratorSourceKind = (expression, scope, targetName, existingKind) => {
         if (!expression) return 'custom';
@@ -3731,14 +3745,19 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (expression.object && (expression.object.type === 'ArrayExpression' ||
                     (expression.object.type === 'Literal' && typeof expression.object.value === 'string') ||
                     expression.object.type === 'TemplateLiteral')) {
-                    return true;
+                    const key = expression.object.type === 'ArrayExpression'
+                        ? 'Array.prototype' : 'String.prototype';
+                    return modifiedIteratorPrototypeMembers.has(key)
+                        ? knownCallableIteratorMembers.has(key) : true;
                 }
                 if (expression.object && expression.object.type === 'MemberExpression' &&
                     expression.object.object && expression.object.object.type === 'Identifier' &&
                     ITERABLE_PROTOTYPE_OWNERS.has(expression.object.object.name) &&
                     expression.object.property && expression.object.property.type === 'Identifier' &&
                     expression.object.property.name === 'prototype') {
-                    return true;
+                    const key = expression.object.object.name + '.prototype';
+                    return modifiedIteratorPrototypeMembers.has(key)
+                        ? knownCallableIteratorMembers.has(key) : true;
                 }
             }
             return false;
@@ -3806,12 +3825,17 @@ function scanStaticStyleCalls(code, options = {}) {
         return {
             scopes: snapshot,
             knownCallableIteratorMembers: new Set(knownCallableIteratorMembers),
+            modifiedIteratorPrototypeMembers: new Set(modifiedIteratorPrototypeMembers),
             mutationCheckpoint: mutationLog.length,
             markerInvalidated,
         };
     };
     const restoreScopeState = snapshot => {
         markerInvalidated = snapshot.markerInvalidated;
+        const modifiedSurvivors = new Set(snapshot.modifiedIteratorPrototypeMembers || []);
+        for (const key of modifiedIteratorPrototypeMembers) modifiedSurvivors.add(key);
+        modifiedIteratorPrototypeMembers.clear();
+        for (const key of modifiedSurvivors) modifiedIteratorPrototypeMembers.add(key);
         const survivingCallables = new Set();
         for (const key of snapshot.knownCallableIteratorMembers || []) {
             if (knownCallableIteratorMembers.has(key)) survivingCallables.add(key);
@@ -3944,8 +3968,11 @@ function scanStaticStyleCalls(code, options = {}) {
             }
         }
         const augPart = augmentedPart.join(';');
+        const modifiedPart = modifiedIteratorPrototypeMembers.size > 0
+            ? '#modified:' + [...modifiedIteratorPrototypeMembers].sort().join(',') : '';
         return varPart + (varPart && fnPart ? ';' : '') + fnPart +
-            (augPart ? (varPart || fnPart ? ';' : '') + 'aug=' + augPart : '');
+            (augPart ? (varPart || fnPart ? ';' : '') + 'aug=' + augPart : '') +
+            (modifiedPart ? ';' + modifiedPart : '');
     };
     const lookupFunction = (scope, name) => {
         for (let current = scope; current; current = current.parent) {
@@ -4947,11 +4974,16 @@ function scanStaticStyleCalls(code, options = {}) {
                 } else clearIteratorAugmented(scope, iteratorTargetName);
             } else {
                 const iteratorTargetKey = iteratorMemberObjectKey(node.left);
-                if (iteratorTargetKey && node.operator === '=') {
-                    if (iteratorAugmentationIsCallable(node.right, scope)) {
-                        knownCallableIteratorMembers.add(iteratorTargetKey);
-                    } else {
-                        knownCallableIteratorMembers.delete(iteratorTargetKey);
+                if (iteratorTargetKey) {
+                    if (node.operator === '=' && isIteratorPrototypeMemberKey(iteratorTargetKey)) {
+                        modifiedIteratorPrototypeMembers.add(iteratorTargetKey);
+                    }
+                    if (node.operator === '=') {
+                        if (iteratorAugmentationIsCallable(node.right, scope)) {
+                            knownCallableIteratorMembers.add(iteratorTargetKey);
+                        } else {
+                            knownCallableIteratorMembers.delete(iteratorTargetKey);
+                        }
                     }
                 }
             }
@@ -5170,7 +5202,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     const consequent = cases[index].consequent || [];
                     let broke = false;
                     for (const statement of consequent) {
-                        if (statement.type === 'BreakStatement') { broke = true; break; }
+                        if (statement.type === 'BreakStatement' && !statement.label) { broke = true; break; }
                         const result = scan(statement, scope, varScope, cssFile);
                         if (result === 'break') { broke = true; break; }
                         if (isTerminalResult(result) && resultOutcomes(result).includes('break')) {
@@ -5713,7 +5745,12 @@ function scanStaticStyleCalls(code, options = {}) {
             const iteratorTargetKey = iteratorMemberObjectKey(node.argument);
             if (iteratorTargetName || iteratorTargetKey) {
                 if (iteratorTargetName) clearIteratorAugmented(scope, iteratorTargetName);
-                if (iteratorTargetKey) knownCallableIteratorMembers.delete(iteratorTargetKey);
+                if (iteratorTargetKey) {
+                    if (isIteratorPrototypeMemberKey(iteratorTargetKey)) {
+                        modifiedIteratorPrototypeMembers.add(iteratorTargetKey);
+                    }
+                    knownCallableIteratorMembers.delete(iteratorTargetKey);
+                }
                 return false;
             }
         }

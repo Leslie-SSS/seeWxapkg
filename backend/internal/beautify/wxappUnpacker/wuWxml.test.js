@@ -923,3 +923,14 @@ test('round46: template fallback treats class/function expression division as op
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round47: template fallback detects declarations after labels, cases, and ASI newlines', () => {
+    const cases = [
+        '{ var s = `${(()=>{ lbl: function f(){} /{/.test(z); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ switch (x) { case 1: function f(){} /{/.test(z); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ let a = 1\n function f(){} /{/.test(z); })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});
