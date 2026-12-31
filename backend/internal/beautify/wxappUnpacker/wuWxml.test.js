@@ -953,3 +953,13 @@ test('round49: template fallback clears async modifier across unicode line termi
     const code = '{ var s = `${(()=>{ async\u2028function f(){ return await / 2; var s = "/}"; } })()}`; }\nvar rest=1;';
     assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
 });
+
+test('round50: template fallback treats else/do blocks as statements', () => {
+    const cases = [
+        '{ var t = `${(() => { if (x) {} else {} /{/.test(z); })()}`; }\nvar rest=1;',
+        '{ var t = `${(() => { do {} /{/.test(z); })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

@@ -76,9 +76,8 @@ function sanitizeModernScript(code) {
                 for (const property of pattern.properties || []) {
                     if (!property) continue;
                     if (property.type === 'RestElement') {
-                        const argument = sanitizePattern(property.argument);
-                        if (argument === null) return null;
-                        parts.push('...' + argument);
+                        // Esprima 4 cannot parse object rest patterns; drop the
+                        // rest binding while preserving the rest of the pattern.
                         continue;
                     }
                     let keyText;
@@ -95,11 +94,24 @@ function sanitizeModernScript(code) {
                         parts.push(keyText);
                         continue;
                     }
+                    if (property.shorthand && property.value &&
+                        property.value.type === 'AssignmentPattern' && property.key &&
+                        property.key.type === 'Identifier' && property.value.left &&
+                        property.value.left.type === 'Identifier' &&
+                        property.value.left.name === property.key.name) {
+                        const right = sanitizeExpression(property.value.right);
+                        if (right === null) return null;
+                        parts.push(keyText + ' = ' + right);
+                        continue;
+                    }
                     const valueText = sanitizePattern(property.value);
                     if (valueText === null) return null;
                     parts.push(keyText + ': ' + valueText);
                 }
                 return '{' + parts.join(', ') + '}';
+            }
+            if (pattern.type === 'MemberExpression') {
+                return sanitizeExpression(pattern);
             }
             return null;
         };
@@ -164,7 +176,32 @@ function sanitizeModernScript(code) {
                 node.type === 'ChainExpression' || node.type === 'ImportExpression') {
                 return modernPlaceholder;
             }
+            if (node.type === 'TemplateLiteral') {
+                const quasis = node.quasis || [];
+                const expressions = node.expressions || [];
+                const parts = [];
+                for (let index = 0; index < quasis.length; index += 1) {
+                    const quasi = quasis[index];
+                    const text = quasi && quasi.value
+                        ? (quasi.value.cooked !== undefined ? quasi.value.cooked : quasi.value.raw)
+                        : '';
+                    parts.push(JSON.stringify(text === undefined ? '' : text));
+                    if (index < expressions.length) {
+                        const expression = sanitizeExpression(expressions[index]) || modernPlaceholder;
+                        parts.push(wrapExpression(expression));
+                    }
+                }
+                return wrapExpression(parts.join(' + '));
+            }
             if (node.type === 'AssignmentExpression') {
+                if ((node.left && node.left.type === 'ArrayPattern') ||
+                    (node.left && node.left.type === 'ObjectPattern')) {
+                    if (node.operator !== '=') return null;
+                    const pattern = sanitizePattern(node.left);
+                    const right = sanitizeExpression(node.right);
+                    if (pattern === null || right === null) return null;
+                    return wrapExpression(pattern + ' = ' + wrapExpression(right));
+                }
                 const left = sanitizeExpression(node.left);
                 if (!left) return null;
                 const right = sanitizeExpression(node.right) || modernPlaceholder;
@@ -274,12 +311,27 @@ function sanitizeModernScript(code) {
             return null;
         };
         const sanitizeDeclarator = declaration => {
+            if (!declaration || typeof declaration.start !== 'number' || typeof declaration.end !== 'number') return null;
             const piece = code.slice(declaration.start, declaration.end);
             if (canParse('var ' + piece + ';')) return piece;
-            if (!declaration.id || declaration.id.type !== 'Identifier' || !declaration.init) return null;
+            if (!declaration.id) return null;
+            if (declaration.id.type === 'Identifier') {
+                if (!declaration.init) return null;
+                const init = sanitizeExpression(declaration.init);
+                if (init === null) return null;
+                return code.slice(declaration.start, declaration.init.start) + init +
+                    code.slice(declaration.init.end, declaration.end);
+            }
+            const pattern = sanitizePattern(declaration.id);
+            if (pattern === null) return null;
+            const prefix = code.slice(declaration.start, declaration.id.start) + pattern;
+            if (!declaration.init) {
+                return prefix + code.slice(declaration.id.end, declaration.end);
+            }
             const init = sanitizeExpression(declaration.init);
             if (init === null) return null;
-            return code.slice(declaration.start, declaration.init.start) + init + code.slice(declaration.init.end, declaration.end);
+            return prefix + code.slice(declaration.id.end, declaration.init.start) + init +
+                code.slice(declaration.init.end, declaration.end);
         };
         const sanitizeNode = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return '';
@@ -373,18 +425,51 @@ function sanitizeModernScript(code) {
             if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
                 if (!node.body) return ';';
                 const right = sanitizeExpression(node.right) || modernPlaceholder;
-                return code.slice(node.start, node.right.start) + right +
-                    code.slice(node.right.end, node.body.start) + sanitizeNode(node.body);
+                let leftText = node.left ? code.slice(node.left.start, node.left.end) : '';
+                if (node.left && node.left.type === 'VariableDeclaration') {
+                    const declarations = node.left.declarations || [];
+                    if (declarations.length === 1) {
+                        const sanitizedDeclaration = sanitizeDeclarator(declarations[0]);
+                        if (sanitizedDeclaration !== null) {
+                            leftText = node.left.kind + ' ' + sanitizedDeclaration;
+                        }
+                    }
+                } else if (node.left && node.left.type !== 'Identifier') {
+                    const pattern = sanitizePattern(node.left);
+                    if (pattern !== null) leftText = pattern;
+                }
+                const prefix = node.left
+                    ? code.slice(node.start, node.left.start) + leftText + code.slice(node.left.end, node.right.start)
+                    : code.slice(node.start, node.right.start);
+                return prefix + right + code.slice(node.right.end, node.body.start) + sanitizeNode(node.body);
             }
             if (node.type === 'TryStatement') {
                 if (!node.block) return ';';
                 let output = code.slice(node.start, node.block.start) + sanitizeNode(node.block);
                 let cursor = node.block.end;
                 if (node.handler && node.handler.body) {
-                    output += code.slice(cursor, node.handler.body.start);
-                    if (!node.handler.param && /catch\s*$/.test(code.slice(cursor, node.handler.body.start))) {
-                        output += '(__seewx_error) ';
+                    let handlerPrefix = '';
+                    if (node.handler.param &&
+                        typeof node.handler.param.start === 'number' &&
+                        typeof node.handler.param.end === 'number' &&
+                        typeof node.handler.start === 'number') {
+                        const pattern = sanitizePattern(node.handler.param);
+                        if (pattern !== null) {
+                            const header = code.slice(node.handler.start, node.handler.body.start);
+                            const relativeStart = node.handler.param.start - node.handler.start;
+                            const relativeEnd = node.handler.param.end - node.handler.start;
+                            handlerPrefix = code.slice(cursor, node.handler.start) +
+                                header.slice(0, relativeStart) + pattern + header.slice(relativeEnd);
+                        } else {
+                            handlerPrefix = code.slice(cursor, node.handler.body.start);
+                        }
+                    } else {
+                        handlerPrefix = code.slice(cursor, node.handler.body.start);
+                        if (!node.handler.param && /catch\s*$/.test(handlerPrefix)) {
+                            handlerPrefix += '(__seewx_error) ';
+                        }
                     }
+                    output += handlerPrefix;
                     output += sanitizeNode(node.handler.body);
                     cursor = node.handler.body.end;
                 }

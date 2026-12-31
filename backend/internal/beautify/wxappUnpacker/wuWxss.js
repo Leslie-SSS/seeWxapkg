@@ -1903,6 +1903,9 @@ function extractStaticStylesheetData(code) {
                         if (bodyCompletion === 'throw') return 'throw';
                         if (bodyCompletion === 'return') return 'return';
                         if (bodyCompletion === 'maybe') return 'maybe';
+                        if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+                            return bodyCompletion;
+                        }
                         return 'normal';
                     }
                     return 'throw';
@@ -1918,6 +1921,9 @@ function extractStaticStylesheetData(code) {
                         if (bodyCompletion === 'throw') return 'throw';
                         if (bodyCompletion === 'return') return 'return';
                         if (bodyCompletion === 'maybe') return 'maybe';
+                        if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+                            return bodyCompletion;
+                        }
                         return 'normal';
                     }
                 }
@@ -1925,6 +1931,9 @@ function extractStaticStylesheetData(code) {
             if (bodyCompletion === 'throw' || bodyCompletion === 'return') return 'maybe';
             if (bodyCompletion === 'maybe') return 'maybe';
             if (bodyCompletion === 'break') return 'normal';
+            if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+                return bodyCompletion;
+            }
             return 'normal';
         }
         if (stmt.type === 'WhileStatement' || stmt.type === 'ForStatement' || stmt.type === 'DoWhileStatement') {
@@ -1941,6 +1950,10 @@ function extractStaticStylesheetData(code) {
                 if (bodyCompletion === 'break') return 'normal';
                 if (bodyCompletion === 'maybe') return 'maybe';
                 if (condition.known && !condition.value) return 'normal';
+                if (condition.known && condition.value &&
+                    typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+                    return bodyCompletion;
+                }
                 return 'maybe';
             }
             if (bodyCompletion === 'break') return 'normal';
@@ -1949,6 +1962,9 @@ function extractStaticStylesheetData(code) {
                 if (bodyCompletion === 'throw') return 'throw';
                 if (bodyCompletion === 'return') return 'return';
                 if (bodyCompletion === 'maybe') return 'maybe';
+                if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+                    return bodyCompletion;
+                }
                 return 'maybe';
             }
             return 'normal';
@@ -3903,20 +3919,24 @@ function scanStaticStyleCalls(code, options = {}) {
             markerInvalidated,
         };
     };
-    const restoreScopeState = snapshot => {
+    const restoreScopeState = (snapshot, options = {}) => {
         markerInvalidated = snapshot.markerInvalidated;
-        const modifiedSurvivors = new Set();
-        for (const key of snapshot.modifiedIteratorPrototypeMembers || []) {
-            if (modifiedIteratorPrototypeMembers.has(key)) modifiedSurvivors.add(key);
+        if (!options.preserveIteratorPrototypeState) {
+            const modifiedSurvivors = new Set();
+            for (const key of snapshot.modifiedIteratorPrototypeMembers || []) {
+                if (modifiedIteratorPrototypeMembers.has(key)) modifiedSurvivors.add(key);
+            }
+            modifiedIteratorPrototypeMembers.clear();
+            for (const key of modifiedSurvivors) modifiedIteratorPrototypeMembers.add(key);
+            const survivingCallables = new Set();
+            for (const key of snapshot.knownCallableIteratorMembers || []) {
+                if (isIteratorPrototypeMemberKey(key) || knownCallableIteratorMembers.has(key)) {
+                    survivingCallables.add(key);
+                }
+            }
+            knownCallableIteratorMembers.clear();
+            for (const key of survivingCallables) knownCallableIteratorMembers.add(key);
         }
-        modifiedIteratorPrototypeMembers.clear();
-        for (const key of modifiedSurvivors) modifiedIteratorPrototypeMembers.add(key);
-        const survivingCallables = new Set();
-        for (const key of snapshot.knownCallableIteratorMembers || []) {
-            if (knownCallableIteratorMembers.has(key)) survivingCallables.add(key);
-        }
-        knownCallableIteratorMembers.clear();
-        for (const key of survivingCallables) knownCallableIteratorMembers.add(key);
         for (const item of snapshot.scopes) {
             for (const key of Object.keys(item.scope.vars)) {
                 if (!Object.prototype.hasOwnProperty.call(item.vars, key)) delete item.scope.vars[key];
@@ -5747,7 +5767,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!knownItems || knownItems.length > MAX_STATIC_LOOP_ITERATIONS) {
                     const itemState = snapshotScopeState(loopScope);
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
-                    restoreScopeState(itemState);
+                    restoreScopeState(itemState, {preserveIteratorPrototypeState: true});
                     invalidateSpeculativeWrites(node.body, loopScope);
                     const action = handleBody(bodyResult);
                     if (action === 'exit') return false;
