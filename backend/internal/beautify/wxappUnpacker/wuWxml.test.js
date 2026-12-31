@@ -1046,3 +1046,17 @@ test('round57: template fallback handles keyword properties, statement regexes, 
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round58: template fallback handles static string/computed/numeric methods and arrow-regex fields', () => {
+    const cases = [
+        '{ var s = `${(() => { async function f(){ class C { static [foo]()\n { var await = 8; return await / 2 + "a/"; } } return C; } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { static "m"()\n { var await = 8; return await / 2 + "a/"; } } return C; } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { static 1()\n { var await = 8; return await / 2 + "a/"; } } return C; } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { x = () => /a/\n m()\n { var await = 8; return await / 2 + "a/"; } } return C; } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { x = () => /a/\n m(a = await / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { x = typeof /a/\n m(a = await / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

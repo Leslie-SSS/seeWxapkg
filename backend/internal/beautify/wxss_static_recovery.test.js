@@ -4256,3 +4256,14 @@ test('round57: logical assignment short-circuit evaluation and scalar sanitizer 
     }
   }
 });
+
+test('round58: sanitizer temp declarations preserve directive prologues', () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  for (const source of [
+    '"use strict"; var x = 0; x ||= 1; function f(){ return this; } return typeof f();',
+    '"use strict"; var x = 0; var y = x ?? 5; function f(){ return this; } return typeof f();',
+  ]) {
+    const output = combineParseableScripts([source]);
+    assert.equal(new Function(output)(), 'undefined', source);
+  }
+});

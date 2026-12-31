@@ -601,7 +601,31 @@ function sanitizeModernScript(code) {
             const prefix = nullishTempNames.length > 0
                 ? 'var ' + nullishTempNames.join(', ') + ';\n'
                 : '';
-            const candidate = prefix + output + code.slice(cursor);
+            let insertionPoint = 0;
+            if (prefix) {
+                for (const directive of ast.program.directives || []) {
+                    if (directive && typeof directive.end === 'number') {
+                        insertionPoint = Math.max(insertionPoint, directive.end);
+                    }
+                }
+                if (insertionPoint === 0) {
+                    for (const node of ast.program.body) {
+                        if (!node || node.type !== 'ExpressionStatement') break;
+                        const isDirective = node.directive !== undefined ||
+                            (node.expression && (
+                                node.expression.type === 'StringLiteral' ||
+                                (node.expression.type === 'Literal' &&
+                                 typeof node.expression.value === 'string')
+                            ));
+                        if (!isDirective || typeof node.end !== 'number') break;
+                        insertionPoint = node.end;
+                    }
+                }
+            }
+            const candidate = insertionPoint > 0
+                ? output.slice(0, insertionPoint) + '\n' + prefix +
+                    output.slice(insertionPoint) + code.slice(cursor)
+                : prefix + output + code.slice(cursor);
             if (canParse(candidate)) return candidate;
         }
         // Last resort: preserve the legacy statement-dropping behavior.

@@ -1261,9 +1261,22 @@ function skipStringLike(code, start) {
                     if (slashCount % 2 === 1) continue;
                     let context = cursor - 1;
                     while (context >= lineStart && /\s/.test(code[context])) context -= 1;
-                    const previousContext = context >= lineStart ? code[context] : '';
-                    if (context < lineStart || '=(:,[!&|?{;'.includes(previousContext)) {
+                    if (context < lineStart) return true;
+                    const previousContext = code[context];
+                    if ('=(:,[!&|?{;+-*%~^<>'.includes(previousContext)) {
                         return true;
+                    }
+                    if (isIdentifierPartAt(code, context)) {
+                        let wordStart = context;
+                        while (wordStart > lineStart && isIdentifierPartAt(code, wordStart - 1)) {
+                            wordStart -= 1;
+                        }
+                        const previousWord = code.slice(wordStart, context + 1);
+                        if (['return', 'case', 'throw', 'typeof', 'void', 'delete', 'new',
+                            'in', 'of', 'instanceof', 'await', 'yield', 'else', 'do']
+                            .includes(previousWord)) {
+                            return true;
+                        }
                     }
                 }
                 return false;
@@ -1353,7 +1366,7 @@ function skipStringLike(code, start) {
                         const prefix = exprModifierPending;
                         exprModifierPending = null;
                         exprLastMethodPrefix = Boolean(followsParen &&
-                            (prefix.async || prefix.generator || prefix.accessor));
+                            (prefix.async || prefix.generator || prefix.accessor || prefix.static));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
                     } else if (followsParen && exprIsPlainMethodKeyStart(stringStart)) {
@@ -1574,7 +1587,7 @@ function skipStringLike(code, start) {
                         const prefix = exprModifierPending;
                         exprModifierPending = null;
                         exprLastMethodPrefix = Boolean(followsParen &&
-                            (prefix.async || prefix.generator || prefix.accessor));
+                            (prefix.async || prefix.generator || prefix.accessor || prefix.static));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
                     } else if (followsParen && exprIsPlainMethodKeyStart(numberStart)) {
@@ -1821,7 +1834,7 @@ function skipStringLike(code, start) {
                         const computed = exprComputedMethodStack.pop();
                         const prefix = computed.prefix;
                         exprLastMethodPrefix = Boolean(followsParen &&
-                            (prefix.async || prefix.generator || prefix.accessor));
+                            (prefix.async || prefix.generator || prefix.accessor || prefix.static));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
                         methodHandled = true;
