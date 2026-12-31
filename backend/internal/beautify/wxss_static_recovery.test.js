@@ -4529,3 +4529,64 @@ test('round65: throwing iterator factories, unknown arrayLike arity, and spread 
   const spread = combineParseableScripts(['var base={a:1,b:2}; var o={...base,b:3}; return o;']);
   assert.deepEqual(new Function(spread)(), {a: 1, b: 3});
 });
+
+test('round66: generator and parameter iterator outcomes follow runtime semantics', async () => {
+  const cases = [
+    [
+      'var x = {}; x[Symbol.iterator] = function*(){ yield 1; var y = undefined.foo; }; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function*(){}; for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function*(){ return { next: function(){ return {done:true}; } }; }; for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function(a = undefined.foo){ return { next: function(){ return {done:false,value:1}; } }; }; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function({y}){ return { next: function(){ return {done:true}; } }; }; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function(){ return { next: function(){ var z = undefined.foo; return {done:true}; } }; }; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function(){ var undefined = {foo:1}; var y = undefined.foo; return { next: function(){ return {done:true}; } }; }; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round66-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

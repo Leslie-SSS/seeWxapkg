@@ -3671,7 +3671,8 @@ function scanStaticStyleCalls(code, options = {}) {
         'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
     ]);
     const normalizeIteratorKind = kind =>
-        kind === 'arrayLike' || kind === 'incompatible' || kind === 'empty' ? kind : 'custom';
+        kind === 'arrayLike' || kind === 'incompatible' || kind === 'empty' || kind === 'yieldThenThrow'
+            ? kind : 'custom';
     const isIteratorPrototypeMemberKey = key =>
         Boolean(key && key.endsWith('.prototype') &&
             ITERABLE_PROTOTYPE_OWNERS.has(key.slice(0, -'.prototype'.length)));
@@ -3909,76 +3910,107 @@ function scanStaticStyleCalls(code, options = {}) {
         return Boolean(owner && INCOMPATIBLE_ITERATOR_PROTOTYPE_OWNERS.has(owner) &&
             !modifiedIteratorPrototypeMembers.has(owner + '.prototype'));
     };
-    const isDefinitelyNullishExpression = expression => Boolean(expression && (
+    const functionShadowsUndefined = fn => {
+        if (!fn) return false;
+        for (const param of fn.params || []) {
+            if (collectPatternNames(param).includes('undefined')) return true;
+        }
+        const visit = node => {
+            if (!node || typeof node !== 'object') return false;
+            if (Array.isArray(node)) return node.some(visit);
+            if (node.type === 'FunctionDeclaration') {
+                return Boolean(node.id && node.id.name === 'undefined');
+            }
+            if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return false;
+            if (node.type === 'VariableDeclarator' && node.id &&
+                collectPatternNames(node.id).includes('undefined')) return true;
+            if (node.type === 'CatchClause' && node.param &&
+                collectPatternNames(node.param).includes('undefined')) return true;
+            for (const key of Object.keys(node)) {
+                if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+                if (visit(node[key])) return true;
+            }
+            return false;
+        };
+        return visit(fn.body);
+    };
+    const functionContext = (fn, inherited) => ({
+        undefinedShadowed: Boolean((inherited && inherited.undefinedShadowed) ||
+            functionShadowsUndefined(fn)),
+    });
+    const isDefinitelyNullishExpression = (expression, context = {}) => Boolean(expression && (
         (expression.type === 'Literal' && (expression.value === null || expression.value === undefined)) ||
-        (expression.type === 'Identifier' && expression.name === 'undefined') ||
+        (expression.type === 'Identifier' && expression.name === 'undefined' && !context.undefinedShadowed) ||
         (expression.type === 'UnaryExpression' && expression.operator === 'void')
     ));
-    const expressionCertainlyThrows = expression => {
+    const expressionCertainlyThrows = (expression, context = {}) => {
         if (!expression || typeof expression !== 'object') return false;
-        if (Array.isArray(expression)) return expression.some(expressionCertainlyThrows);
+        if (Array.isArray(expression)) return expression.some(item => expressionCertainlyThrows(item, context));
         switch (expression.type) {
             case 'MemberExpression':
-                return isDefinitelyNullishExpression(expression.object) ||
-                    expressionCertainlyThrows(expression.object) ||
-                    (expression.computed && expressionCertainlyThrows(expression.property));
+                return isDefinitelyNullishExpression(expression.object, context) ||
+                    expressionCertainlyThrows(expression.object, context) ||
+                    (expression.computed && expressionCertainlyThrows(expression.property, context));
             case 'CallExpression':
             case 'NewExpression':
-                return expressionCertainlyThrows(expression.callee) ||
-                    (expression.arguments || []).some(expressionCertainlyThrows);
+                return expressionCertainlyThrows(expression.callee, context) ||
+                    (expression.arguments || []).some(argument => expressionCertainlyThrows(argument, context));
             case 'ObjectExpression':
                 return (expression.properties || []).some(property => {
                     if (!property) return false;
                     if (['SpreadElement', 'SpreadProperty', 'ExperimentalSpreadProperty'].includes(property.type)) {
-                        return expressionCertainlyThrows(property.argument || property.value);
+                        return expressionCertainlyThrows(property.argument || property.value, context);
                     }
-                    return (property.computed && expressionCertainlyThrows(property.key)) ||
-                        expressionCertainlyThrows(property.value);
+                    return (property.computed && expressionCertainlyThrows(property.key, context)) ||
+                        expressionCertainlyThrows(property.value, context);
                 });
             case 'ArrayExpression':
-                return (expression.elements || []).some(expressionCertainlyThrows);
+                return (expression.elements || []).some(element => expressionCertainlyThrows(element, context));
             case 'TemplateLiteral':
-                return (expression.expressions || []).some(expressionCertainlyThrows);
+                return (expression.expressions || []).some(item => expressionCertainlyThrows(item, context));
             case 'UnaryExpression':
             case 'UpdateExpression':
             case 'SpreadElement':
-                return expressionCertainlyThrows(expression.argument);
+            case 'YieldExpression':
+                return expressionCertainlyThrows(expression.argument, context);
             case 'BinaryExpression':
-                return expressionCertainlyThrows(expression.left) ||
-                    expressionCertainlyThrows(expression.right);
+                return expressionCertainlyThrows(expression.left, context) ||
+                    expressionCertainlyThrows(expression.right, context);
             case 'AssignmentExpression':
-                return expressionCertainlyThrows(expression.left) ||
-                    expressionCertainlyThrows(expression.right);
+                return expressionCertainlyThrows(expression.left, context) ||
+                    expressionCertainlyThrows(expression.right, context);
             case 'LogicalExpression':
-                return expressionCertainlyThrows(expression.left);
+                return expressionCertainlyThrows(expression.left, context);
             case 'ConditionalExpression':
-                return expressionCertainlyThrows(expression.test);
+                return expressionCertainlyThrows(expression.test, context);
             case 'SequenceExpression':
-                return (expression.expressions || []).some(expressionCertainlyThrows);
+                return (expression.expressions || []).some(item => expressionCertainlyThrows(item, context));
             default:
                 return false;
         }
     };
-    const functionDefinitelyThrowsBeforeReturn = fn => {
-        if (!fn || !fn.body) return false;
-        if (fn.body.type !== 'BlockStatement') return expressionCertainlyThrows(fn.body);
-        for (const statement of fn.body.body || []) {
-            if (!statement) continue;
-            if (statement.type === 'ThrowStatement') return true;
-            if (statement.type === 'VariableDeclaration') {
-                if ((statement.declarations || []).some(declaration =>
-                    declaration && expressionCertainlyThrows(declaration.init))) return true;
+    const expressionContainsYield = node => {
+        if (!node || typeof node !== 'object') return false;
+        if (Array.isArray(node)) return node.some(expressionContainsYield);
+        if (node.type === 'YieldExpression') return true;
+        if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
+            node.type === 'ArrowFunctionExpression') return false;
+        for (const key of Object.keys(node)) {
+            if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+            if (expressionContainsYield(node[key])) return true;
+        }
+        return false;
+    };
+    const functionParametersCertainlyThrow = (fn, context) => {
+        for (const param of fn.params || []) {
+            if (!param) continue;
+            if (param.type === 'AssignmentPattern') {
+                if (expressionCertainlyThrows(param.right, context)) return true;
+                if (param.left && (param.left.type === 'ObjectPattern' || param.left.type === 'ArrayPattern') &&
+                    isDefinitelyNullishExpression(param.right, context)) return true;
                 continue;
             }
-            if (statement.type === 'ExpressionStatement') {
-                if (expressionCertainlyThrows(statement.expression)) return true;
-                continue;
-            }
-            if (statement.type === 'ReturnStatement') {
-                return expressionCertainlyThrows(statement.argument);
-            }
-            if (statement.type === 'EmptyStatement') continue;
-            return false;
+            if (param.type === 'ObjectPattern' || param.type === 'ArrayPattern') return true;
         }
         return false;
     };
@@ -4015,58 +4047,119 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return null;
     };
-    const functionAlwaysReturnsDoneTrue = fn => {
-        if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration', 'ObjectMethod']
-            .includes(fn.type) || fn.async || fn.generator) return false;
-        const doneTrueObject = expression => {
-            if (!expression || expression.type !== 'ObjectExpression') return false;
-            const doneProperty = iteratorObjectProperty(expression, 'done');
-            return Boolean(doneProperty && (doneProperty.type === 'ObjectProperty' || doneProperty.type === 'Property') &&
-                doneProperty.value && doneProperty.value.type === 'Literal' &&
-                doneProperty.value.value === true);
-        };
-        if (!fn.body) return false;
-        if (fn.body.type !== 'BlockStatement') return doneTrueObject(fn.body);
-        let foundReturn = false;
-        for (const statement of fn.body.body || []) {
-            if (!statement || statement.type === 'EmptyStatement' ||
-                statement.type === 'VariableDeclaration') continue;
-            if (statement.type !== 'ReturnStatement' || foundReturn ||
-                !doneTrueObject(statement.argument)) return false;
-            foundReturn = true;
-        }
-        return foundReturn;
+    const iteratorDoneTrueObject = expression => {
+        if (!expression || expression.type !== 'ObjectExpression') return false;
+        const doneProperty = iteratorObjectProperty(expression, 'done');
+        return Boolean(doneProperty && (doneProperty.type === 'ObjectProperty' || doneProperty.type === 'Property') &&
+            doneProperty.value && doneProperty.value.type === 'Literal' &&
+            doneProperty.value.value === true);
     };
-    const functionCertainlyEmptyIterator = fn => {
-        if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration']
-            .includes(fn.type) || !fn.body || fn.async || fn.generator) return false;
-        const returned = [];
+    const collectFunctionReturns = (fn, context) => {
+        if (!fn || !fn.body) return {throws: false, returns: [], unknown: true};
         if (fn.body.type !== 'BlockStatement') {
-            returned.push(fn.body);
-        } else {
-            for (const statement of fn.body.body || []) {
-                if (!statement || statement.type === 'EmptyStatement' ||
-                    statement.type === 'VariableDeclaration') continue;
-                if (statement.type !== 'ReturnStatement' || !statement.argument) return false;
-                returned.push(statement.argument);
+            if (expressionCertainlyThrows(fn.body, context)) {
+                return {throws: true, returns: [], unknown: false};
             }
+            return {throws: false, returns: [fn.body], unknown: false};
         }
-        if (returned.length === 0) return false;
-        return returned.every(expression => {
+        const returns = [];
+        for (const statement of fn.body.body || []) {
+            if (!statement || statement.type === 'EmptyStatement') continue;
+            if (statement.type === 'ThrowStatement') return {throws: true, returns: [], unknown: false};
+            if (statement.type === 'VariableDeclaration') {
+                if ((statement.declarations || []).some(declaration =>
+                    declaration && expressionCertainlyThrows(declaration.init, context))) {
+                    return {throws: true, returns: [], unknown: false};
+                }
+                continue;
+            }
+            if (statement.type === 'ExpressionStatement') {
+                if (expressionCertainlyThrows(statement.expression, context)) {
+                    return {throws: true, returns: [], unknown: false};
+                }
+                return {throws: false, returns: [], unknown: true};
+            }
+            if (statement.type === 'ReturnStatement') {
+                if (expressionCertainlyThrows(statement.argument, context)) {
+                    return {throws: true, returns: [], unknown: false};
+                }
+                returns.push(statement.argument || null);
+                return {throws: false, returns, unknown: false};
+            }
+            return {throws: false, returns: [], unknown: true};
+        }
+        return {throws: false, returns, unknown: false};
+    };
+    const nextFunctionBehavior = (fn, inheritedContext) => {
+        if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration', 'ObjectMethod']
+            .includes(fn.type) || fn.async || fn.generator) return 'other';
+        const context = functionContext(fn, inheritedContext);
+        if (functionParametersCertainlyThrow(fn, context)) return 'throws';
+        const analysis = collectFunctionReturns(fn, context);
+        if (analysis.throws) return 'throws';
+        if (analysis.unknown || analysis.returns.length !== 1) return 'other';
+        return iteratorDoneTrueObject(analysis.returns[0]) ? 'doneTrue' : 'other';
+    };
+    const classifyGeneratorFunction = (fn, context) => {
+        if (!fn.body) return 'custom';
+        if (fn.body.type !== 'BlockStatement') {
+            if (expressionCertainlyThrows(fn.body, context)) return 'incompatible';
+            return expressionContainsYield(fn.body) ? 'custom' : 'empty';
+        }
+        let yielded = false;
+        for (const statement of fn.body.body || []) {
+            if (!statement || statement.type === 'EmptyStatement') continue;
+            if (statement.type === 'ThrowStatement') return yielded ? 'yieldThenThrow' : 'incompatible';
+            if (statement.type === 'VariableDeclaration') {
+                if ((statement.declarations || []).some(declaration =>
+                    declaration && expressionCertainlyThrows(declaration.init, context))) {
+                    return yielded ? 'yieldThenThrow' : 'incompatible';
+                }
+                continue;
+            }
+            if (statement.type === 'ExpressionStatement') {
+                if (expressionContainsYield(statement.expression)) yielded = true;
+                if (expressionCertainlyThrows(statement.expression, context)) {
+                    return yielded ? 'yieldThenThrow' : 'incompatible';
+                }
+                continue;
+            }
+            if (statement.type === 'ReturnStatement') {
+                if (expressionCertainlyThrows(statement.argument, context)) {
+                    return yielded ? 'yieldThenThrow' : 'incompatible';
+                }
+                return yielded ? 'custom' : 'empty';
+            }
+            return 'custom';
+        }
+        return yielded ? 'custom' : 'empty';
+    };
+    const classifyIteratorFunction = (fn, inheritedContext) => {
+        if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration']
+            .includes(fn.type) || !fn.body) return 'custom';
+        if (fn.async && !fn.generator) return 'incompatible';
+        const context = functionContext(fn, inheritedContext);
+        if (functionParametersCertainlyThrow(fn, context)) return 'incompatible';
+        if (fn.generator) return classifyGeneratorFunction(fn, context);
+        const analysis = collectFunctionReturns(fn, context);
+        if (analysis.throws) return 'incompatible';
+        if (analysis.unknown || analysis.returns.length === 0) return 'custom';
+        for (const expression of analysis.returns) {
             const nextProperty = iteratorObjectProperty(expression, 'next');
-            if (!nextProperty) return false;
+            if (!nextProperty) return 'custom';
             const nextValue = nextProperty.type === 'ObjectProperty' || nextProperty.type === 'Property'
                 ? nextProperty.value : nextProperty;
-            return functionAlwaysReturnsDoneTrue(nextValue);
-        });
+            const behavior = nextFunctionBehavior(nextValue, context);
+            if (behavior === 'throws') return 'incompatible';
+            if (behavior !== 'doneTrue') return 'custom';
+        }
+        return 'empty';
     };
     const iteratorSourceKind = (expression, scope, targetName, existingKind) => {
         if (!expression) return 'custom';
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
             expression.type === 'FunctionDeclaration') {
-            if (expression.async && !expression.generator) return 'incompatible';
-            if (functionDefinitelyThrowsBeforeReturn(expression)) return 'incompatible';
-            return functionCertainlyEmptyIterator(expression) ? 'empty' : 'custom';
+            return classifyIteratorFunction(expression, {});
         }
         if (expression.type === 'MemberExpression') {
             if (iteratorMemberObjectName(expression) === targetName) return existingKind || 'custom';
@@ -6388,6 +6481,7 @@ function scanStaticStyleCalls(code, options = {}) {
             let knownItems = null;
             let augmentedIteratorKind = null;
             let augmentedIteratorFunction = null;
+            let augmentedIteratorThrowsAfterBody = false;
             if (node.type === 'ForOfStatement' && node.right) {
                 const right = node.right;
                 if (right.type === 'NewExpression' && right.callee && right.callee.type === 'Identifier' &&
@@ -6472,6 +6566,13 @@ function scanStaticStyleCalls(code, options = {}) {
                     knownItems = [];
                     definitelyEmpty = true;
                     definitelyNonEmpty = false;
+                } else if (augmentedIteratorKind === 'yieldThenThrow') {
+                    definitelyThrows = false;
+                    maybeThrows = false;
+                    knownItems = null;
+                    definitelyEmpty = false;
+                    definitelyNonEmpty = true;
+                    augmentedIteratorThrowsAfterBody = true;
                 } else if (augmentedIteratorKind === 'arrayLike') {
                     definitelyThrows = false;
                     maybeThrows = false;
@@ -6551,6 +6652,10 @@ function scanStaticStyleCalls(code, options = {}) {
                     const action = handleBody(bodyResult);
                     if (action === 'exit') return false;
                     if (action === 'propagate') return bodyResult;
+                    if (augmentedIteratorThrowsAfterBody) {
+                        markThrowUpward();
+                        return 'throw';
+                    }
                     return false;
                 }
                 const bindLoopValue = value => {
