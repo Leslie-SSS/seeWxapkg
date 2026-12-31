@@ -1147,7 +1147,14 @@ function skipStringLike(code, start) {
                     }
                     const forOfOperator = word === 'of' && !wasProperty && exprParenTop &&
                         exprParenTop.control && exprParenTop.keyword === 'for' && !exprParenTop.hasSemicolon;
-                    const currentFunctionContext = exprCurrentFunctionContext();
+                    const currentFunctionContext = exprParenTop &&
+                        (exprParenTop.params || exprParenTop.methodPrefix ||
+                         exprParenTop.methodAsync || exprParenTop.methodGenerator)
+                        ? (exprParenTop.functionContext || {
+                            async: Boolean(exprParenTop.methodPrefix && exprParenTop.methodAsync),
+                            generator: Boolean(exprParenTop.methodPrefix && exprParenTop.methodGenerator),
+                        })
+                        : exprCurrentFunctionContext();
                     const contextualKeyword = !wasProperty && (
                         (word === 'await' && currentFunctionContext.async) ||
                         (word === 'yield' && currentFunctionContext.generator)
@@ -1226,7 +1233,10 @@ function skipStringLike(code, start) {
                             openedBraceKind = pendingScope && pendingScope.expressionBlock
                                 ? 'functionExpression' : 'block';
                         } else {
-                            openedBraceKind = exprExpectValue && !exprBlockExpectedHere ? 'object' : 'block';
+                            const statementBraceStart = exprStatementPosition ||
+                                (exprLineBreakBeforeToken && exprPreviousCanEndStatement);
+                            openedBraceKind = exprExpectValue && !exprBlockExpectedHere && !statementBraceStart
+                                ? 'object' : 'block';
                         }
                     }
                     exprBraceStack.push(openedBraceKind);

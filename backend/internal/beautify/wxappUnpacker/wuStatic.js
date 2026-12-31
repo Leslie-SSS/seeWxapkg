@@ -179,6 +179,19 @@ function sanitizeModernScript(code) {
                 const callee = sanitizeFunctionBody(node.callee);
                 return code.slice(node.start, node.callee.start) + callee + code.slice(node.callee.end, node.end);
             }
+            if (node.type === 'AwaitExpression') {
+                const argument = node.argument
+                    ? (sanitizeExpression(node.argument) || modernPlaceholder)
+                    : modernPlaceholder;
+                return wrapExpression('await ' + wrapExpression(argument));
+            }
+            if (node.type === 'YieldExpression') {
+                const argument = node.argument
+                    ? wrapExpression(sanitizeExpression(node.argument) || modernPlaceholder)
+                    : '';
+                return wrapExpression('yield' + (node.delegate ? '*' : '') +
+                    (argument ? ' ' + argument : ''));
+            }
             if (node.type === 'OptionalMemberExpression' || node.type === 'OptionalCallExpression' ||
                 node.type === 'ChainExpression' || node.type === 'ImportExpression') {
                 return modernPlaceholder;
@@ -211,7 +224,8 @@ function sanitizeModernScript(code) {
                 }
                 if ((node.operator === '||=' || node.operator === '&&=' || node.operator === '??=') &&
                     node.left && node.left.type === 'MemberExpression' &&
-                    !isSymbolIteratorMember(node.left)) {
+                    (!isSymbolIteratorMember(node.left) ||
+                     !(node.left.object && node.left.object.type === 'Identifier'))) {
                     const objectTemp = allocateNullishTemp();
                     const keyTemp = allocateNullishTemp();
                     const valueTemp = allocateNullishTemp();

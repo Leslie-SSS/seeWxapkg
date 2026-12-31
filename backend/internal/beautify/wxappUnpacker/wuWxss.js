@@ -1150,21 +1150,24 @@ function extractStaticStylesheetData(code) {
 
     function processExpression(expression, shadowed) {
         if (expression.type === 'AssignmentExpression') processAssignment(expression, shadowed);
-        else if (expression.type === 'UpdateExpression' && expression.argument &&
-            expression.argument.type === 'Identifier') {
-            const name = expression.argument.name;
-            if (!(shadowed.has(name) && trackedKind(name) === 'none') && trackedKind(name) === 'none') {
-                try {
-                    const previous = staticEvaluate(expression.argument, localValueEnv());
-                    if (typeof previous === 'number') {
-                        setLocalValue(name, previous + (expression.operator === '++' ? 1 : -1));
-                    } else {
+        else if (expression.type === 'UpdateExpression') {
+            const iteratorPrototypeKey = extractIteratorPrototypeMemberKey(expression.argument);
+            if (iteratorPrototypeKey) extractModifiedIteratorPrototypes.add(iteratorPrototypeKey);
+            if (expression.argument && expression.argument.type === 'Identifier') {
+                const name = expression.argument.name;
+                if (!(shadowed.has(name) && trackedKind(name) === 'none') && trackedKind(name) === 'none') {
+                    try {
+                        const previous = staticEvaluate(expression.argument, localValueEnv());
+                        if (typeof previous === 'number') {
+                            setLocalValue(name, previous + (expression.operator === '++' ? 1 : -1));
+                        } else {
+                            setUnknownLocal(name);
+                        }
+                    } catch (error) {
                         setUnknownLocal(name);
                     }
-                } catch (error) {
-                    setUnknownLocal(name);
+                    markLocalShadow(name);
                 }
-                markLocalShadow(name);
             }
         } else if (expression.type === 'SequenceExpression') {
             for (const item of expression.expressions) processExpression(item, shadowed);
@@ -2000,47 +2003,60 @@ function extractStaticStylesheetData(code) {
             completion === 'break' || completion === 'continue';
     }
 
-    function ignoredStatementMayExitWithoutThrow(stmt, depth = 0, overrides = null, getEnv = null) {
+    function ignoredStatementMayExitWithoutThrow(
+        stmt, depth = 0, overrides = null, getEnv = null, ignoreUnlabeledBreak = false
+    ) {
         if (!stmt || typeof stmt !== 'object' || depth > 12) return false;
         const completion = ignoredStatementCompletion(stmt, depth, overrides, getEnv);
-        if (completion === 'return' || completion === 'break' || completion === 'continue') return true;
+        if (completion === 'return' || completion === 'continue') return true;
+        if (completion === 'break') return !ignoreUnlabeledBreak;
         if (typeof completion === 'string' &&
             (completion.startsWith('break:') || completion.startsWith('continue:'))) return true;
         if (completion === 'throw' || completion === 'normal') return false;
         if (stmt.type === 'BlockStatement') {
             return (stmt.body || []).some(child =>
-                ignoredStatementMayExitWithoutThrow(child, depth + 1, overrides, getEnv));
+                ignoredStatementMayExitWithoutThrow(
+                    child, depth + 1, overrides, getEnv, ignoreUnlabeledBreak));
         }
         if (stmt.type === 'IfStatement') {
             const condition = evaluateKnownCondition(stmt.test, (getEnv || localValueEnv)());
             if (condition.known) {
                 return ignoredStatementMayExitWithoutThrow(
-                    condition.value ? stmt.consequent : stmt.alternate, depth + 1, overrides, getEnv);
+                    condition.value ? stmt.consequent : stmt.alternate,
+                    depth + 1, overrides, getEnv, ignoreUnlabeledBreak);
             }
-            return ignoredStatementMayExitWithoutThrow(stmt.consequent, depth + 1, overrides, getEnv) ||
+            return ignoredStatementMayExitWithoutThrow(
+                    stmt.consequent, depth + 1, overrides, getEnv, ignoreUnlabeledBreak) ||
                 (stmt.alternate
-                    ? ignoredStatementMayExitWithoutThrow(stmt.alternate, depth + 1, overrides, getEnv)
+                    ? ignoredStatementMayExitWithoutThrow(
+                        stmt.alternate, depth + 1, overrides, getEnv, ignoreUnlabeledBreak)
                     : false);
         }
         if (stmt.type === 'LabeledStatement') {
-            return ignoredStatementMayExitWithoutThrow(stmt.body, depth + 1, overrides, getEnv);
+            return ignoredStatementMayExitWithoutThrow(
+                stmt.body, depth + 1, overrides, getEnv, ignoreUnlabeledBreak);
         }
         if (stmt.type === 'ForStatement' || stmt.type === 'ForInStatement' ||
             stmt.type === 'ForOfStatement' || stmt.type === 'WhileStatement' ||
             stmt.type === 'DoWhileStatement') {
-            return ignoredStatementMayExitWithoutThrow(stmt.body, depth + 1, overrides, getEnv);
+            return ignoredStatementMayExitWithoutThrow(
+                stmt.body, depth + 1, overrides, getEnv, ignoreUnlabeledBreak);
         }
         if (stmt.type === 'TryStatement') {
             return Boolean(
-                (stmt.block && ignoredStatementMayExitWithoutThrow(stmt.block, depth + 1, overrides, getEnv)) ||
-                (stmt.handler && ignoredStatementMayExitWithoutThrow(stmt.handler.body, depth + 1, overrides, getEnv)) ||
-                (stmt.finalizer && ignoredStatementMayExitWithoutThrow(stmt.finalizer, depth + 1, overrides, getEnv))
+                (stmt.block && ignoredStatementMayExitWithoutThrow(
+                    stmt.block, depth + 1, overrides, getEnv, ignoreUnlabeledBreak)) ||
+                (stmt.handler && ignoredStatementMayExitWithoutThrow(
+                    stmt.handler.body, depth + 1, overrides, getEnv, ignoreUnlabeledBreak)) ||
+                (stmt.finalizer && ignoredStatementMayExitWithoutThrow(
+                    stmt.finalizer, depth + 1, overrides, getEnv, ignoreUnlabeledBreak))
             );
         }
         if (stmt.type === 'SwitchStatement') {
             return (stmt.cases || []).some(switchCase =>
                 (switchCase.consequent || []).some(child =>
-                    ignoredStatementMayExitWithoutThrow(child, depth + 1, overrides, getEnv)));
+                    ignoredStatementMayExitWithoutThrow(
+                        child, depth + 1, overrides, getEnv, true)));
         }
         return false;
     }
@@ -2088,7 +2104,12 @@ function extractStaticStylesheetData(code) {
                 const finalizerCompletion = ignoredStatementsCompletion(
                     stmt.finalizer.body, depth, overrides, getEnv);
                 if (finalizerCompletion === 'throw') return true;
-                if (finalizerCompletion !== 'normal') return false;
+                if (finalizerCompletion === 'maybe') {
+                    if ((stmt.finalizer.body || []).some(child =>
+                        ignoredStatementMayExitWithoutThrow(child, depth, overrides, getEnv))) return false;
+                } else if (finalizerCompletion !== 'normal') {
+                    return false;
+                }
             }
             const blockThrows = stmt.block &&
                 ignoredStatementsDefinitelyThrow(stmt.block.body, depth, overrides, getEnv);
@@ -2519,24 +2540,28 @@ function extractStaticStylesheetData(code) {
                     () => walkExpression(expression.right),
                 ]);
             }
-            if (expression.type === 'UpdateExpression' && expression.argument &&
-                expression.argument.type === 'Identifier') {
-                const name = expression.argument.name;
-                let changed = false;
-                try {
-                    const previous = staticEvaluate(expression.argument, helperEnv());
-                    if (typeof previous === 'number') {
-                        const delta = expression.operator === '++' ? 1 : -1;
-                        helperLocalValues.set(name, previous + delta);
-                        changed = true;
+            if (expression.type === 'UpdateExpression') {
+                const iteratorPrototypeKey = extractIteratorPrototypeMemberKey(expression.argument);
+                if (iteratorPrototypeKey) extractModifiedIteratorPrototypes.add(iteratorPrototypeKey);
+                if (expression.argument && expression.argument.type === 'Identifier') {
+                    const name = expression.argument.name;
+                    let changed = false;
+                    try {
+                        const previous = staticEvaluate(expression.argument, helperEnv());
+                        if (typeof previous === 'number') {
+                            const delta = expression.operator === '++' ? 1 : -1;
+                            helperLocalValues.set(name, previous + delta);
+                            changed = true;
+                        }
+                    } catch (error) {
+                        // Unknown update result.
                     }
-                } catch (error) {
-                    // Unknown update result.
+                    if (!changed) helperLocalValues.set(name, UNKNOWN_HELPER);
+                    helperFunctionOverrides.set(name, null);
+                    if (GLOBAL_OBJECT_NAMES.has(name)) updateGlobalAliasBinding(name, false, 'assign');
+                    return null;
                 }
-                if (!changed) helperLocalValues.set(name, UNKNOWN_HELPER);
-                helperFunctionOverrides.set(name, null);
-                if (GLOBAL_OBJECT_NAMES.has(name)) updateGlobalAliasBinding(name, false, 'assign');
-                return null;
+                if (iteratorPrototypeKey) return null;
             }
             for (const key of Object.keys(expression)) {
                 if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
@@ -3069,8 +3094,12 @@ function extractStaticStylesheetData(code) {
                     }
                 }
                 if (statement.finalizer) {
+                    const finalizerStart = pendingAbruptStates.length;
                     const finalizerControl = walkStatement(statement.finalizer);
-                    if (finalizerControl) return finalizerControl;
+                    if (finalizerControl) {
+                        pendingAbruptStates.splice(pendingStart, finalizerStart - pendingStart);
+                        return finalizerControl;
+                    }
                 }
                 if (normalCompletion) return null;
                 return combineControlOutcomes(abruptOutcomes);
@@ -3610,6 +3639,7 @@ function scanStaticStyleCalls(code, options = {}) {
         Boolean(key && key.endsWith('.prototype') &&
             ITERABLE_PROTOTYPE_OWNERS.has(key.slice(0, -'.prototype'.length)));
     const knownCallableIteratorMembers = new Set();
+    const maybeCallableIteratorPrototypeMembers = new Set();
     const modifiedIteratorPrototypeMembers = new Set();
     const iteratorMemberObjectName = node => {
         if (!node || node.type !== 'MemberExpression' || !node.computed) return null;
@@ -3973,6 +4003,7 @@ function scanStaticStyleCalls(code, options = {}) {
         return {
             scopes: snapshot,
             knownCallableIteratorMembers: new Set(knownCallableIteratorMembers),
+            maybeCallableIteratorPrototypeMembers: new Set(maybeCallableIteratorPrototypeMembers),
             modifiedIteratorPrototypeMembers: new Set(modifiedIteratorPrototypeMembers),
             mutationCheckpoint: mutationLog.length,
             markerInvalidated,
@@ -3988,13 +4019,23 @@ function scanStaticStyleCalls(code, options = {}) {
             modifiedIteratorPrototypeMembers.clear();
             for (const key of modifiedSurvivors) modifiedIteratorPrototypeMembers.add(key);
             const survivingCallables = new Set();
+            const survivingMaybe = new Set();
             for (const key of snapshot.knownCallableIteratorMembers || []) {
-                if (isIteratorPrototypeMemberKey(key) || knownCallableIteratorMembers.has(key)) {
+                if (knownCallableIteratorMembers.has(key)) {
                     survivingCallables.add(key);
+                } else if (isIteratorPrototypeMemberKey(key) &&
+                    snapshot.modifiedIteratorPrototypeMembers &&
+                    snapshot.modifiedIteratorPrototypeMembers.has(key)) {
+                    survivingMaybe.add(key);
                 }
+            }
+            for (const key of snapshot.maybeCallableIteratorPrototypeMembers || []) {
+                if (isIteratorPrototypeMemberKey(key)) survivingMaybe.add(key);
             }
             knownCallableIteratorMembers.clear();
             for (const key of survivingCallables) knownCallableIteratorMembers.add(key);
+            maybeCallableIteratorPrototypeMembers.clear();
+            for (const key of survivingMaybe) maybeCallableIteratorPrototypeMembers.add(key);
         }
         for (const item of snapshot.scopes) {
             for (const key of Object.keys(item.scope.vars)) {
@@ -5091,16 +5132,28 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             return false;
         }
-        if (node.type === 'UpdateExpression' && node.argument && node.argument.type === 'Identifier') {
-            const name = node.argument.name;
-            const target = assignmentTargetScope(scope, name);
-            if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
-            const previous = tryEvaluate(node.argument, scope);
-            target.vars[name] = previous.known && typeof previous.value === 'number'
-                ? previous.value + (node.operator === '++' ? 1 : -1)
-                : UNKNOWN;
-            target.functions.delete(name);
-            clearIteratorAugmented(scope, name);
+        if (node.type === 'UpdateExpression') {
+            const iteratorTargetName = iteratorMemberObjectName(node.argument);
+            if (iteratorTargetName) clearIteratorAugmented(scope, iteratorTargetName);
+            const iteratorTargetKey = iteratorMemberObjectKey(node.argument);
+            if (iteratorTargetKey) {
+                if (isIteratorPrototypeMemberKey(iteratorTargetKey)) {
+                    modifiedIteratorPrototypeMembers.add(iteratorTargetKey);
+                }
+                knownCallableIteratorMembers.delete(iteratorTargetKey);
+                maybeCallableIteratorPrototypeMembers.delete(iteratorTargetKey);
+            }
+            if (node.argument && node.argument.type === 'Identifier') {
+                const name = node.argument.name;
+                const target = assignmentTargetScope(scope, name);
+                if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
+                const previous = tryEvaluate(node.argument, scope);
+                target.vars[name] = previous.known && typeof previous.value === 'number'
+                    ? previous.value + (node.operator === '++' ? 1 : -1)
+                    : UNKNOWN;
+                target.functions.delete(name);
+                clearIteratorAugmented(scope, name);
+            }
             return false;
         }
         if (node.type === 'AssignmentExpression') {
@@ -5141,6 +5194,7 @@ function scanStaticStyleCalls(code, options = {}) {
                             if (isIteratorPrototypeMemberKey(iteratorTargetKey)) {
                                 modifiedIteratorPrototypeMembers.add(iteratorTargetKey);
                             }
+                            maybeCallableIteratorPrototypeMembers.delete(iteratorTargetKey);
                             if (callable) knownCallableIteratorMembers.add(iteratorTargetKey);
                             else knownCallableIteratorMembers.delete(iteratorTargetKey);
                         }
@@ -5153,6 +5207,7 @@ function scanStaticStyleCalls(code, options = {}) {
                             modifiedIteratorPrototypeMembers.add(iteratorTargetKey);
                         }
                         knownCallableIteratorMembers.delete(iteratorTargetKey);
+                        maybeCallableIteratorPrototypeMembers.delete(iteratorTargetKey);
                     }
                 }
             }
@@ -5695,6 +5750,7 @@ function scanStaticStyleCalls(code, options = {}) {
             let definitelyEmpty = false;
             let definitelyNonEmpty = false;
             let definitelyThrows = false;
+            let maybeThrows = false;
             let knownItems = null;
             let augmentedIteratorKind = null;
             let augmentedIteratorFunction = null;
@@ -5743,7 +5799,9 @@ function scanStaticStyleCalls(code, options = {}) {
                         definitelyThrows = true;
                     } else if (Array.isArray(value) || typeof value === 'string') {
                         const prototypeKey = Array.isArray(value) ? 'Array.prototype' : 'String.prototype';
-                        if (modifiedIteratorPrototypeMembers.has(prototypeKey)) {
+                        if (maybeCallableIteratorPrototypeMembers.has(prototypeKey)) {
+                            maybeThrows = true;
+                        } else if (modifiedIteratorPrototypeMembers.has(prototypeKey)) {
                             if (!knownCallableIteratorMembers.has(prototypeKey)) definitelyThrows = true;
                         } else if (Array.isArray(value)) {
                             knownItems = value;
@@ -5810,6 +5868,10 @@ function scanStaticStyleCalls(code, options = {}) {
             if (definitelyThrows) {
                 markThrowUpward();
                 return 'throw';
+            }
+            if (maybeThrows) {
+                markThrowUpward();
+                return false;
             }
             if (definitelyEmpty) return false;
             if (node.left) {
@@ -5924,6 +5986,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         modifiedIteratorPrototypeMembers.add(iteratorTargetKey);
                     }
                     knownCallableIteratorMembers.delete(iteratorTargetKey);
+                    maybeCallableIteratorPrototypeMembers.delete(iteratorTargetKey);
                 }
                 return false;
             }

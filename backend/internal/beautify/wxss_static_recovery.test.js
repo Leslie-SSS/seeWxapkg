@@ -3782,3 +3782,84 @@ test('round51: logical member assignment side effects, return-vs-throw, compound
     }
   }
 });
+
+test('round52: await barriers, iterator updates, prototype uncertainty, and pending abrupt states', async () => {
+  const {combineParseableScripts, parseScript} = require('./wxappUnpacker/wuStatic.js');
+  const awaitOutput = combineParseableScripts([
+    'async function f(){ var z = window?.x; var y = await Promise.resolve(1); return await y; }',
+  ]);
+  assert.doesNotThrow(() => parseScript(awaitOutput), awaitOutput);
+  assert.match(awaitOutput, /var y = \(await/);
+  assert.match(awaitOutput, /return \(await/);
+
+  const symbolOutput = combineParseableScripts([
+    'var i=0; var arr=[{}]; (arr[i++])[Symbol.iterator] ||= function(){}; var n=i;',
+  ]);
+  assert.equal(new Function(symbolOutput + ' return n;')(), 1);
+
+  const base = [
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+  ];
+  const extract = lines => Object.keys(_internals.extractStaticStylesheetData(lines.join('\n'))).sort();
+  const evilCall = '(function(_C){ _C["./evil.wxss"] = [".",[1],"evil{}"]; })(window.__COMMON_STYLESHEETS__);';
+  const G = ['./common.wxss', './evil.wxss', './page.wxss'];
+  for (const snippet of [
+    'function g(x){ switch(x){case 1: break;} throw 2; } try { g(); window = {}; } catch(e) {}',
+    'try { for (;;) { try { if (window.flag) { window = {}; break; } } finally { throw 1; } } } catch (e) {}',
+    'function g(){ try { throw 1; } finally { if (window.flag) throw 2; } } try { g(); window = {}; } catch(e) {}',
+  ]) {
+    assert.deepEqual(extract([...base, snippet, evilCall]), G, snippet);
+  }
+
+  const cases = [
+    [
+      'async function f(){ var z = window?.x; return await 1; setCssToHead([".",[1],"dead{}"]); } f(); setCssToHead([".",[1],"real{}"]);',
+      /^\.real\{\}$/,
+      /dead|sibling/,
+    ],
+    [
+      'var i=0; var arr=[]; (arr[i++])[Symbol.iterator] ||= function(){}; setCssToHead([".",[1],"n"+i+"{}"]);',
+      /^\.n1\{\}$/,
+      /n2|sibling/,
+    ],
+    [
+      'try { Array.prototype[Symbol.iterator]++; for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+      /body|sibling/,
+    ],
+    [
+      'setCssToHead([".",[1],"before{}"]); Array.prototype[Symbol.iterator]=function(){}; if (window.flag) { Array.prototype[Symbol.iterator]=1; } try { for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.before\{\}\.caught\{\}\.after\{\}$/,
+      /body|sibling/,
+    ],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round52-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

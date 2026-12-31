@@ -968,3 +968,16 @@ test('round51: template fallback allows yield line break before declaration', ()
     const code = '{ var t = `${function* g(){ yield\nfunction f(){} /{/.test(x); }}`; }\nvar rest=1;';
     assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
 });
+
+test('round52: template fallback handles statement blocks and nested function parameter defaults', () => {
+    const cases = [
+        '{ var s = `${(()=>{ {a()} /{/.test(z); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ lbl: {a()} /{/.test(z); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ switch(x){default: {a()} /{/.test(z);} })()}`; }\nvar rest=1;',
+        '{ var s = `${(async function(){ function inner(a = await / 2){ var t = "a/"; return a; } })()}`; }\nvar rest=1;',
+        '{ var s = `${(function*(){ function inner(a = yield / 2){ var t = "a/"; return a; } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});
