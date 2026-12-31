@@ -675,6 +675,17 @@ test('stripLeadingBraceStatement handles regex after control blocks and nested t
         '{ if /*c*/ (x) /}/.test(z); }\nvar rest=1;',
         '{ // if\n (x) / "/" / y; var s="}"; }\nvar rest=1;',
         '{ 𐊧++ / "/" / y; var s="}"; }\nvar rest=1;',
+        '{ var yield = 8; x = yield / 2; if (a) { y = 1 / 3; } }\nvar rest=1;',
+        '{ var await = 8; x = await / 2; if (a) { y = 1 / 3; } }\nvar rest=1;',
+        '{ var of = 8; x = of / 2; if (a) { y = 1 / 3; } }\nvar rest=1;',
+        '{ x. /*c*/ if(a) / 2; if (z) { y = 1 / 3; } }\nvar rest=1;',
+        '{ x. /*c*/ return / 2; if (z) { y = 1 / 3; } }\nvar rest=1;',
+        '{ async function f(){ for await (const x of y) /}/.test(x); } }\nvar rest=1;',
+        '{ while (a) { break\n/}/.test(x); } }\nvar rest=1;',
+        '{ x = {} / 2; if (a) { y = 1 / 3; } }\nvar rest=1;',
+        '{ var s = `${/}/.test("`")}`; var t = "}"; }\nvar rest=1;',
+        '{ var s = `${/`/.test(x)}` + `z`; var t = "}"; }\nvar rest=1;',
+        '{ "./a.js": function(){ {x()} /}/.test(z); } }\nvar rest=1;',
     ];
     for (const code of cases) {
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);

@@ -2140,6 +2140,76 @@ test('round32: shadowed var self-reference initialization does not touch outer t
   assert.deepEqual(Object.keys(shadowAlias), ['./page.wxss']);
 });
 
+test('round33: shadow parameters, nested var declarations, sequence aliases, and cached throws', () => {
+  const parameterAlias = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    '(function(_C){ var _C = _C || {}; _C["./extra.wxss"] = [".", [1], "extra{}"]; })(_C);',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(parameterAlias).sort(), ['./extra.wxss', './page.wxss']);
+
+  const nestedVar = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    '{ var shared = _C; }',
+    '(function(){ var shared = shared || {}; shared["./extra.wxss"] = [".", [1], "extra{}"]; })();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(nestedVar), ['./page.wxss']);
+
+  const sequenceAlias = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var alias;',
+    '(alias = _C, alias = {"./decoy.wxss": [".", [1], "decoy{}"]});',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(sequenceAlias), ['./page.wxss']);
+
+  const commaAlias = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var alias;',
+    'alias = (0, _C);',
+    'alias["./extra.wxss"] = [".", [1], "extra{}"];',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(commaAlias).sort(), ['./extra.wxss', './page.wxss']);
+});
+
+test('round33: unreachable catch, cached throw, and non-terminating loops avoid dead or duplicate styles', async () => {
+  const cases = [
+    ['function f(){ try { try { var x = 1; } catch(e) { throw 2; } } catch(e) { __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "outercatch{}"]); } __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "after{}"]); } f();', /after/, /outercatch/],
+    ['function boom(){ throw 1; } try { boom(); } catch(e) { __wxAppCode__["pages/a/index.wxss"] = setCssToHead([".", [1], "first{}"]); } try { boom(); } catch(e) { __wxAppCode__["pages/b/index.wxss"] = setCssToHead([".", [1], "second{}"]); }', /first[\s\S]*second/, /sibling/],
+    ['function f(){ while(true){} __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ while(true){ continue; } __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ do { if(window.flag){ return; } } while(true); __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ var c = 1; while(c){ if(window.flag){ return; } else { continue; } } __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ while(true){ __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "body{}"]); if(window.flag) break; } __wxAppCode__["pages/c/index.wxss"] = setCssToHead([".", [1], "after{}"]); } f();', /body.*after/, /body\{\}.*body\{\}/],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round33-loop-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
 test('idle I/O callbacks run immediately through CntEvent.check', () => {
   const event = new wu.CntEvent();
   const calls = [];
