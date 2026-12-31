@@ -754,3 +754,29 @@ test('stripLeadingBraceStatement handles modern arrows, async/generator scopes, 
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
     }
 });
+
+test('round37: leading brace stripping preserves trailing unary statements and fallback scopes', () => {
+    const parserCases = [
+        ['{a:1}\n+ {}', '+ {}'],
+        ['{a:1}\n/re/ + {}', '/re/ + {}'],
+        ['{a:1}\n+ { valueOf(){ setCssToHead(x) } }', '+ { valueOf(){ setCssToHead(x) } }'],
+        ['{ var s = `a${(()=>{ for (const x of /}/.source) {} return 1 })() + `}` }b`; }\nvar rest=1;', 'var rest=1;'],
+    ];
+    for (const [input, expected] of parserCases) {
+        assert.equal(stripLeadingBraceStatement(input), expected, input);
+    }
+    const fallbackCases = [
+        '{ var f = yield => { return 1; }; function* g(){ if (x) yield /}/.test(y); } }\nvar rest=1;',
+        '{ var o = {a:1, await:2}; async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ { let await = 1; } async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ var o = { m(await){ return await / "a/b" / 2; } }; }\nvar rest=1;',
+        '{ var s = `a${(()=>{ for (const x of /}/.source) {} return 1 })() + `}` }b`; }\nvar rest=1;',
+        '{ var await = 1; async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ var yield = 1; function* g(){ yield /}/.test(x); } }\nvar rest=1;',
+        '{ async function f(a = obj.await){ await /}/.test(x); } }\nvar rest=1;',
+        '{ try {} catch(await) {} async function f(){ await /}/.test(x); } }\nvar rest=1;',
+    ];
+    for (const code of fallbackCases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

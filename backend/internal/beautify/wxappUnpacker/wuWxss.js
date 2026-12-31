@@ -556,15 +556,34 @@ function extractStaticStylesheetData(code) {
         return null;
     }
 
+    function isUnshadowedGlobalObjectName(name) {
+        if (name !== 'window' && name !== 'globalThis' && name !== 'self' && name !== 'global') return false;
+        if (topLevelBoundNames.has(name)) return false;
+        if (rootLocalValues.has(name)) return false;
+        for (let index = localScopes.length - 1; index >= 0; index -= 1) {
+            const scope = localScopes[index];
+            if (scope.shadows && scope.shadows.has(name)) return false;
+            if (scope.aliases && scope.aliases.has(name)) return false;
+            if (scope.params && scope.params.has(name)) return false;
+            if (scope.values && scope.values.has(name)) return false;
+        }
+        return true;
+    }
+
     function resolveSharedArgumentValue(node) {
         if (!node) return null;
-        let value = null;
+        let value;
+        let known = false;
         try {
             value = staticEvaluate(node, localValueEnv());
+            known = value !== undefined;
         } catch (error) {
-            value = null;
+            known = false;
         }
-        if (value && typeof value === 'object' && trackedNameForObject(value)) return value;
+        if (known) {
+            if (value && typeof value === 'object' && trackedNameForObject(value)) return value;
+            return null;
+        }
         if (node.type === 'ConditionalExpression') {
             const consequent = resolveSharedArgumentValue(node.consequent);
             const alternate = resolveSharedArgumentValue(node.alternate);
@@ -574,8 +593,7 @@ function extractStaticStylesheetData(code) {
         if (node.type === 'MemberExpression') {
             const object = node.object;
             const globalBase = object && object.type === 'Identifier' &&
-                (object.name === 'window' || object.name === 'globalThis' ||
-                 object.name === 'self' || object.name === 'global');
+                isUnshadowedGlobalObjectName(object.name);
             const property = node.property;
             const key = property && !node.computed && property.type === 'Identifier'
                 ? property.name
@@ -839,6 +857,11 @@ function extractStaticStylesheetData(code) {
             if (shadowed.has(name)) return;
             const kind = trackedKind(name);
             if (kind === 'base' && currentFunctionParameterIsShared(name)) {
+                const resolvedShared = resolveSharedArgumentValue(assignment.right);
+                if (resolvedShared) {
+                    markAlias(name, resolvedShared, 'assign');
+                    return;
+                }
                 const rhsAliases = aliasIdentifiers(assignment.right);
                 const rhsAliasesShared = rhsAliases.some(alias =>
                     alias !== name && isTracked(alias) && hasOwn(env, alias));
@@ -1929,21 +1952,26 @@ function scanStaticStyleCalls(code, options = {}) {
             }
         }
     };
-    let lastRecordedCallKey = null;
-    const recordCallData = (data, cssFile) => {
+    const callSiteIds = new WeakMap();
+    let nextCallSiteId = 1;
+    const callSiteId = node => {
+        if (!node || typeof node !== 'object') return 0;
+        if (!callSiteIds.has(node)) callSiteIds.set(node, nextCallSiteId++);
+        return callSiteIds.get(node);
+    };
+    const recordedCallSiteKeys = new Set();
+    const recordCallData = (data, cssFile, callNode = null) => {
         if (speculativeCallDepth > 0) return;
         if (hasStylePayload(data)) found = true;
         let callKey = null;
         try {
-            callKey = cssFile + '\u0000' + stableSerialize(data);
+            callKey = callSiteId(callNode) + '\u0000' + cssFile + '\u0000' + stableSerialize(data);
         } catch (error) {
             callKey = null;
         }
         if (callKey !== null) {
-            if (lastRecordedCallKey !== null && lastRecordedCallKey === callKey) return;
-            lastRecordedCallKey = callKey;
-        } else {
-            lastRecordedCallKey = null;
+            if (recordedCallSiteKeys.has(callKey)) return;
+            recordedCallSiteKeys.add(callKey);
         }
         if (onCall) {
             try {
@@ -1960,7 +1988,7 @@ function scanStaticStyleCalls(code, options = {}) {
             if (warnDynamic) console.warn('Skipping dynamic setCssToHead call:', 'Unknown dynamic stylesheet payload');
             return;
         }
-        recordCallData(result.value, cssFile);
+        recordCallData(result.value, cssFile, node);
     };
     const scanFunction = (record, argEntries, cssFile) => {
         if (!record || !record.fn || !record.fn.body) return;
@@ -2028,11 +2056,11 @@ function scanStaticStyleCalls(code, options = {}) {
         ) {
             if (callee.property.name === 'call' && args.length > 1) {
                 const result = tryEvaluate(args[1], scope);
-                if (result.known) recordCallData(result.value, cssFile);
+                if (result.known) recordCallData(result.value, cssFile, node);
             } else if (callee.property.name === 'apply' && args.length > 1) {
                 const applied = tryEvaluate(args[1], scope);
                 if (applied.known && Array.isArray(applied.value) && applied.value.length > 0) {
-                    recordCallData(applied.value[0], cssFile);
+                    recordCallData(applied.value[0], cssFile, node);
                 }
             }
             for (const arg of args) scan(arg, scope, varScope, cssFile);
@@ -2922,6 +2950,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
             let definitelyEmpty = false;
             let definitelyNonEmpty = false;
+            let definitelyThrows = false;
             let knownItems = null;
             if (node.right) {
                 const iterable = tryEvaluate(node.right, scope);
@@ -2942,7 +2971,7 @@ function scanStaticStyleCalls(code, options = {}) {
                             definitelyNonEmpty = knownItems.length > 0;
                         }
                     } else if (value === null || value === undefined) {
-                        definitelyEmpty = true;
+                        definitelyThrows = true;
                     } else if (Array.isArray(value)) {
                         knownItems = value;
                         definitelyEmpty = value.length === 0;
@@ -2951,12 +2980,14 @@ function scanStaticStyleCalls(code, options = {}) {
                         knownItems = Array.from(value);
                         definitelyEmpty = knownItems.length === 0;
                         definitelyNonEmpty = knownItems.length > 0;
-                    } else if (typeof value !== 'object') {
-                        definitelyEmpty = true;
+                    } else if (typeof value !== 'object' && typeof value !== 'function') {
+                        definitelyThrows = true;
+                    } else if (typeof value === 'function') {
+                        definitelyThrows = true;
                     } else {
-                        // Non-iterable plain objects throw before the body executes.
+                        // Plain objects are not iterable and throw before the body executes.
                         const iterableTag = Object.prototype.toString.call(value);
-                        definitelyEmpty = iterableTag === '[object Object]';
+                        if (iterableTag === '[object Object]') definitelyThrows = true;
                     }
                 }
             }
@@ -2995,6 +3026,10 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
             }
             if (node.right) scan(node.right, scope, varScope, cssFile);
+            if (definitelyThrows) {
+                markThrowUpward();
+                return 'throw';
+            }
             if (definitelyEmpty) return false;
             if (definitelyNonEmpty) {
                 if (!knownItems || knownItems.length > MAX_STATIC_LOOP_ITERATIONS) {
