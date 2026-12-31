@@ -3,6 +3,7 @@ const {getZ, isUnresolvedValue} = require("./wuRestoreZ.js");
 const {wxsBeautify} = require("./wuJs.js");
 const path = require("path");
 const esprima = require('esprima');
+const babelParser = require('@babel/parser');
 const escodegen = require('escodegen');
 const {combineParseableScripts, parseScript, propertyName, staticEvaluate} = require('./wuStatic.js');
 const {packageJoin, relativeContained, resolveContained} = require('./wuPaths.js');
@@ -995,10 +996,56 @@ function isIdentifierPartAt(code, index) {
     return /\p{ID_Continue}/u.test(ch);
 }
 
+const LEADING_BRACE_PARSE_OPTIONS = [
+    {sourceType: 'script', allowReturnOutsideFunction: true},
+    {sourceType: 'script', allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true},
+    {sourceType: 'script', allowReturnOutsideFunction: true, allowSuperOutsideMethod: true},
+];
+
+function parseLeadingBraceScript(text) {
+    for (const options of LEADING_BRACE_PARSE_OPTIONS) {
+        try {
+            return babelParser.parse(text, options);
+        } catch (error) {
+            // Try the next compatibility option set.
+        }
+    }
+    return null;
+}
+
+function stripLeadingBraceStatementWithParser(code, start) {
+    const prefix = 'var __seewx__=';
+    const prefixedAst = parseLeadingBraceScript(code.slice(0, start) + prefix + code.slice(start));
+    if (prefixedAst) {
+        const first = prefixedAst.program.body[0];
+        const declaration = first && first.type === 'VariableDeclaration' && first.declarations.length === 1
+            ? first.declarations[0] : null;
+        if (declaration && declaration.id && declaration.id.name === '__seewx__' && declaration.init) {
+            let end = declaration.init.end - prefix.length;
+            if (end > start && code[end - 1] === '}') {
+                while (end < code.length && (code[end] === ';' || /\s/.test(code[end]))) end++;
+                return code.slice(end);
+            }
+        }
+    }
+    const plainAst = parseLeadingBraceScript(code);
+    if (plainAst) {
+        const first = plainAst.program.body[0];
+        if (first && first.type === 'BlockStatement' && typeof first.end === 'number') {
+            let end = first.end;
+            while (end < code.length && (code[end] === ';' || /\s/.test(code[end]))) end++;
+            return code.slice(end);
+        }
+    }
+    return null;
+}
+
 function stripLeadingBraceStatement(code) {
     let i = 0;
     while (i < code.length && /\s/.test(code[i])) i++;
     if (code[i] !== '{') return code;
+    const parsed = stripLeadingBraceStatementWithParser(code, i);
+    if (parsed !== null) return parsed;
     let depth = 0;
     let expectValue = true;
     let expectProperty = false;
@@ -1014,12 +1061,14 @@ function stripLeadingBraceStatement(code) {
     let pendingParamDeclarations = null;
     let lastIdentifier = '';
     let lastIdentifierWasProperty = false;
+    let lastBareArrowParam = false;
     const declaredScopes = [new Set()];
     const parenStack = [];
     const braceStack = [];
     const resetIdentifier = () => {
         lastIdentifier = '';
         lastIdentifierWasProperty = false;
+        lastBareArrowParam = false;
     };
     const markDeclared = name => {
         if (declaredScopes.length > 0) declaredScopes[declaredScopes.length - 1].add(name);
@@ -1121,6 +1170,7 @@ function stripLeadingBraceStatement(code) {
             }
             const afterWord = skipSpaceForward(end);
             const isBareArrowParam = !wasProperty && code[afterWord] === '=' && code[afterWord + 1] === '>';
+            lastBareArrowParam = isBareArrowParam;
             if (parenStack.length > 0) {
                 parenStack[parenStack.length - 1].candidates.push(word);
             }
@@ -1189,7 +1239,16 @@ function stripLeadingBraceStatement(code) {
             expectValue = true;
             blockExpected = true;
             objectLiteralAllowed = true;
-            if (!isBareArrowParam && pendingParamDeclarations) {
+            if (lastBareArrowParam && lastIdentifier) {
+                const bodyStart = skipSpaceForward(i);
+                if (code[bodyStart] === '{') {
+                    pendingParamDeclarations = [lastIdentifier];
+                    expectFunctionBody = true;
+                } else {
+                    markDeclared(lastIdentifier);
+                    pendingParamDeclarations = null;
+                }
+            } else if (pendingParamDeclarations) {
                 const bodyStart = skipSpaceForward(i);
                 if (code[bodyStart] === '{') {
                     expectFunctionBody = true;

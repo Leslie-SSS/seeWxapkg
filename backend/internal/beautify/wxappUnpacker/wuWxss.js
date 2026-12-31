@@ -572,11 +572,15 @@ function extractStaticStylesheetData(code) {
             return null;
         }
         if (node.type === 'MemberExpression') {
+            const object = node.object;
+            const globalBase = object && object.type === 'Identifier' &&
+                (object.name === 'window' || object.name === 'globalThis' ||
+                 object.name === 'self' || object.name === 'global');
             const property = node.property;
             const key = property && !node.computed && property.type === 'Identifier'
                 ? property.name
                 : property && property.type === 'Literal' ? String(property.value) : null;
-            if (key && hasOwn(env, key) && isTracked(key) &&
+            if (globalBase && key && hasOwn(env, key) && isTracked(key) &&
                 env[key] && typeof env[key] === 'object' && trackedNameForObject(env[key])) {
                 return env[key];
             }
@@ -1052,6 +1056,7 @@ function extractStaticStylesheetData(code) {
         const parameterAliases = new Set();
         const parameterShadows = new Set();
         const savedEnvBindings = new Map();
+        const sharedParamValues = new Map();
 
         const params = Array.isArray(fn.params) ? fn.params : [];
         for (let index = 0; index < params.length; index += 1) {
@@ -1063,10 +1068,27 @@ function extractStaticStylesheetData(code) {
                 const effectiveArgument = argument || (param.type === 'AssignmentPattern' ? param.right : null);
                 try {
                     const argumentValue = resolveSharedArgumentValue(effectiveArgument);
-                    if (argumentValue) paramSharedAliases.add(target.name);
+                    if (argumentValue) {
+                        paramSharedAliases.add(target.name);
+                        sharedParamValues.set(target.name, argumentValue);
+                    }
                 } catch (error) {
                     // Dynamic arguments cannot be proven to alias the shared table.
                 }
+            }
+            if (target && target.type === 'Identifier' && sharedParamValues.has(target.name)) {
+                const name = target.name;
+                if (!savedEnvBindings.has(name)) {
+                    savedEnvBindings.set(name, {
+                        had: hasOwn(env, name),
+                        value: env[name],
+                    });
+                }
+                env[name] = sharedParamValues.get(name);
+                if (isInvalidatedTableValue(env[name])) invalidatedTableNames.add(name);
+                if (!tracked.has(name)) parameterAliases.add(name);
+                if (localFunctions.has(name)) localFunctions.set(name, null);
+                continue;
             }
             if (target && target.type === 'Identifier') {
                 const name = target.name;
@@ -1163,11 +1185,11 @@ function extractStaticStylesheetData(code) {
                 if (processStatement(child, innerShadowed)) break;
             }
         } finally {
+            restoreScopeEnv(localScopes[localScopes.length - 1]);
             for (const [name, binding] of savedEnvBindings) {
                 if (binding.had) env[name] = binding.value;
                 else delete env[name];
             }
-            restoreScopeEnv(localScopes[localScopes.length - 1]);
             localFunctionScopes.pop();
             localScopes.pop();
             activeExtractFunctions.delete(fn);
@@ -1907,7 +1929,7 @@ function scanStaticStyleCalls(code, options = {}) {
             }
         }
     };
-    const recordedCallKeys = new Set();
+    let lastRecordedCallKey = null;
     const recordCallData = (data, cssFile) => {
         if (speculativeCallDepth > 0) return;
         if (hasStylePayload(data)) found = true;
@@ -1918,8 +1940,10 @@ function scanStaticStyleCalls(code, options = {}) {
             callKey = null;
         }
         if (callKey !== null) {
-            if (recordedCallKeys.has(callKey)) return;
-            recordedCallKeys.add(callKey);
+            if (lastRecordedCallKey !== null && lastRecordedCallKey === callKey) return;
+            lastRecordedCallKey = callKey;
+        } else {
+            lastRecordedCallKey = null;
         }
         if (onCall) {
             try {
@@ -2174,20 +2198,54 @@ function scanStaticStyleCalls(code, options = {}) {
         return false;
     }
 
-    function nodeHasPossibleSideEffects(node) {
+    function forInOfIsDeterministic(node, scope) {
+        if (!scope || !node.right) return false;
+        let evaluated;
+        try {
+            evaluated = tryEvaluate(node.right, scope);
+        } catch (error) {
+            return false;
+        }
+        if (!evaluated || !evaluated.known) return false;
+        const value = evaluated.value;
+        if (value === null || value === undefined) return true;
+        if (node.type === 'ForInStatement') {
+            if (typeof value === 'string' || typeof value === 'object') {
+                try {
+                    return Object.keys(value).length <= MAX_STATIC_LOOP_ITERATIONS;
+                } catch (error) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (typeof value !== 'object' && typeof value !== 'string') return true;
+        if (Array.isArray(value) || typeof value === 'string') {
+            return value.length <= MAX_STATIC_LOOP_ITERATIONS;
+        }
+        return Object.prototype.toString.call(value) === '[object Object]';
+    }
+
+    function nodeHasPossibleSideEffects(node, scope = null) {
         if (!node || typeof node !== 'object') return false;
-        if (Array.isArray(node)) return node.some(nodeHasPossibleSideEffects);
+        if (Array.isArray(node)) return node.some(item => nodeHasPossibleSideEffects(item, scope));
         if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
             node.type === 'ArrowFunctionExpression') return false;
         if (node.type === 'CallExpression' || node.type === 'NewExpression' ||
             node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' ||
             node.type === 'AwaitExpression' || node.type === 'YieldExpression' ||
-            node.type === 'TaggedTemplateExpression' ||
-            node.type === 'ForInStatement' || node.type === 'ForOfStatement') return true;
+            node.type === 'TaggedTemplateExpression') return true;
+        if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+            if (!forInOfIsDeterministic(node, scope)) return true;
+            if (nodeHasPossibleSideEffects(node.right, scope)) return true;
+            if (node.left && node.left.type !== 'VariableDeclaration' &&
+                node.left.type !== 'Identifier' && nodeHasPossibleSideEffects(node.left, scope)) return true;
+            return nodeHasPossibleSideEffects(node.body, scope);
+        }
         if (node.type === 'UnaryExpression' && node.operator === 'delete') return true;
         for (const key of Object.keys(node)) {
             if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
-            if (nodeHasPossibleSideEffects(node[key])) return true;
+            if (nodeHasPossibleSideEffects(node[key], scope)) return true;
         }
         return false;
     }
@@ -2607,6 +2665,7 @@ function scanStaticStyleCalls(code, options = {}) {
             const blockOutcomes = resultOutcomes(blockResult);
             const canThrow = certainThrow || blockOutcomes.includes('throw') || tryContext.mayThrow;
             let handlerResult = false;
+            const handlerContext = {hasHandler: false, mayThrow: false};
             if (node.handler && canThrow) {
                 const catchScope = createScope(scope);
                 const param = node.handler.param;
@@ -2615,18 +2674,28 @@ function scanStaticStyleCalls(code, options = {}) {
                         catchScope.vars[name] = UNKNOWN;
                     }
                 }
-                if (certainThrow || blockTerminal) {
-                    handlerResult = scan(node.handler.body, catchScope, varScope, cssFile);
-                } else {
-                    const catchState = snapshotScopeState(scope);
-                    handlerResult = scan(node.handler.body, catchScope, varScope, cssFile);
-                    restoreScopeState(catchState);
+                tryThrowStack.push(handlerContext);
+                try {
+                    if (certainThrow || blockTerminal) {
+                        handlerResult = scan(node.handler.body, catchScope, varScope, cssFile);
+                    } else {
+                        const catchState = snapshotScopeState(scope);
+                        handlerResult = scan(node.handler.body, catchScope, varScope, cssFile);
+                        restoreScopeState(catchState);
+                    }
+                } finally {
+                    tryThrowStack.pop();
                 }
             }
             const finalResult = node.finalizer
                 ? scan(node.finalizer, scope, varScope, cssFile)
                 : false;
             if (finalResult) return finalResult;
+            const handlerThrows = Boolean(node.handler && canThrow) && (
+                handlerResult === 'throw' ||
+                resultOutcomes(handlerResult).includes('throw') ||
+                handlerContext.mayThrow);
+            if (handlerThrows) markThrowUpward();
             if (!node.handler && tryContext.mayThrow) markThrowUpward();
             if (certainThrow) {
                 return node.handler ? handlerResult : 'throw';
@@ -2697,7 +2766,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!nextCondition.known) return false;
                 if (scopeSnapshot(scope) === beforeState) {
                     if (mayBreak) return false;
-                    return nodeHasPossibleSideEffects(node.body) ? false : true;
+                    return nodeHasPossibleSideEffects(node.body, scope) ? false : true;
                 }
                 iterations += 1;
             }
@@ -2741,7 +2810,7 @@ function scanStaticStyleCalls(code, options = {}) {
             if (!condition.known) return false;
             if (scopeSnapshot(scope) === beforeInitialState) {
                 if (initialBreak) return false;
-                return nodeHasPossibleSideEffects(node.body) ? false : true;
+                return nodeHasPossibleSideEffects(node.body, scope) ? false : true;
             }
             let iterations = 1;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
@@ -2760,7 +2829,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!nextCondition.known) return false;
                 if (scopeSnapshot(scope) === beforeState) {
                     if (mayBreak) return false;
-                    return nodeHasPossibleSideEffects(node.body) ? false : true;
+                    return nodeHasPossibleSideEffects(node.body, scope) ? false : true;
                 }
                 iterations += 1;
             }
@@ -2842,8 +2911,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (nextCondition.known && scopeSnapshot(loopScope) === beforeState) {
                     if (mayBreak) return false;
-                    return nodeHasPossibleSideEffects(node.body) ||
-                        (node.update && nodeHasPossibleSideEffects(node.update)) ? false : true;
+                    return nodeHasPossibleSideEffects(node.body, loopScope) ||
+                        (node.update && nodeHasPossibleSideEffects(node.update, loopScope)) ? false : true;
                 }
             }
             invalidateSpeculativeWrites(node.body, loopScope);
@@ -2959,6 +3028,30 @@ function scanStaticStyleCalls(code, options = {}) {
                         const target = assignmentTargetScope(scope, node.left.name);
                         target.vars[node.left.name] = value;
                         target.functions.delete(node.left.name);
+                    } else if (node.left.type === 'MemberExpression' && node.left.object &&
+                        node.left.object.type === 'Identifier') {
+                        let container = null;
+                        try {
+                            const currentEnv = scopeEnv(scope);
+                            container = currentEnv[node.left.object.name];
+                            if (container && typeof container === 'object') {
+                                const key = propertyName(node.left, currentEnv);
+                                if (Array.isArray(container)) {
+                                    if (/^(?:0|[1-9]\d*)$/.test(key)) {
+                                        recordContainerMutation(container, Number(key), value);
+                                    }
+                                } else {
+                                    recordContainerMutation(container, key, value);
+                                }
+                            }
+                        } catch (error) {
+                            // Dynamic member loop targets cannot update static state safely.
+                        }
+                        if (!container || typeof container !== 'object') {
+                            const target = assignmentTargetScope(scope, node.left.object.name);
+                            target.vars[node.left.object.name] = UNKNOWN;
+                            target.functions.delete(node.left.object.name);
+                        }
                     }
                 };
                 for (const item of knownItems) {

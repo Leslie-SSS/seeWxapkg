@@ -730,3 +730,27 @@ test('stripLeadingBraceStatement skips regex literals containing braces', () => 
     const extracted = extractWxmlRegistries(stripped, {});
     assert.deepEqual(Object.keys(extracted.registries.e_), ['a']);
 });
+
+test('stripLeadingBraceStatement handles modern arrows, async/generator scopes, methods, and template regex', () => {
+    const cases = [
+        '{ var f = () => 1; }\nvar rest=1;',
+        '{ { let await = 1; } async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ async function f(){ var o = {a:1, await:2}; await /}/.test(x); } }\nvar rest=1;',
+        '{ async function f(a = obj.await){ await /}/.test(x); } }\nvar rest=1;',
+        '{ try {} catch(await) {} async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ var a = [1, await]; async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ var await = 1; async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ var yield = 1; function* g(){ yield /}/.test(x); } }\nvar rest=1;',
+        '{ o.function(await); async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ var o = { function: 1 }; foo(await); async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ function f(await) /*c*/ { return await / "a/b" / 2; } async function g(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ var o = { m(await){ return await / "a/b" / 2; } }; }\nvar rest=1;',
+        '{ class C { m(await){ return await / "a/b" / 2; } } }\nvar rest=1;',
+        '{ var s = `${ (function(){ if (x) /}/.test(y); })() + `}` }`; }\nvar rest=1;',
+        '{ var s = `${ (function(){ for (const x of /}/.source) {} return 1; })() + `}` }`; }\nvar rest=1;',
+        '{"p_a/comm.wxs": function(){ var f = () => 1; }};\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
+    }
+});
