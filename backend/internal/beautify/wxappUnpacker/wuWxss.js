@@ -4065,9 +4065,9 @@ function scanStaticStyleCalls(code, options = {}) {
         if (pattern.type === 'AssignmentPattern') {
             let info = initInfo;
             if (info && info.valueKnown && info.value === undefined) {
+                const fallback = constantLocalInfo(pattern.right, context);
                 scanGeneratorExpression(pattern.right, context, state);
                 if (state.throws) return;
-                const fallback = constantLocalInfo(pattern.right, context);
                 info = fallback || null;
             }
             processPattern(pattern.left, info, context, state);
@@ -4112,9 +4112,10 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 let key = null;
                 if (property.computed) {
+                    const keyInfo = constantLocalInfo(property.key, context);
                     scanGeneratorExpression(property.key, context, state);
                     if (state.throws) return;
-                    key = normalizeConstantPropertyKey(constantLocalInfo(property.key, context));
+                    key = normalizeConstantPropertyKey(keyInfo);
                 } else if (property.key) {
                     if (property.key.type === 'Identifier') key = property.key.name;
                     else if (property.key.type === 'Literal') key = String(property.key.value);
@@ -4284,16 +4285,23 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (typeof key !== 'string' && typeof key !== 'number' && typeof key !== 'symbol') {
                     return null;
                 }
-                if (typeof objectValue === 'string' && key === 'length') {
-                    return makeConstantInfo(true, objectValue.length, Boolean(objectValue.length),
-                        objectValue.length === undefined);
+                if (typeof objectValue === 'string') {
+                    if (key === 'length') {
+                        return makeConstantInfo(true, objectValue.length, Boolean(objectValue.length),
+                            objectValue.length === undefined);
+                    }
+                    const boxed = Object(objectValue);
+                    if (!Object.prototype.hasOwnProperty.call(boxed, key)) {
+                        return infoFromConstantValue(undefined);
+                    }
+                    const value = boxed[key];
+                    return makeConstantInfo(true, value, Boolean(value),
+                        value === null || value === undefined);
                 }
                 if (Array.isArray(objectValue) || typeof objectValue === 'object' ||
                     typeof objectValue === 'function') {
                     const hasOwn = Object.prototype.hasOwnProperty.call(objectValue, key);
-                    if (!hasOwn && (Array.isArray(objectValue) || typeof objectValue === 'object')) {
-                        return null;
-                    }
+                    if (!hasOwn) return infoFromConstantValue(undefined);
                     const value = objectValue[key];
                     return makeConstantInfo(true, value, Boolean(value),
                         value === null || value === undefined);
@@ -4374,8 +4382,7 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         if (expression.type === 'AssignmentExpression' && expression.operator === '=' &&
             expression.left && expression.left.type === 'Identifier') {
-            return context.localValues && context.localValues.has(expression.left.name)
-                ? context.localValues.get(expression.left.name) : null;
+            return constantLocalInfo(expression.right, context);
         }
         return null;
     };
@@ -4420,7 +4427,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     return;
                 }
+                let rightInfoBefore = null;
                 if (expression.operator === '=') {
+                    rightInfoBefore = constantLocalInfo(expression.right, context);
                     if (expression.left && expression.left.type !== 'Identifier') {
                         scanGeneratorExpression(expression.left, context, state);
                     }
@@ -4431,8 +4440,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 if (!state.throws && context.localValues && expression.left) {
                     if (expression.left.type === 'Identifier') {
-                        const info = expression.operator === '='
-                            ? constantLocalInfo(expression.right, context) : null;
+                        const info = expression.operator === '=' ? rightInfoBefore : null;
                         if (info) context.localValues.set(expression.left.name, info);
                         else context.localValues.delete(expression.left.name);
                     } else if (['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
