@@ -883,6 +883,7 @@ function skipStringLike(code, start) {
             const exprClassPendingStack = [];
             let exprTernaryDepth = 0;
             const exprComputedMethodStack = [];
+            const exprComputedKeyStack = [];
             const exprTernaryStack = [];
             let exprPendingScope = null;
             const exprFunctionContexts = [];
@@ -924,19 +925,38 @@ function skipStringLike(code, start) {
             };
             const exprSkipTriviaBackward = position => {
                 let pos = position;
+                let crossedLineBreak = false;
                 while (pos > 0) {
                     const ch = code[pos - 1];
                     if (/\s/.test(ch)) {
+                        if (/[\n\r\u2028\u2029]/.test(ch)) crossedLineBreak = true;
                         pos -= 1;
                     } else if (pos >= 2 && code[pos - 2] === '*' && code[pos - 1] === '/') {
                         const open = code.lastIndexOf('/*', pos - 3);
                         if (open < 0) break;
                         pos = open;
+                    } else if (crossedLineBreak) {
+                        let lineStart = pos;
+                        while (lineStart > 0 && !/[\n\r\u2028\u2029]/.test(code[lineStart - 1])) lineStart -= 1;
+                        const commentIndex = code.slice(lineStart, pos).lastIndexOf('//');
+                        if (commentIndex < 0) break;
+                        pos = lineStart + commentIndex;
                     } else {
                         break;
                     }
                 }
                 return pos;
+            };
+            const exprIsPlainMethodKeyStart = position => {
+                const kind = exprBraceStack.length > 0
+                    ? exprBraceStack[exprBraceStack.length - 1] : null;
+                if (kind !== 'object' && kind !== 'classExpression' && kind !== 'classDeclaration') {
+                    return false;
+                }
+                const previous = exprSkipTriviaBackward(position);
+                const previousChar = previous > 0 ? code[previous - 1] : '';
+                return previousChar === '{' || previousChar === ',' ||
+                    previousChar === ';' || previousChar === '}';
             };
             while (i < code.length && depth > 0) {
                 const exprChar = code[i];
@@ -1003,15 +1023,20 @@ function skipStringLike(code, start) {
                 exprExpectProperty = false;
                 exprBlockExpected = false;
                 if (exprChar === '"' || exprChar === "'" || exprChar === '`') {
+                    const stringStart = i;
                     i = skipStringLike(code, i);
+                    const followsParen = code[exprSkipTrivia(i)] === '(';
                     if (exprModifierPending) {
                         const prefix = exprModifierPending;
                         exprModifierPending = null;
-                        const followsParen = code[exprSkipTrivia(i)] === '(';
                         exprLastMethodPrefix = Boolean(followsParen &&
                             (prefix.async || prefix.generator || prefix.accessor));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
+                    } else if (followsParen && exprIsPlainMethodKeyStart(stringStart)) {
+                        exprLastMethodPrefix = true;
+                        exprLastMethodAsync = false;
+                        exprLastMethodGenerator = false;
                     } else {
                         exprLastMethodPrefix = false;
                         exprLastMethodAsync = false;
@@ -1068,17 +1093,8 @@ function skipStringLike(code, start) {
                     const methodGenerator = Boolean(consumedModifier && consumedModifier.generator);
                     const methodAccessor = Boolean(consumedModifier && consumedModifier.accessor);
                     const methodFollowsParen = code[exprSkipTrivia(end)] === '(';
-                    const topBraceKindForWord = exprBraceStack.length > 0
-                        ? exprBraceStack[exprBraceStack.length - 1] : null;
-                    const inPropertyBrace = topBraceKindForWord === 'object' ||
-                        topBraceKindForWord === 'classExpression' ||
-                        topBraceKindForWord === 'classDeclaration';
-                    const previousSignificant = exprSkipTriviaBackward(startIndex);
-                    const previousSignificantChar = previousSignificant > 0
-                        ? code[previousSignificant - 1] : '';
-                    const plainMethodKey = methodFollowsParen && !consumedModifier && inPropertyBrace &&
-                        (previousSignificantChar === '{' || previousSignificantChar === ',' ||
-                         previousSignificantChar === ';' || previousSignificantChar === '}');
+                    const plainMethodKey = methodFollowsParen && !consumedModifier &&
+                        exprIsPlainMethodKeyStart(startIndex);
                     if (methodFollowsParen) {
                         exprLastMethodPrefix = Boolean(plainMethodKey || (consumedModifier &&
                             (methodAsync || methodGenerator || methodAccessor)));
@@ -1174,14 +1190,18 @@ function skipStringLike(code, start) {
                     }
                     const forOfOperator = word === 'of' && !wasProperty && exprParenTop &&
                         exprParenTop.control && exprParenTop.keyword === 'for' && !exprParenTop.hasSemicolon;
-                    const currentFunctionContext = exprParenTop &&
-                        (exprParenTop.params || exprParenTop.methodPrefix ||
-                         exprParenTop.methodAsync || exprParenTop.methodGenerator)
-                        ? (exprParenTop.functionContext || {
-                            async: Boolean(exprParenTop.methodPrefix && exprParenTop.methodAsync),
-                            generator: Boolean(exprParenTop.methodPrefix && exprParenTop.methodGenerator),
-                        })
-                        : exprCurrentFunctionContext();
+                    let currentFunctionContext = null;
+                    for (let parenIndex = exprParenStack.length - 1; parenIndex >= 0; parenIndex -= 1) {
+                        const entry = exprParenStack[parenIndex];
+                        if (entry.params || entry.methodPrefix || entry.methodAsync || entry.methodGenerator) {
+                            currentFunctionContext = entry.functionContext || {
+                                async: Boolean(entry.methodPrefix && entry.methodAsync),
+                                generator: Boolean(entry.methodPrefix && entry.methodGenerator),
+                            };
+                            break;
+                        }
+                    }
+                    if (!currentFunctionContext) currentFunctionContext = exprCurrentFunctionContext();
                     const contextualKeyword = !wasProperty && (
                         (word === 'await' && currentFunctionContext.async) ||
                         (word === 'yield' && currentFunctionContext.generator)
@@ -1209,17 +1229,22 @@ function skipStringLike(code, start) {
                 }
                 if ((exprChar >= '0' && exprChar <= '9') ||
                     (exprChar === '.' && exprNext && exprNext >= '0' && exprNext <= '9')) {
+                    const numberStart = i;
                     let end = i + 1;
                     while (end < code.length && /[0-9A-Za-z_.]/.test(code[end])) end += 1;
                     i = end;
+                    const followsParen = code[exprSkipTrivia(i)] === '(';
                     if (exprModifierPending) {
                         const prefix = exprModifierPending;
                         exprModifierPending = null;
-                        const followsParen = code[exprSkipTrivia(i)] === '(';
                         exprLastMethodPrefix = Boolean(followsParen &&
                             (prefix.async || prefix.generator || prefix.accessor));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
+                    } else if (followsParen && exprIsPlainMethodKeyStart(numberStart)) {
+                        exprLastMethodPrefix = true;
+                        exprLastMethodAsync = false;
+                        exprLastMethodGenerator = false;
                     } else {
                         exprLastMethodPrefix = false;
                         exprLastMethodAsync = false;
@@ -1411,6 +1436,8 @@ function skipStringLike(code, start) {
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
                 } else if (exprChar === '[') {
+                    const hasModifierPending = Boolean(exprModifierPending);
+                    const plainComputedKey = !hasModifierPending && exprIsPlainMethodKeyStart(i);
                     if (exprModifierPending) {
                         exprComputedMethodStack.push({
                             prefix: exprModifierPending,
@@ -1418,6 +1445,10 @@ function skipStringLike(code, start) {
                         });
                         exprModifierPending = null;
                     }
+                    exprComputedKeyStack.push({
+                        depth: exprBracketDepth,
+                        plainKey: plainComputedKey,
+                    });
                     exprLastMethodPrefix = false;
                     exprLastMethodAsync = false;
                     exprLastMethodGenerator = false;
@@ -1435,16 +1466,29 @@ function skipStringLike(code, start) {
                     exprExpectDeclarator = false;
                 } else if (exprChar === ']') {
                     if (exprBracketDepth > 0) exprBracketDepth -= 1;
+                    const followsParen = code[exprSkipTrivia(i + 1)] === '(';
+                    let methodHandled = false;
                     if (exprComputedMethodStack.length > 0 &&
                         exprComputedMethodStack[exprComputedMethodStack.length - 1].depth === exprBracketDepth) {
                         const computed = exprComputedMethodStack.pop();
                         const prefix = computed.prefix;
-                        const followsParen = code[exprSkipTrivia(i + 1)] === '(';
                         exprLastMethodPrefix = Boolean(followsParen &&
                             (prefix.async || prefix.generator || prefix.accessor));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
-                    } else {
+                        methodHandled = true;
+                    }
+                    if (exprComputedKeyStack.length > 0 &&
+                        exprComputedKeyStack[exprComputedKeyStack.length - 1].depth === exprBracketDepth) {
+                        const computedKey = exprComputedKeyStack.pop();
+                        if (!methodHandled && computedKey.plainKey && followsParen) {
+                            exprLastMethodPrefix = true;
+                            exprLastMethodAsync = false;
+                            exprLastMethodGenerator = false;
+                            methodHandled = true;
+                        }
+                    }
+                    if (!methodHandled) {
                         exprLastMethodPrefix = false;
                         exprLastMethodAsync = false;
                         exprLastMethodGenerator = false;

@@ -993,3 +993,16 @@ test('round53: template fallback resets plain method parameter context and treat
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round54: template fallback handles string/computed method keys, comments, and nested parameter parens', () => {
+    const cases = [
+        '{ var s = `${(() => { async function f(){ ({ "m"(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ ({ [k](a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ ({ a: 1, // c\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ function g(a = (await / 2)){ var t = "a/"; } } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ function g(a = h(await / 2)){ var t = "a/"; } } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

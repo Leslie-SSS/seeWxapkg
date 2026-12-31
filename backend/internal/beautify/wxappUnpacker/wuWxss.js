@@ -1963,9 +1963,11 @@ function extractStaticStylesheetData(code) {
                 if (bodyCompletion === 'return') return 'return';
                 if (bodyCompletion === 'break') return 'normal';
                 if (bodyCompletion === 'maybe') return 'maybe';
-                if (typeof bodyCompletion === 'string' &&
-                    (bodyCompletion.startsWith('break:') || bodyCompletion.startsWith('continue:'))) {
+                if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
                     return bodyCompletion;
+                }
+                if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('continue:')) {
+                    return 'maybe';
                 }
                 if (condition.known && !condition.value) return 'normal';
                 return 'maybe';
@@ -4009,23 +4011,57 @@ function scanStaticStyleCalls(code, options = {}) {
         modifiedIteratorPrototypeMembers.clear();
         for (const key of state.modified) modifiedIteratorPrototypeMembers.add(key);
     };
-    const mergeBranchIteratorCallability = (baseState, branchStates) => {
-        const outcome = (state, key) => {
+    const mergeBranchIteratorStates = (baseState, branchStates) => {
+        const classify = (state, key) => {
+            if (!state.modified.has(key)) return 'native';
             if (state.knownCallable.has(key)) return 'callable';
             if (state.maybeCallable.has(key)) return 'maybe';
             return 'noncallable';
         };
-        for (const key of baseState.knownCallable) {
-            const outcomes = branchStates.map(state => outcome(state, key));
-            if (outcomes.every(item => item === 'callable')) {
-                knownCallableIteratorMembers.add(key);
-                maybeCallableIteratorPrototypeMembers.delete(key);
-            } else if (outcomes.every(item => item === 'noncallable')) {
-                knownCallableIteratorMembers.delete(key);
-                maybeCallableIteratorPrototypeMembers.delete(key);
+        const prototypeKeys = new Set();
+        for (const state of branchStates) {
+            for (const key of state.modified) prototypeKeys.add(key);
+            for (const key of state.knownCallable) {
+                if (isIteratorPrototypeMemberKey(key)) prototypeKeys.add(key);
+            }
+            for (const key of state.maybeCallable) {
+                if (isIteratorPrototypeMemberKey(key)) prototypeKeys.add(key);
+            }
+        }
+        knownCallableIteratorMembers.clear();
+        maybeCallableIteratorPrototypeMembers.clear();
+        modifiedIteratorPrototypeMembers.clear();
+        for (const key of prototypeKeys) {
+            if (!isIteratorPrototypeMemberKey(key)) continue;
+            const categories = branchStates.map(state => classify(state, key));
+            let merged;
+            if (categories.every(category => category === 'native')) {
+                merged = 'native';
+            } else if (categories.every(category => category === 'callable')) {
+                merged = 'callable';
+            } else if (categories.every(category => category === 'noncallable')) {
+                merged = 'noncallable';
+            } else if (categories.every(category => category === 'maybe')) {
+                merged = 'maybe';
+            } else if (categories.every(category => category === 'native' || category === 'callable')) {
+                merged = 'callable';
             } else {
-                knownCallableIteratorMembers.delete(key);
+                merged = 'maybe';
+            }
+            if (merged === 'callable') {
+                modifiedIteratorPrototypeMembers.add(key);
+                knownCallableIteratorMembers.add(key);
+            } else if (merged === 'noncallable') {
+                modifiedIteratorPrototypeMembers.add(key);
+            } else if (merged === 'maybe') {
+                modifiedIteratorPrototypeMembers.add(key);
                 maybeCallableIteratorPrototypeMembers.add(key);
+            }
+        }
+        for (const key of baseState.knownCallable) {
+            if (isIteratorPrototypeMemberKey(key)) continue;
+            if (branchStates.every(state => state.knownCallable.has(key))) {
+                knownCallableIteratorMembers.add(key);
             }
         }
     };
@@ -5395,7 +5431,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 const alternatePrototypeState = captureIteratorPrototypeState();
                 restoreScopeState(branchState);
                 restoreIteratorPrototypeStateExact(basePrototypeState);
-                mergeBranchIteratorCallability(
+                mergeBranchIteratorStates(
                     basePrototypeState, [consequentPrototypeState, alternatePrototypeState]);
             }
             if (consequentResult && alternateResult) {
@@ -5424,7 +5460,7 @@ function scanStaticStyleCalls(code, options = {}) {
             const alternatePrototypeState = captureIteratorPrototypeState();
             restoreScopeState(conditionalState);
             restoreIteratorPrototypeStateExact(basePrototypeState);
-            mergeBranchIteratorCallability(
+            mergeBranchIteratorStates(
                 basePrototypeState, [consequentPrototypeState, alternatePrototypeState]);
             return false;
         }
