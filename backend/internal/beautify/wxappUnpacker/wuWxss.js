@@ -3919,9 +3919,26 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const iteratorObjectProperty = (objectExpression, name) => {
         if (!objectExpression || objectExpression.type !== 'ObjectExpression') return null;
-        for (const property of objectExpression.properties || []) {
-            if (!property || !['ObjectProperty', 'ObjectMethod', 'Property'].includes(property.type)) continue;
-            if (iteratorPropertyName(property) === name) return property;
+        const properties = objectExpression.properties || [];
+        for (let index = properties.length - 1; index >= 0; index -= 1) {
+            const property = properties[index];
+            if (!property) return null;
+            if (['SpreadElement', 'SpreadProperty', 'ExperimentalSpreadProperty'].includes(property.type)) {
+                return null;
+            }
+            if (!['ObjectProperty', 'ObjectMethod', 'Property'].includes(property.type)) return null;
+            if (property.computed) {
+                const key = property.key;
+                const symbolIterator = key && key.type === 'MemberExpression' && !key.computed &&
+                    key.object && key.object.type === 'Identifier' && key.object.name === 'Symbol' &&
+                    key.property && key.property.type === 'Identifier' && key.property.name === 'iterator';
+                if (symbolIterator) continue;
+                return null;
+            }
+            if (iteratorPropertyName(property) === name) {
+                if (property.kind && property.kind !== 'init') return null;
+                return property;
+            }
         }
         return null;
     };

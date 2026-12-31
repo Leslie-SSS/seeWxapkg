@@ -4443,3 +4443,33 @@ test('round63: async iterator factories are not inferred as empty iterators', as
     fs.rmSync(directory, {recursive: true, force: true});
   }
 });
+
+test('round64: duplicate iterator properties use the effective last definition', async () => {
+  const body = 'var x = {}; x[Symbol.iterator] = function(){ var i = 0; return { next: function(){ return {done:true}; }, next: function(){ return i++ < 1 ? {done:false,value:1} : {done:true}; } }; }; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);';
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round64-'));
+  fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+    '<html><head><script>',
+    'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+    body,
+    '</script><script src="app-wxss.js"></script></head></html>',
+  ].join(''));
+  fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+      const full = path.join(dir, entry.name);
+      return entry.isDirectory() ? walk(full) : [full];
+    });
+    const css = walk(directory)
+      .filter(file => file.endsWith('.wxss'))
+      .map(file => fs.readFileSync(file, 'utf8'))
+      .join('\n')
+      .replace(/\s+/g, '');
+    assert.match(css, /^\.body\{\}\.after\{\}$/, body);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});
