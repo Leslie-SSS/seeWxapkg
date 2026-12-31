@@ -4041,14 +4041,128 @@ function scanStaticStyleCalls(code, options = {}) {
     const makeConstantInfo = (valueKnown, value, truthiness, nullish) => ({
         valueKnown, value, truthiness, nullish,
     });
+    const infoFromConstantValue = value => makeConstantInfo(true, value, Boolean(value),
+        value === null || value === undefined);
+    const bindPatternConstants = (pattern, initInfo, context) => {
+        if (!pattern) return;
+        if (pattern.type === 'Identifier') {
+            if (initInfo) context.localValues.set(pattern.name, initInfo);
+            else context.localValues.delete(pattern.name);
+            if (pattern.name === 'undefined' && context.undefinedLexical) {
+                context.undefinedLexicalInitialized = true;
+            }
+            return;
+        }
+        if (pattern.type === 'AssignmentPattern') {
+            let info = initInfo;
+            if (!info || (info.valueKnown && info.value === undefined)) {
+                const fallback = constantLocalInfo(pattern.right, context);
+                if (fallback) info = fallback;
+            }
+            bindPatternConstants(pattern.left, info, context);
+            return;
+        }
+        if (pattern.type === 'ObjectPattern') {
+            for (const property of pattern.properties || []) {
+                if (!property) continue;
+                if (property.type === 'RestElement') {
+                    for (const name of collectPatternNames(property.argument)) {
+                        context.localValues.delete(name);
+                        if (name === 'undefined' && context.undefinedLexical) {
+                            context.undefinedLexicalInitialized = true;
+                        }
+                    }
+                    continue;
+                }
+                const key = property.key && property.key.type === 'Identifier'
+                    ? property.key.name
+                    : (property.key && property.key.type === 'Literal'
+                        ? String(property.key.value) : null);
+                let valueInfo = null;
+                if (initInfo && initInfo.valueKnown && initInfo.value !== null &&
+                    typeof initInfo.value === 'object' && key !== null &&
+                    Object.prototype.hasOwnProperty.call(initInfo.value, key)) {
+                    valueInfo = infoFromConstantValue(initInfo.value[key]);
+                } else if (initInfo && initInfo.valueKnown && initInfo.value !== null) {
+                    valueInfo = infoFromConstantValue(undefined);
+                }
+                bindPatternConstants(property.value, valueInfo, context);
+            }
+            return;
+        }
+        if (pattern.type === 'ArrayPattern') {
+            (pattern.elements || []).forEach((element, index) => {
+                if (!element) return;
+                if (element.type === 'RestElement') {
+                    for (const name of collectPatternNames(element.argument)) {
+                        context.localValues.delete(name);
+                    }
+                    return;
+                }
+                let valueInfo = null;
+                if (initInfo && initInfo.valueKnown && Array.isArray(initInfo.value)) {
+                    valueInfo = infoFromConstantValue(initInfo.value[index]);
+                }
+                bindPatternConstants(element, valueInfo, context);
+            });
+            return;
+        }
+        for (const name of collectPatternNames(pattern)) context.localValues.delete(name);
+    };
     const constantLocalInfo = (expression, context = {}) => {
         if (!expression) return null;
         if (expression.type === 'Literal') {
             const value = expression.value;
             return makeConstantInfo(true, value, Boolean(value), value === null || value === undefined);
         }
-        if (['ArrayExpression', 'ObjectExpression', 'FunctionExpression', 'ArrowFunctionExpression',
-            'ClassExpression'].includes(expression.type)) {
+        if (expression.type === 'ArrayExpression') {
+            const elements = expression.elements || [];
+            let known = true;
+            const values = [];
+            for (const element of elements) {
+                if (!element || element.type === 'SpreadElement') {
+                    known = false;
+                    break;
+                }
+                const info = constantLocalInfo(element, context);
+                if (!info || !info.valueKnown) {
+                    known = false;
+                    break;
+                }
+                values.push(info.value);
+            }
+            if (known) return makeConstantInfo(true, values, true, false);
+            return makeConstantInfo(false, undefined, true, false);
+        }
+        if (expression.type === 'ObjectExpression') {
+            let known = true;
+            const value = {};
+            for (const property of expression.properties || []) {
+                if (!property || property.computed ||
+                    !['ObjectProperty', 'Property'].includes(property.type)) {
+                    known = false;
+                    break;
+                }
+                const key = property.key && property.key.type === 'Identifier'
+                    ? property.key.name
+                    : (property.key && property.key.type === 'Literal' &&
+                        (typeof property.key.value === 'string' || typeof property.key.value === 'number')
+                        ? String(property.key.value) : null);
+                if (key === null) {
+                    known = false;
+                    break;
+                }
+                const info = constantLocalInfo(property.value, context);
+                if (!info || !info.valueKnown) {
+                    known = false;
+                    break;
+                }
+                value[key] = info.value;
+            }
+            if (known) return makeConstantInfo(true, value, true, false);
+            return makeConstantInfo(false, undefined, true, false);
+        }
+        if (['FunctionExpression', 'ArrowFunctionExpression', 'ClassExpression'].includes(expression.type)) {
             return makeConstantInfo(false, undefined, true, false);
         }
         if (expression.type === 'UnaryExpression' && expression.operator === 'void') {
@@ -4089,6 +4203,40 @@ function scanStaticStyleCalls(code, options = {}) {
             if (expression.name === 'undefined' && !context.undefinedShadowed &&
                 !context.undefinedLexical) {
                 return makeConstantInfo(true, undefined, false, true);
+            }
+            return null;
+        }
+        if (expression.type === 'MemberExpression' && expression.object) {
+            const objectInfo = constantLocalInfo(expression.object, context);
+            if (!objectInfo || !objectInfo.valueKnown || objectInfo.nullish) return null;
+            let keyInfo;
+            if (expression.computed) {
+                keyInfo = constantLocalInfo(expression.property, context);
+            } else if (expression.property && expression.property.type === 'Identifier') {
+                keyInfo = makeConstantInfo(true, expression.property.name, true, false);
+            }
+            if (!keyInfo || !keyInfo.valueKnown) return null;
+            const objectValue = objectInfo.value;
+            const key = keyInfo.value;
+            if (objectValue !== null && (typeof objectValue === 'object' ||
+                typeof objectValue === 'string' || typeof objectValue === 'function')) {
+                if (typeof key !== 'string' && typeof key !== 'number' && typeof key !== 'symbol') {
+                    return null;
+                }
+                if (typeof objectValue === 'string' && key === 'length') {
+                    return makeConstantInfo(true, objectValue.length, Boolean(objectValue.length),
+                        objectValue.length === undefined);
+                }
+                if (Array.isArray(objectValue) || typeof objectValue === 'object' ||
+                    typeof objectValue === 'function') {
+                    const hasOwn = Object.prototype.hasOwnProperty.call(objectValue, key);
+                    if (!hasOwn && (Array.isArray(objectValue) || typeof objectValue === 'object')) {
+                        return null;
+                    }
+                    const value = objectValue[key];
+                    return makeConstantInfo(true, value, Boolean(value),
+                        value === null || value === undefined);
+                }
             }
             return null;
         }
@@ -4192,24 +4340,31 @@ function scanStaticStyleCalls(code, options = {}) {
                 return;
             case 'AssignmentExpression':
                 if (expression.operator === '=') {
-                    scanGeneratorExpression(expression.right, context, state);
+                    if (expression.left && expression.left.type !== 'Identifier') {
+                        scanGeneratorExpression(expression.left, context, state);
+                    }
+                    if (!state.throws) scanGeneratorExpression(expression.right, context, state);
                 } else {
                     scanGeneratorExpression(expression.left, context, state);
                     if (!state.throws) scanGeneratorExpression(expression.right, context, state);
                 }
-                if (!state.throws && context.localValues && expression.left &&
-                    expression.left.type === 'Identifier') {
-                    const info = expression.operator === '='
-                        ? constantLocalInfo(expression.right, context) : null;
-                    if (info) context.localValues.set(expression.left.name, info);
-                    else context.localValues.delete(expression.left.name);
+                if (!state.throws && context.localValues && expression.left) {
+                    if (expression.left.type === 'Identifier') {
+                        const info = expression.operator === '='
+                            ? constantLocalInfo(expression.right, context) : null;
+                        if (info) context.localValues.set(expression.left.name, info);
+                        else context.localValues.delete(expression.left.name);
+                    } else if (['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
+                        for (const name of collectPatternNames(expression.left)) {
+                            context.localValues.delete(name);
+                        }
+                    }
                 }
                 return;
             case 'UpdateExpression': {
-                const names = [];
+                scanGeneratorExpression(expression.argument, context, state);
                 const target = expression.argument;
-                if (target && target.type === 'Identifier') names.push(target.name);
-                if (context.localValues && target && target.type === 'Identifier') {
+                if (!state.throws && context.localValues && target && target.type === 'Identifier') {
                     const current = context.localValues.get(target.name);
                     if (current && current.valueKnown && typeof current.value === 'number') {
                         const step = expression.operator === '++' ? 1 : -1;
@@ -4294,6 +4449,22 @@ function scanStaticStyleCalls(code, options = {}) {
                     scanGeneratorExpression(expression.right, context, state);
                     return;
                 }
+                const rightContext = {...context, localValues: new Map(context.localValues)};
+                const rightState = {yielded: false, throws: false};
+                scanGeneratorExpression(expression.right, rightContext, rightState);
+                if (rightState.yielded) state.yielded = true;
+                if (context.localValues) {
+                    const original = new Map(context.localValues);
+                    context.localValues.clear();
+                    for (const key of new Set([...original.keys(), ...rightContext.localValues.keys()])) {
+                        const before = original.get(key);
+                        const after = rightContext.localValues.get(key);
+                        const same = before && after && before.valueKnown === after.valueKnown &&
+                            before.value === after.value && before.truthiness === after.truthiness &&
+                            before.nullish === after.nullish;
+                        if (same) context.localValues.set(key, after);
+                    }
+                }
                 return;
             }
             case 'ConditionalExpression': {
@@ -4308,12 +4479,28 @@ function scanStaticStyleCalls(code, options = {}) {
                     scanGeneratorExpression(expression.alternate, context, state);
                     return;
                 }
+                const consequentContext = {...context, localValues: new Map(context.localValues)};
+                const alternateContext = {...context, localValues: new Map(context.localValues)};
                 const consequentState = {yielded: false, throws: false};
                 const alternateState = {yielded: false, throws: false};
-                scanGeneratorExpression(expression.consequent, context, consequentState);
-                scanGeneratorExpression(expression.alternate, context, alternateState);
-                if (consequentState.yielded && alternateState.yielded) state.yielded = true;
+                scanGeneratorExpression(expression.consequent, consequentContext, consequentState);
+                scanGeneratorExpression(expression.alternate, alternateContext, alternateState);
+                if (consequentState.yielded || alternateState.yielded) state.yielded = true;
                 if (consequentState.throws && alternateState.throws) state.throws = true;
+                if (context.localValues) {
+                    context.localValues.clear();
+                    for (const key of new Set([
+                        ...consequentContext.localValues.keys(),
+                        ...alternateContext.localValues.keys(),
+                    ])) {
+                        const left = consequentContext.localValues.get(key);
+                        const right = alternateContext.localValues.get(key);
+                        const same = left && right && left.valueKnown === right.valueKnown &&
+                            left.value === right.value && left.truthiness === right.truthiness &&
+                            left.nullish === right.nullish;
+                        if (same) context.localValues.set(key, left);
+                    }
+                }
                 return;
             }
             default:
@@ -4393,12 +4580,24 @@ function scanStaticStyleCalls(code, options = {}) {
                         return {throws: true, returns: [], unknown: false};
                     }
                     if (declaration.id && declaration.id.type === 'Identifier') {
-                        const info = constantLocalInfo(declaration.init, context);
+                        let info;
+                        if (declaration.init) {
+                            info = constantLocalInfo(declaration.init, context);
+                        } else if (statement.kind !== 'var' ||
+                            !context.localValues.has(declaration.id.name)) {
+                            info = infoFromConstantValue(undefined);
+                        } else {
+                            info = context.localValues.get(declaration.id.name);
+                        }
                         if (info) context.localValues.set(declaration.id.name, info);
                         else context.localValues.delete(declaration.id.name);
                         if (declaration.id.name === 'undefined' && context.undefinedLexical) {
                             context.undefinedLexicalInitialized = true;
                         }
+                    } else if (declaration.id) {
+                        const info = declaration.init
+                            ? constantLocalInfo(declaration.init, context) : null;
+                        bindPatternConstants(declaration.id, info, context);
                     }
                 }
                 continue;
@@ -4456,13 +4655,25 @@ function scanStaticStyleCalls(code, options = {}) {
                     yielded = yielded || state.yielded;
                     if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
                     if (declaration.id && declaration.id.type === 'Identifier') {
-                        const info = constantLocalInfo(declaration.init, generatorContext);
+                        let info;
+                        if (declaration.init) {
+                            info = constantLocalInfo(declaration.init, generatorContext);
+                        } else if (statement.kind !== 'var' ||
+                            !generatorContext.localValues.has(declaration.id.name)) {
+                            info = infoFromConstantValue(undefined);
+                        } else {
+                            info = generatorContext.localValues.get(declaration.id.name);
+                        }
                         if (info) generatorContext.localValues.set(declaration.id.name, info);
                         else generatorContext.localValues.delete(declaration.id.name);
                         if (declaration.id.name === 'undefined' &&
                             generatorContext.undefinedLexical) {
                             generatorContext.undefinedLexicalInitialized = true;
                         }
+                    } else if (declaration.id) {
+                        const info = declaration.init
+                            ? constantLocalInfo(declaration.init, generatorContext) : null;
+                        bindPatternConstants(declaration.id, info, generatorContext);
                     }
                 }
                 continue;

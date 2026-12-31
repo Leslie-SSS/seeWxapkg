@@ -4867,3 +4867,49 @@ test('round71: generator constant tracking and lexical undefined TDZ match runti
     }
   }
 });
+
+test('round72: generator branch isolation, assignment/update evaluation, and destructuring constants', async () => {
+  const cases = [
+    ['var x={};x[Symbol.iterator]=function*(){var u=[1][0];return u && (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var u=[1][0];return u ? (yield 1) : 0;};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var a=0;var u=[1][0];u ? (a=1) : (a=0);return a && (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var o={};o[yield 1]=2;};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var o={};o[(void 0).x] = yield 1;};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.caught\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var o={x:0};o[yield 1]++;};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var o={};o[(void 0).x]++;return yield 1;};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.caught\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var a=1;var {a}={a:0};return a && (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){let [undefined]=[null];return undefined ?? (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){let undefined;return undefined ?? (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round72-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const proxySource = 'var once=0;var sym=Symbol("extra");var p=new Proxy({},{ownKeys:function(){once+=1;return once===1?["a"]:[sym];},getOwnPropertyDescriptor:function(){return {value:1,enumerable:true,configurable:true};},get:function(){return 1;}});var r={...p};return [once,Reflect.ownKeys(r).map(String)];';
+  assert.deepEqual(new Function(combineParseableScripts([proxySource]))(), [1, ['a']]);
+});
