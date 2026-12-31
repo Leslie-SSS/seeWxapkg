@@ -981,3 +981,15 @@ test('round52: template fallback handles statement blocks and nested function pa
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round53: template fallback resets plain method parameter context and treats for-of as non-ending', () => {
+    const cases = [
+        '{ var s = `${(() => { function* g(){ ({ m(a = yield / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ ({ m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { function* g(){ class C { m(a = yield / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { for (const x of\n{a:1} / 2) {} var t = "a/"; })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

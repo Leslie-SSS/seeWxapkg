@@ -3627,7 +3627,7 @@ test('round50: sanitizer patterns/templates and labeled loop completions', async
   const objectAssignment = parseable('var o={}; ({a: o.x} = {a: 1 ?? 2});');
   assert.doesNotThrow(() => new Function(objectAssignment)());
   const restIife = parseable('(function({a, ...rest}) { setCssToHead([".",[1],"rest{}"]); })({a:1});');
-  assert.match(restIife, /function\(\{a\}\)/);
+  assert.match(restIife, /function\(\{a, rest\}\)/);
   const template = parseable('var css = `a${1 ?? 2}b`;');
   assert.equal(new Function(template + ' return css;')(), 'a1b');
 
@@ -3836,6 +3836,105 @@ test('round52: await barriers, iterator updates, prototype uncertainty, and pend
   ];
   for (const [body, expect, reject] of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round52-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
+
+test('round53: rest shadowing, template terminators, statement preservation, and branch merges', async () => {
+  const {combineParseableScripts, parseScript} = require('./wxappUnpacker/wuStatic.js');
+  const base = [
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+  ];
+  const extract = lines => Object.keys(_internals.extractStaticStylesheetData(lines.join('\n'))).sort();
+  const evilCall = '(function(_C){ _C["./evil.wxss"] = [".",[1],"evil{}"]; })(window.__COMMON_STYLESHEETS__);';
+  const S = ['./common.wxss', './page.wxss'];
+
+  const restSource = [
+    base[0],
+    '(function({a, ..._C}) { _C["./evil.wxss"] = [".",[1],"evil{}"]; })({a:1});',
+  ].join('\n');
+  const restSanitized = combineParseableScripts([restSource]);
+  assert.match(restSanitized, /function\(\{a, _C\}\)/);
+  assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(restSanitized)).sort(), ['./page.wxss']);
+
+  for (const terminator of ['\u2028', '\u2029']) {
+    const source = `var css = \`a\${1 ?? 2}${terminator}b\`; setCssToHead([".",[1],css]);`;
+    const output = combineParseableScripts([source]);
+    assert.doesNotThrow(() => parseScript(output), output);
+    assert.equal(output.includes(terminator), false, output);
+    assert.match(output, terminator === '\u2028' ? /\\u2028/ : /\\u2029/, output);
+  }
+
+  const catchOutput = combineParseableScripts([
+    'try { setCssToHead([".",[1],"body{}"]); } catch /* c */ { setCssToHead([".",[1],"caught{}"]); }',
+  ]);
+  assert.doesNotThrow(() => parseScript(catchOutput), catchOutput);
+  assert.match(catchOutput, /catch \(__seewx_error\)/);
+
+  for (const snippet of [
+    'function g(){ lbl: { do { break lbl; } while(false); throw 1; } } try { g(); window = {}; } catch(e) {}',
+    'function g(){ outer: for (const y of [1]) { for (const x of [1]) { continue outer; } throw 1; } } try { g(); window = {}; } catch(e) {}',
+    'function g(){ outer: for (const y in {a:1}) { for (const x in {b:1}) { continue outer; } throw 1; } } try { g(); window = {}; } catch(e) {}',
+    'function g(){ switch(1){ case 1: if (window.flag = true) return; case 2: throw 1; } } try { g(); window = {}; } catch(e) {}',
+    'function g(){ switch(1){ case 1: if (window.flag = true) return; case 2: break; } throw 1; } try { g(); window = {}; } catch(e) {}',
+  ]) {
+    assert.deepEqual(extract([...base, snippet, evilCall]), S, snippet);
+  }
+
+  const cases = [
+    [
+      'if (false) var c = 1 ?? 2, d = 3; setCssToHead([".",[1],"d"+d+"{}"]);',
+      /^\.dundefined\{\}$/,
+      /d3|sibling/,
+    ],
+    [
+      'function g(){ if (true) return new Date(1 ?? 2); setCssToHead([".",[1],"dead{}"]); } g(); setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+      /dead|sibling/,
+    ],
+    [
+      'function g(){ throw new Error(1 ?? 2); } try { g(); } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+      /sibling/,
+    ],
+    [
+      'try { Array.prototype[Symbol.iterator] &&= 1; for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+      /body|sibling/,
+    ],
+    [
+      'setCssToHead([".",[1],"before{}"]); Array.prototype[Symbol.iterator]=function(){}; if (window.flag = true) { Array.prototype[Symbol.iterator]=1; } else { Array.prototype[Symbol.iterator]=2; } for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.before\{\}$/,
+      /body|after|sibling/,
+    ],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round53-'));
     fs.writeFileSync(path.join(directory, 'page-frame.html'), [
       '<html><head><script>',
       'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',

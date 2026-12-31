@@ -76,8 +76,11 @@ function sanitizeModernScript(code) {
                 for (const property of pattern.properties || []) {
                     if (!property) continue;
                     if (property.type === 'RestElement') {
-                        // Esprima 4 cannot parse object rest patterns; drop the
-                        // rest binding while preserving the rest of the pattern.
+                        // Esprima 4 cannot parse object rest patterns. Keep a
+                        // same-named binding so local shadowing is preserved.
+                        if (property.argument && property.argument.type === 'Identifier') {
+                            parts.push(property.argument.name);
+                        }
                         continue;
                     }
                     let keyText;
@@ -135,6 +138,9 @@ function sanitizeModernScript(code) {
         };
         const modernPlaceholder = '__seewx_modern__';
         const wrapExpression = text => '(' + text + ')';
+        const quoteString = text => JSON.stringify(text)
+            .replace(/\u2028/g, '\\u2028')
+            .replace(/\u2029/g, '\\u2029');
         let nullishTempCounter = 0;
         const nullishTempNames = [];
         const allocateNullishTemp = () => {
@@ -159,6 +165,11 @@ function sanitizeModernScript(code) {
             node.property.object.name === 'Symbol' &&
             node.property.property && node.property.property.type === 'Identifier' &&
             node.property.property.name === 'iterator');
+        const isSimpleSymbolIteratorObject = node => Boolean(node &&
+            (node.type === 'Identifier' ||
+             (node.type === 'MemberExpression' && !node.computed &&
+              node.object && node.object.type === 'Identifier' &&
+              node.property && node.property.type === 'Identifier')));
         const sanitizeExpression = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);
@@ -205,7 +216,7 @@ function sanitizeModernScript(code) {
                     const text = quasi && quasi.value
                         ? (quasi.value.cooked !== undefined ? quasi.value.cooked : quasi.value.raw)
                         : '';
-                    parts.push(JSON.stringify(text === undefined ? '' : text));
+                    parts.push(quoteString(text === undefined ? '' : text));
                     if (index < expressions.length) {
                         const expression = sanitizeExpression(expressions[index]) || modernPlaceholder;
                         parts.push(wrapExpression(expression));
@@ -225,7 +236,7 @@ function sanitizeModernScript(code) {
                 if ((node.operator === '||=' || node.operator === '&&=' || node.operator === '??=') &&
                     node.left && node.left.type === 'MemberExpression' &&
                     (!isSymbolIteratorMember(node.left) ||
-                     !(node.left.object && node.left.object.type === 'Identifier'))) {
+                     !isSimpleSymbolIteratorObject(node.left.object))) {
                     const objectTemp = allocateNullishTemp();
                     const keyTemp = allocateNullishTemp();
                     const valueTemp = allocateNullishTemp();
@@ -396,18 +407,32 @@ function sanitizeModernScript(code) {
                         if (!suffix.trim()) suffix = ';';
                         return code.slice(node.start, node.argument.start) + argument + suffix;
                     }
+                    let suffix = code.slice(node.argument.end, node.end);
+                    if (!suffix.trim()) suffix = ';';
+                    return code.slice(node.start, node.argument.start) + modernPlaceholder + suffix;
                 }
                 return ';';
             }
             if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') return piece;
             if (node.type === 'VariableDeclaration') {
                 if (Array.isArray(node.declarations) && node.declarations.length > 1) {
-                    let output = '';
+                    const parts = [];
                     for (const declaration of node.declarations) {
-                        const text = sanitizeDeclarator(declaration);
-                        output += text === null ? ';' : node.kind + ' ' + text + ';';
+                        let text = sanitizeDeclarator(declaration);
+                        if (text === null) {
+                            if (declaration && declaration.id && declaration.id.type === 'Identifier') {
+                                text = declaration.id.name + ' = ' + modernPlaceholder;
+                            } else if (declaration && declaration.id) {
+                                const pattern = sanitizePattern(declaration.id);
+                                if (pattern !== null) {
+                                    text = pattern + (declaration.init ? ' = ' + modernPlaceholder : '');
+                                }
+                            }
+                        }
+                        if (text !== null) parts.push(text);
                     }
-                    return output;
+                    if (parts.length > 0) return node.kind + ' ' + parts.join(', ') + ';';
+                    return ';';
                 }
                 if (node.declarations && node.declarations.length === 1) {
                     const text = sanitizeDeclarator(node.declarations[0]);
@@ -515,8 +540,11 @@ function sanitizeModernScript(code) {
                         }
                     } else {
                         handlerPrefix = code.slice(cursor, node.handler.body.start);
-                        if (!node.handler.param && /catch\s*$/.test(handlerPrefix)) {
-                            handlerPrefix += '(__seewx_error) ';
+                        if (!node.handler.param && typeof node.handler.start === 'number') {
+                            const relativeCatch = node.handler.start - cursor;
+                            const afterCatch = relativeCatch + 'catch'.length;
+                            handlerPrefix = handlerPrefix.slice(0, afterCatch) + ' (__seewx_error)' +
+                                handlerPrefix.slice(afterCatch);
                         }
                     }
                     output += handlerPrefix;

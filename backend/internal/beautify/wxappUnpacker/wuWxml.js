@@ -922,6 +922,22 @@ function skipStringLike(code, start) {
                 }
                 return pos;
             };
+            const exprSkipTriviaBackward = position => {
+                let pos = position;
+                while (pos > 0) {
+                    const ch = code[pos - 1];
+                    if (/\s/.test(ch)) {
+                        pos -= 1;
+                    } else if (pos >= 2 && code[pos - 2] === '*' && code[pos - 1] === '/') {
+                        const open = code.lastIndexOf('/*', pos - 3);
+                        if (open < 0) break;
+                        pos = open;
+                    } else {
+                        break;
+                    }
+                }
+                return pos;
+            };
             while (i < code.length && depth > 0) {
                 const exprChar = code[i];
                 const exprNext = code[i + 1];
@@ -1052,9 +1068,20 @@ function skipStringLike(code, start) {
                     const methodGenerator = Boolean(consumedModifier && consumedModifier.generator);
                     const methodAccessor = Boolean(consumedModifier && consumedModifier.accessor);
                     const methodFollowsParen = code[exprSkipTrivia(end)] === '(';
+                    const topBraceKindForWord = exprBraceStack.length > 0
+                        ? exprBraceStack[exprBraceStack.length - 1] : null;
+                    const inPropertyBrace = topBraceKindForWord === 'object' ||
+                        topBraceKindForWord === 'classExpression' ||
+                        topBraceKindForWord === 'classDeclaration';
+                    const previousSignificant = exprSkipTriviaBackward(startIndex);
+                    const previousSignificantChar = previousSignificant > 0
+                        ? code[previousSignificant - 1] : '';
+                    const plainMethodKey = methodFollowsParen && !consumedModifier && inPropertyBrace &&
+                        (previousSignificantChar === '{' || previousSignificantChar === ',' ||
+                         previousSignificantChar === ';' || previousSignificantChar === '}');
                     if (methodFollowsParen) {
-                        exprLastMethodPrefix = Boolean(consumedModifier &&
-                            (methodAsync || methodGenerator || methodAccessor));
+                        exprLastMethodPrefix = Boolean(plainMethodKey || (consumedModifier &&
+                            (methodAsync || methodGenerator || methodAccessor)));
                         exprLastMethodAsync = methodAsync;
                         exprLastMethodGenerator = methodGenerator;
                     } else {
@@ -1177,7 +1204,7 @@ function skipStringLike(code, start) {
                     if (!wasProperty && (word === 'else' || word === 'do')) exprBlockExpected = true;
                     const contextualNonEnding = word === 'await' && currentFunctionContext.async;
                     exprPreviousCanEndStatement = !STATEMENT_NON_ENDING_KEYWORDS.has(word) &&
-                        !contextualNonEnding;
+                        !contextualNonEnding && !forOfOperator;
                     continue;
                 }
                 if ((exprChar >= '0' && exprChar <= '9') ||

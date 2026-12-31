@@ -1876,12 +1876,12 @@ function extractStaticStylesheetData(code) {
                 const completion = ignoredStatementsCompletion(
                     cases[index].consequent || [], depth + 1, overrides, getEnv);
                 if (completion === 'normal') continue;
-                if (completion === 'break') return 'normal';
+                if (completion === 'break') return uncertain ? 'maybe' : 'normal';
                 if (completion === 'maybe') {
                     uncertain = true;
                     continue;
                 }
-                return completion;
+                return uncertain ? 'maybe' : completion;
             }
             return uncertain ? 'maybe' : 'normal';
         }
@@ -1904,13 +1904,18 @@ function extractStaticStylesheetData(code) {
                     if (Array.isArray(value) || typeof value === 'string') {
                         const prototypeKey = Array.isArray(value) ? 'Array.prototype' : 'String.prototype';
                         if (extractModifiedIteratorPrototypes.has(prototypeKey)) {
+                            if (typeof bodyCompletion === 'string' &&
+                                (bodyCompletion.startsWith('break:') || bodyCompletion.startsWith('continue:'))) {
+                                return bodyCompletion;
+                            }
                             return bodyCompletion === 'normal' ? 'normal' : 'maybe';
                         }
                         if (value.length === 0) return 'normal';
                         if (bodyCompletion === 'throw') return 'throw';
                         if (bodyCompletion === 'return') return 'return';
                         if (bodyCompletion === 'maybe') return 'maybe';
-                        if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+                        if (typeof bodyCompletion === 'string' &&
+                            (bodyCompletion.startsWith('break:') || bodyCompletion.startsWith('continue:'))) {
                             return bodyCompletion;
                         }
                         return 'normal';
@@ -1928,7 +1933,8 @@ function extractStaticStylesheetData(code) {
                         if (bodyCompletion === 'throw') return 'throw';
                         if (bodyCompletion === 'return') return 'return';
                         if (bodyCompletion === 'maybe') return 'maybe';
-                        if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+                        if (typeof bodyCompletion === 'string' &&
+                            (bodyCompletion.startsWith('break:') || bodyCompletion.startsWith('continue:'))) {
                             return bodyCompletion;
                         }
                         return 'normal';
@@ -1938,7 +1944,8 @@ function extractStaticStylesheetData(code) {
             if (bodyCompletion === 'throw' || bodyCompletion === 'return') return 'maybe';
             if (bodyCompletion === 'maybe') return 'maybe';
             if (bodyCompletion === 'break') return 'normal';
-            if (typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+            if (typeof bodyCompletion === 'string' &&
+                (bodyCompletion.startsWith('break:') || bodyCompletion.startsWith('continue:'))) {
                 return bodyCompletion;
             }
             return 'normal';
@@ -1956,11 +1963,11 @@ function extractStaticStylesheetData(code) {
                 if (bodyCompletion === 'return') return 'return';
                 if (bodyCompletion === 'break') return 'normal';
                 if (bodyCompletion === 'maybe') return 'maybe';
-                if (condition.known && !condition.value) return 'normal';
-                if (condition.known && condition.value &&
-                    typeof bodyCompletion === 'string' && bodyCompletion.startsWith('break:')) {
+                if (typeof bodyCompletion === 'string' &&
+                    (bodyCompletion.startsWith('break:') || bodyCompletion.startsWith('continue:'))) {
                     return bodyCompletion;
                 }
+                if (condition.known && !condition.value) return 'normal';
                 return 'maybe';
             }
             if (bodyCompletion === 'break') return 'normal';
@@ -3989,6 +3996,39 @@ function scanStaticStyleCalls(code, options = {}) {
         });
         container[key] = value;
     };
+    const captureIteratorPrototypeState = () => ({
+        knownCallable: new Set(knownCallableIteratorMembers),
+        maybeCallable: new Set(maybeCallableIteratorPrototypeMembers),
+        modified: new Set(modifiedIteratorPrototypeMembers),
+    });
+    const restoreIteratorPrototypeStateExact = state => {
+        knownCallableIteratorMembers.clear();
+        for (const key of state.knownCallable) knownCallableIteratorMembers.add(key);
+        maybeCallableIteratorPrototypeMembers.clear();
+        for (const key of state.maybeCallable) maybeCallableIteratorPrototypeMembers.add(key);
+        modifiedIteratorPrototypeMembers.clear();
+        for (const key of state.modified) modifiedIteratorPrototypeMembers.add(key);
+    };
+    const mergeBranchIteratorCallability = (baseState, branchStates) => {
+        const outcome = (state, key) => {
+            if (state.knownCallable.has(key)) return 'callable';
+            if (state.maybeCallable.has(key)) return 'maybe';
+            return 'noncallable';
+        };
+        for (const key of baseState.knownCallable) {
+            const outcomes = branchStates.map(state => outcome(state, key));
+            if (outcomes.every(item => item === 'callable')) {
+                knownCallableIteratorMembers.add(key);
+                maybeCallableIteratorPrototypeMembers.delete(key);
+            } else if (outcomes.every(item => item === 'noncallable')) {
+                knownCallableIteratorMembers.delete(key);
+                maybeCallableIteratorPrototypeMembers.delete(key);
+            } else {
+                knownCallableIteratorMembers.delete(key);
+                maybeCallableIteratorPrototypeMembers.add(key);
+            }
+        }
+    };
     const snapshotScopeState = scope => {
         const snapshot = [];
         for (let current = scope; current; current = current.parent) {
@@ -5344,12 +5384,20 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             scan(node.test, scope, varScope, cssFile);
             const branchState = snapshotScopeState(scope);
+            const basePrototypeState = captureIteratorPrototypeState();
             const consequentResult = scanSpeculative(node.consequent, scope, varScope, cssFile);
+            const consequentPrototypeState = captureIteratorPrototypeState();
             restoreScopeState(branchState);
-            const alternateResult = node.alternate
-                ? scanSpeculative(node.alternate, scope, varScope, cssFile)
-                : false;
-            restoreScopeState(branchState);
+            let alternateResult = false;
+            if (node.alternate) {
+                restoreIteratorPrototypeStateExact(basePrototypeState);
+                alternateResult = scanSpeculative(node.alternate, scope, varScope, cssFile);
+                const alternatePrototypeState = captureIteratorPrototypeState();
+                restoreScopeState(branchState);
+                restoreIteratorPrototypeStateExact(basePrototypeState);
+                mergeBranchIteratorCallability(
+                    basePrototypeState, [consequentPrototypeState, alternatePrototypeState]);
+            }
             if (consequentResult && alternateResult) {
                 if (consequentResult === alternateResult) return consequentResult;
                 return makeTerminalResult([
@@ -5367,10 +5415,17 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             scan(node.test, scope, varScope, cssFile);
             const conditionalState = snapshotScopeState(scope);
+            const basePrototypeState = captureIteratorPrototypeState();
             scanSpeculative(node.consequent, scope, varScope, cssFile);
+            const consequentPrototypeState = captureIteratorPrototypeState();
             restoreScopeState(conditionalState);
+            restoreIteratorPrototypeStateExact(basePrototypeState);
             scanSpeculative(node.alternate, scope, varScope, cssFile);
+            const alternatePrototypeState = captureIteratorPrototypeState();
             restoreScopeState(conditionalState);
+            restoreIteratorPrototypeStateExact(basePrototypeState);
+            mergeBranchIteratorCallability(
+                basePrototypeState, [consequentPrototypeState, alternatePrototypeState]);
             return false;
         }
         if (node.type === 'LogicalExpression') {
