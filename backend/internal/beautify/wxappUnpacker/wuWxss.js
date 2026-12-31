@@ -630,6 +630,7 @@ function extractStaticStylesheetData(code) {
             if (functionScopes.some(scope => scope.blockedTracked && scope.blockedTracked.has(name))) return;
             for (const scope of functionScopes) {
                 if (scope.pendingTracked && scope.pendingTracked.has(name)) {
+                    if (hasOwn(env, name)) return;
                     scope.pendingTracked.delete(name);
                     if (scope.shadows) scope.shadows.delete(name);
                     clearLocalValue(name);
@@ -1839,18 +1840,29 @@ function scanStaticStyleCalls(code, options = {}) {
             return node.label && node.label.type === 'Identifier' ? 'continue:' + node.label.name : 'continue';
         }
         if (node.type === 'LabeledStatement' && node.body) {
-            const label = node.label && node.label.name;
-            if (['WhileStatement', 'DoWhileStatement', 'ForStatement', 'ForInStatement', 'ForOfStatement']
-                .includes(node.body.type)) {
-                labeledLoops.set(node.body, label);
+            const labels = [];
+            let target = node;
+            while (target && target.type === 'LabeledStatement' && target.body) {
+                if (target.label && target.label.name) labels.push(target.label.name);
+                target = target.body;
+            }
+            if (target && ['WhileStatement', 'DoWhileStatement', 'ForStatement', 'ForInStatement', 'ForOfStatement']
+                .includes(target.type)) {
+                const previousLabels = labeledLoops.get(target);
+                const activeLabels = new Set(previousLabels || []);
+                for (const label of labels) activeLabels.add(label);
+                labeledLoops.set(target, activeLabels);
                 try {
-                    return scan(node.body, scope, varScope, cssFile);
+                    return scan(target, scope, varScope, cssFile);
                 } finally {
-                    labeledLoops.delete(node.body);
+                    if (previousLabels) labeledLoops.set(target, previousLabels);
+                    else labeledLoops.delete(target);
                 }
             }
-            const labeledResult = scan(node.body, scope, varScope, cssFile);
-            if (labeledResult === `break:${label}` || labeledResult === `continue:${label}`) return false;
+            const labeledResult = scan(target, scope, varScope, cssFile);
+            for (const label of labels) {
+                if (labeledResult === `break:${label}` || labeledResult === `continue:${label}`) return false;
+            }
             return labeledResult;
         }
         if (node.type === 'BlockStatement') {
@@ -2004,11 +2016,14 @@ function scanStaticStyleCalls(code, options = {}) {
             restoreScopeState(branchState);
             if (consequentResult && alternateResult) {
                 if (consequentResult === alternateResult) return consequentResult;
-                const nonJump = result => result !== 'break' && result !== 'continue' &&
-                    !String(result).startsWith('break:') && !String(result).startsWith('continue:');
+                const isJump = result => result === 'break' || result === 'continue' ||
+                    String(result).startsWith('break:') || String(result).startsWith('continue:');
+                const nonJump = result => !isJump(result);
                 if (nonJump(consequentResult) && nonJump(alternateResult)) {
+                    if (consequentResult === 'terminal' || alternateResult === 'terminal') return 'terminal';
                     return consequentResult === 'throw' || alternateResult === 'throw' ? 'throw' : true;
                 }
+                return 'terminal';
             }
             return false;
         }
@@ -2140,9 +2155,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 invalidateSpeculativeWrites(node.body, scope);
                 return false;
             }
-            const loopLabel = labeledLoops.get(node);
-            const isLoopBreak = result => result === 'break' || (loopLabel && result === `break:${loopLabel}`);
-            const isLoopContinue = result => result === 'continue' || (loopLabel && result === `continue:${loopLabel}`);
+            const loopLabels = labeledLoops.get(node);
+            const isLoopBreak = result => result === 'break' ||
+                (loopLabels && String(result).startsWith('break:') && loopLabels.has(String(result).slice(6)));
+            const isLoopContinue = result => result === 'continue' ||
+                (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             let iterations = 0;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
                 if (!consumeLoopIteration()) {
@@ -2150,6 +2167,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const bodyResult = scan(node.body, scope, varScope, cssFile);
+                if (bodyResult === 'terminal') return false;
                 if (isLoopBreak(bodyResult)) return false;
                 if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
@@ -2161,11 +2179,14 @@ function scanStaticStyleCalls(code, options = {}) {
             return false;
         }
         if (node.type === 'DoWhileStatement') {
-            const loopLabel = labeledLoops.get(node);
-            const isLoopBreak = result => result === 'break' || (loopLabel && result === `break:${loopLabel}`);
-            const isLoopContinue = result => result === 'continue' || (loopLabel && result === `continue:${loopLabel}`);
+            const loopLabels = labeledLoops.get(node);
+            const isLoopBreak = result => result === 'break' ||
+                (loopLabels && String(result).startsWith('break:') && loopLabels.has(String(result).slice(6)));
+            const isLoopContinue = result => result === 'continue' ||
+                (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             if (!consumeLoopIteration()) return false;
             const bodyResult = scan(node.body, scope, varScope, cssFile);
+            if (bodyResult === 'terminal') return false;
             if (isLoopBreak(bodyResult)) return false;
             if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
             scan(node.test, scope, varScope, cssFile);
@@ -2179,6 +2200,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const repeated = scan(node.body, scope, varScope, cssFile);
+                if (repeated === 'terminal') return false;
                 if (isLoopBreak(repeated)) return false;
                 if (repeated && !isLoopContinue(repeated)) return repeated;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
@@ -2205,9 +2227,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 scan(node.init, loopScope, lexicalInit ? loopScope : varScope, cssFile);
             }
             if (node.test) scan(node.test, loopScope, varScope, cssFile);
-            const loopLabel = labeledLoops.get(node);
-            const isLoopBreak = result => result === 'break' || (loopLabel && result === `break:${loopLabel}`);
-            const isLoopContinue = result => result === 'continue' || (loopLabel && result === `continue:${loopLabel}`);
+            const loopLabels = labeledLoops.get(node);
+            const isLoopBreak = result => result === 'break' ||
+                (loopLabels && String(result).startsWith('break:') && loopLabels.has(String(result).slice(6)));
+            const isLoopContinue = result => result === 'continue' ||
+                (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             let iterations = 0;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
                 const condition = node.test
@@ -2231,6 +2255,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const bodyResult = scan(node.body, loopScope, varScope, cssFile);
+                if (bodyResult === 'terminal') return false;
                 if (isLoopBreak(bodyResult)) return false;
                 if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 if (node.update) scan(node.update, loopScope, varScope, cssFile);
@@ -2282,9 +2307,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
             }
             const loopScope = createScope(scope);
-            const loopLabel = labeledLoops.get(node);
-            const isLoopBreak = result => result === 'break' || (loopLabel && result === `break:${loopLabel}`);
-            const isLoopContinue = result => result === 'continue' || (loopLabel && result === `continue:${loopLabel}`);
+            const loopLabels = labeledLoops.get(node);
+            const isLoopBreak = result => result === 'break' ||
+                (loopLabels && String(result).startsWith('break:') && loopLabels.has(String(result).slice(6)));
+            const isLoopContinue = result => result === 'continue' ||
+                (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             if (node.left) {
                 if (node.left.type === 'VariableDeclaration') {
                     const lexical = node.left.kind === 'let' || node.left.kind === 'const';
@@ -2314,6 +2341,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
                     restoreScopeState(itemState);
                     invalidateSpeculativeWrites(node.body, loopScope);
+                    if (bodyResult === 'terminal') return false;
                     if (isLoopBreak(bodyResult)) return false;
                     if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                     return false;
@@ -2348,6 +2376,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     bindLoopValue(item);
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
+                    if (bodyResult === 'terminal') return false;
                     if (isLoopBreak(bodyResult)) return false;
                     if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 }

@@ -913,6 +913,18 @@ test('reachable function and .call styles survive while dead branches fall back'
       reject: /mystery|decoy/,
     },
     {
+      name: 'unknown-if-mixed-terminals-stop-loop-body',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};for(var i=0;i<3;i++){ if(window.flag){continue;} else {break;} __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"dead{}"]); }</script><script src="app-wxss.js"></script></head></html>',
+      expect: /sibling/,
+      reject: /dead/,
+    },
+    {
+      name: 'stacked-labels-continue-outer-runs-all-iterations',
+      frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};a: b: for(var i=0;i<2;i++){ __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"i"+i+"{}"]); if(i===0) continue a; }</script><script src="app-wxss.js"></script></head></html>',
+      expect: /\.i0\{\}\.i1\{\}/,
+      reject: /sibling/,
+    },
+    {
       name: 'labeled-break-exits-outer-loop-before-unreachable-rules',
       frame: '<html><head><script>window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};outer: for(var i=0;i<3;i++){ for(var j=0;j<3;j++){ if(j===1) break outer; __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"i"+i+"j"+j+"{}"]); } }</script><script src="app-wxss.js"></script></head></html>',
       expect: /^\.i0j0\{\}$/,
@@ -1570,6 +1582,12 @@ test('static table extraction tracks mutable outer state and known switch branch
     'var shared = __COMMON_STYLESHEETS__;',
     '(function(){ var shared = window.x; shared["./decoy.wxss"] = [".",[1],"decoy{}"]; })();',
   ].join('\n'))), ['./real.wxss']);
+
+  const localVarShadowsGlobal = _internals.extractStaticStylesheetData([
+    'var _C={"./a.wxss":[".",[1],"real{color:blue}"]};',
+    '(function(){ var _C; _C={"./a.wxss":[".",[1],"decoy{color:red}"]}; })();',
+  ].join('\n'));
+  assert.deepEqual(localVarShadowsGlobal['./a.wxss'], ['.', [1], 'real{color:blue}']);
 });
 
 test('scanner recovers more than 64 distinct helper invocations', async () => {

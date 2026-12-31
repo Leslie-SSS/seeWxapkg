@@ -927,8 +927,14 @@ function stripLeadingBraceStatement(code) {
             const keywordBefore = wordMatch &&
                 ['return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete', 'void', 'new', 'else', 'do']
                     .includes(wordMatch[1]);
+            let controlHeaderBefore = false;
+            if (previousChar === ')') {
+                const before = code.slice(0, i).replace(/\s+$/, '');
+                controlHeaderBefore = /\b(?:if|while|for|with|switch|catch)\s*\([^()]*\)$/.test(before);
+            }
             const contextAllowsRegex = previous < 0 ||
-                /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar) || previousChar === ')' || Boolean(keywordBefore);
+                /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar) ||
+                controlHeaderBefore || Boolean(keywordBefore);
             const regexEnd = contextAllowsRegex ? findRegexLiteralEnd(code, i) : -1;
             if (regexEnd >= 0) {
                 i = regexEnd;
