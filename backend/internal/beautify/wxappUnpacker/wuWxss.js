@@ -213,6 +213,7 @@ function programDeclaresCommonStylesheets(program, env = Object.create(null)) {
 function extractStaticStylesheetData(code) {
     const program = parseScript(code);
     const topLevelBindings = directBindings(program.body);
+    const topLevelBoundNames = new Set(topLevelBindings.map(binding => binding.name));
     const setCssBody = findSetCssBody(program);
     const setCssBindings = setCssBody ? directBindings(setCssBody).filter(binding => binding.name === '_C') : [];
 
@@ -1206,6 +1207,28 @@ function extractStaticStylesheetData(code) {
                     if (declaration.id.type !== 'Identifier') continue;
                     if (shadowed.has(declaration.id.name) && trackedKind(declaration.id.name) === 'none') continue;
                     const name = declaration.id.name;
+                    if (
+                        declaration.init && tracked.has(name) && hasOwn(env, name) &&
+                        topLevelBoundNames.has(name) &&
+                        localScopes.some(scope => scope.kind === 'function') &&
+                        aliasIdentifiers(declaration.init).includes(name)
+                    ) {
+                        try {
+                            const value = evaluateStylesheetInitializer(
+                                declaration.init,
+                                name,
+                                envWithoutBinding(env, name)
+                            );
+                            if (Array.isArray(value) || (value && typeof value === 'object')) {
+                                markAlias(name, value, statement.kind || 'var');
+                                continue;
+                            }
+                        } catch (error) {
+                            // A dynamic shadowed initializer must not touch the outer table.
+                        }
+                        markLocalShadow(name);
+                        continue;
+                    }
                     if (trackedKind(name) !== 'base') {
                         const aliases = aliasIdentifiers(declaration.init);
                         if (aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) {
@@ -1469,6 +1492,10 @@ function scanStaticStyleCalls(code, options = {}) {
     const labeledLoops = new Map();
     let markerInvalidated = false;
     let found = false;
+    const tryThrowStack = [];
+    const markThrowInActiveTry = () => {
+        if (tryThrowStack.length > 0) tryThrowStack[tryThrowStack.length - 1].mayThrow = true;
+    };
 
     const hasStylePayload = data => {
         if (Array.isArray(data)) return data.length > 0;
@@ -2016,6 +2043,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return false;
         if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') {
             if (node.argument) scan(node.argument, scope, varScope, cssFile);
+            if (node.type === 'ThrowStatement') markThrowInActiveTry();
             return node.type === 'ThrowStatement' ? 'throw' : true;
         }
         if (node.type === 'BreakStatement') {
@@ -2304,11 +2332,19 @@ function scanStaticStyleCalls(code, options = {}) {
             return false;
         }
         if (node.type === 'TryStatement') {
-            const blockResult = scan(node.block, scope, varScope, cssFile);
+            const tryContext = {hasHandler: Boolean(node.handler), mayThrow: false};
+            tryThrowStack.push(tryContext);
+            let blockResult;
+            try {
+                blockResult = scan(node.block, scope, varScope, cssFile);
+            } finally {
+                tryThrowStack.pop();
+                if (tryContext.mayThrow && !tryContext.hasHandler) markThrowInActiveTry();
+            }
             const blockTerminal = Boolean(blockResult);
             const certainThrow = blockResult === 'throw';
             const blockOutcomes = resultOutcomes(blockResult);
-            const canThrow = certainThrow || blockOutcomes.includes('throw');
+            const canThrow = certainThrow || blockOutcomes.includes('throw') || tryContext.mayThrow;
             let handlerResult = false;
             if (node.handler && (!blockTerminal || canThrow)) {
                 const catchScope = createScope(scope);
@@ -2322,7 +2358,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     handlerResult = scan(node.handler.body, catchScope, varScope, cssFile);
                 } else {
                     const catchState = snapshotScopeState(scope);
-                    handlerResult = scanSpeculative(node.handler.body, catchScope, varScope, cssFile);
+                    handlerResult = canThrow
+                        ? scan(node.handler.body, catchScope, varScope, cssFile)
+                        : scanSpeculative(node.handler.body, catchScope, varScope, cssFile);
                     restoreScopeState(catchState);
                 }
             }

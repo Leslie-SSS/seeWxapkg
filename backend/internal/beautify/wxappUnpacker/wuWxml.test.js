@@ -671,6 +671,10 @@ test('stripLeadingBraceStatement handles regex after control blocks and nested t
         '{ 变量++ / "/" / y; }\nvar rest=1;',
         '{ "./a.js": function(){ if (x === ")") /}/.test(z); } }\nvar rest=1;',
         '{ "./a.js": function(){ if (x.match(/[)]/)) /}/.test(z); } }\nvar rest=1;',
+        '{ "./a": function(){ if (foo(function(){ if (x) /[)]/.test(y); })) /}/.test(z); } }\nvar rest=1;',
+        '{ if /*c*/ (x) /}/.test(z); }\nvar rest=1;',
+        '{ // if\n (x) / "/" / y; var s="}"; }\nvar rest=1;',
+        '{ 𐊧++ / "/" / y; var s="}"; }\nvar rest=1;',
     ];
     for (const code of cases) {
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);

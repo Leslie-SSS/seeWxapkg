@@ -901,58 +901,33 @@ function findRegexLiteralEnd(code, start) {
     return -1;
 }
 
-function findParenOpenIndex(code, closeIndex) {
-    const stack = [];
-    let i = 0;
-    while (i <= closeIndex && i < code.length) {
-        const ch = code[i];
-        const next = code[i + 1];
-        if (ch === '/' && next === '/') {
-            while (i <= closeIndex && code[i] !== '\n') i += 1;
-            continue;
-        }
-        if (ch === '/' && next === '*') {
-            i += 2;
-            while (i <= closeIndex && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
-            i += 2;
-            continue;
-        }
-        if (ch === '"' || ch === "'" || ch === '`') {
-            const end = skipStringLike(code, i);
-            if (end <= i) return -1;
-            i = end;
-            continue;
-        }
-        if (ch === '/') {
-            let previous = i - 1;
-            while (previous >= 0 && /\s/.test(code[previous])) previous -= 1;
-            const previousChar = previous >= 0 ? code[previous] : '';
-            const wordMatch = code.slice(0, i).match(/([A-Za-z_$][\w$]*)\s*$/);
-            const keywordBefore = wordMatch &&
-                ['return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete', 'void', 'new', 'else', 'do']
-                    .includes(wordMatch[1]);
-            const allowsRegex = previous < 0 ||
-                /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar) ||
-                Boolean(keywordBefore);
-            if (allowsRegex) {
-                const end = findRegexLiteralEnd(code, i);
-                if (end >= 0) {
-                    i = end;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if (ch === '(') {
-            stack.push(i);
-        } else if (ch === ')') {
-            const open = stack.pop();
-            if (i === closeIndex) return open === undefined ? -1 : open;
-        }
-        i += 1;
-    }
-    return -1;
+const REGEX_PRECEDING_KEYWORDS = new Set([
+    'return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of',
+    'delete', 'void', 'new', 'else', 'do', 'yield', 'await',
+]);
+const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+const VALUE_END_KEYWORDS = new Set(['true', 'false', 'null', 'undefined', 'this']);
+
+function identifierCodePointAt(code, index) {
+    const cp = code.codePointAt(index);
+    if (cp === undefined) return null;
+    return cp > 0xFFFF ? 2 : 1;
+}
+
+function isIdentifierStartAt(code, index) {
+    const width = identifierCodePointAt(code, index);
+    if (!width) return false;
+    const ch = String.fromCodePoint(code.codePointAt(index));
+    if (ch === '$' || ch === '_') return true;
+    return /\p{ID_Start}/u.test(ch);
+}
+
+function isIdentifierPartAt(code, index) {
+    const width = identifierCodePointAt(code, index);
+    if (!width) return false;
+    const ch = String.fromCodePoint(code.codePointAt(index));
+    if (ch === '$' || ch === '_' || (ch >= '0' && ch <= '9')) return true;
+    return /\p{ID_Continue}/u.test(ch);
 }
 
 function stripLeadingBraceStatement(code) {
@@ -960,9 +935,21 @@ function stripLeadingBraceStatement(code) {
     while (i < code.length && /\s/.test(code[i])) i++;
     if (code[i] !== '{') return code;
     let depth = 0;
+    let expectValue = true;
+    let lastIdentifier = '';
+    let lastIdentifierWasProperty = false;
+    const parenStack = [];
+    const resetIdentifier = () => {
+        lastIdentifier = '';
+        lastIdentifierWasProperty = false;
+    };
     while (i < code.length) {
         const ch = code[i];
         const next = code[i + 1];
+        if (/\s/.test(ch)) {
+            i += 1;
+            continue;
+        }
         if (ch === '/' && next === '/') {
             while (i < code.length && code[i] !== '\n') i += 1;
             continue;
@@ -973,58 +960,106 @@ function stripLeadingBraceStatement(code) {
             i += 2;
             continue;
         }
-        if (ch === '/' && next !== '/' && next !== '*') {
-            let previous = i - 1;
-            while (previous >= 0 && /\s/.test(code[previous])) previous -= 1;
-            const previousChar = previous >= 0 ? code[previous] : '';
-            const wordMatch = code.slice(0, i).match(/([A-Za-z_$][\w$]*)\s*$/);
-            const keywordBefore = wordMatch &&
-                ['return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete', 'void', 'new', 'else', 'do']
-                    .includes(wordMatch[1]);
-            let controlHeaderBefore = false;
-            let postfixBefore = false;
-            if (previousChar === ')') {
-                const open = findParenOpenIndex(code, previous);
-                if (open >= 0) {
-                    const head = code.slice(0, open).match(/([A-Za-z_$][\w$]*)\s*$/);
-                    if (head && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(head[1])) {
-                        const beforeWord = code[head.index - 1];
-                        if (!beforeWord || !/[\w$.]/.test(beforeWord)) controlHeaderBefore = true;
-                    }
-                }
-            } else if (previousChar === '+' || previousChar === '-') {
-                let runLength = 0;
-                for (let pos = previous; pos >= 0 && code[pos] === previousChar; pos -= 1) runLength += 1;
-                if (runLength === 2) {
-                    let beforePos = previous - runLength;
-                    while (beforePos >= 0 && /\s/.test(code[beforePos])) beforePos -= 1;
-                    const beforeRun = beforePos >= 0 ? code[beforePos] : '';
-                    postfixBefore = /[\p{ID_Continue}$)\]]/u.test(beforeRun);
-                }
-            }
-            const contextAllowsRegex = previous < 0 ||
-                (!postfixBefore && /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar)) ||
-                controlHeaderBefore || Boolean(keywordBefore);
-            const regexEnd = contextAllowsRegex ? findRegexLiteralEnd(code, i) : -1;
-            if (regexEnd >= 0) {
-                i = regexEnd;
-                continue;
-            }
-        }
         if (ch === '"' || ch === "'" || ch === '`') {
             i = skipStringLike(code, i);
+            expectValue = false;
+            resetIdentifier();
+            continue;
+        }
+        if (ch === '/') {
+            if (expectValue) {
+                const regexEnd = findRegexLiteralEnd(code, i);
+                if (regexEnd >= 0) {
+                    i = regexEnd;
+                    expectValue = false;
+                    resetIdentifier();
+                    continue;
+                }
+            }
+            i += 1;
+            expectValue = true;
+            resetIdentifier();
+            continue;
+        }
+        if (isIdentifierStartAt(code, i)) {
+            const start = i;
+            let width = identifierCodePointAt(code, i);
+            let end = i + width;
+            while (end < code.length && isIdentifierPartAt(code, end)) {
+                width = identifierCodePointAt(code, end);
+                end += width;
+            }
+            const word = code.slice(start, end);
+            let previous = start - 1;
+            while (previous >= 0 && /\s/.test(code[previous])) previous -= 1;
+            const wasProperty = previous >= 0 && code[previous] === '.';
+            i = end;
+            lastIdentifier = word;
+            lastIdentifierWasProperty = wasProperty;
+            if (!wasProperty && REGEX_PRECEDING_KEYWORDS.has(word)) expectValue = true;
+            else if (VALUE_END_KEYWORDS.has(word)) expectValue = false;
+            else expectValue = false;
+            continue;
+        }
+        if ((ch >= '0' && ch <= '9') || (ch === '.' && next && next >= '0' && next <= '9')) {
+            let end = i + 1;
+            while (end < code.length && /[0-9A-Za-z_.]/.test(code[end])) end += 1;
+            i = end;
+            expectValue = false;
+            resetIdentifier();
+            continue;
+        }
+        if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+            i += 2;
+            resetIdentifier();
+            continue;
+        }
+        if (ch === '(') {
+            parenStack.push(CONTROL_HEADER_KEYWORDS.has(lastIdentifier) && !lastIdentifierWasProperty);
+            i += 1;
+            expectValue = true;
+            resetIdentifier();
+            continue;
+        }
+        if (ch === ')') {
+            const wasControlHeader = parenStack.pop();
+            i += 1;
+            expectValue = Boolean(wasControlHeader);
+            resetIdentifier();
+            continue;
+        }
+        if (ch === '[') {
+            i += 1;
+            expectValue = true;
+            resetIdentifier();
+            continue;
+        }
+        if (ch === ']') {
+            i += 1;
+            expectValue = false;
+            resetIdentifier();
             continue;
         }
         if (ch === '{') {
-            depth++;
-        } else if (ch === '}') {
-            depth--;
+            depth += 1;
+            i += 1;
+            expectValue = true;
+            resetIdentifier();
+            continue;
+        }
+        if (ch === '}') {
+            depth -= 1;
+            i += 1;
+            resetIdentifier();
             if (depth === 0) {
-                i += 1;
                 while (i < code.length && (code[i] === ';' || /\s/.test(code[i]))) i += 1;
                 return code.slice(i);
             }
+            expectValue = true;
+            continue;
         }
+        expectValue = true;
+        resetIdentifier();
         i += 1;
     }
     return code;
