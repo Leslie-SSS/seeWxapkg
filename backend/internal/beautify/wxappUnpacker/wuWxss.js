@@ -4018,19 +4018,52 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return false;
     };
-    const constantTruthiness = expression => {
+    const constantLocalInfo = (expression, context = {}) => {
         if (!expression) return null;
-        if (expression.type === 'Literal') return Boolean(expression.value);
+        if (expression.type === 'Literal') {
+            return {truthiness: Boolean(expression.value),
+                nullish: expression.value === null || expression.value === undefined};
+        }
         if (['ArrayExpression', 'ObjectExpression', 'FunctionExpression', 'ArrowFunctionExpression',
-            'ClassExpression'].includes(expression.type)) return true;
-        if (expression.type === 'UnaryExpression' && expression.operator === 'void') return false;
-        if (expression.type === 'UnaryExpression' && expression.operator === 'typeof') return true;
+            'ClassExpression'].includes(expression.type)) return {truthiness: true, nullish: false};
+        if (expression.type === 'UnaryExpression' && expression.operator === 'void') {
+            return {truthiness: false, nullish: true};
+        }
+        if (expression.type === 'UnaryExpression' && expression.operator === 'typeof') {
+            return {truthiness: true, nullish: false};
+        }
         if (expression.type === 'UnaryExpression' && expression.operator === '!' &&
             expression.argument) {
-            const inner = constantTruthiness(expression.argument);
-            return inner === null ? null : !inner;
+            const inner = constantTruthiness(expression.argument, context);
+            return inner === null ? null : {truthiness: !inner, nullish: false};
+        }
+        if (expression.type === 'SequenceExpression' && (expression.expressions || []).length > 0) {
+            const list = expression.expressions;
+            return constantLocalInfo(list[list.length - 1], context);
+        }
+        if (expression.type === 'Identifier') {
+            if (context.localValues && context.localValues.has(expression.name)) {
+                return context.localValues.get(expression.name);
+            }
+            if (expression.name === 'undefined' && !context.undefinedShadowed) {
+                return {truthiness: false, nullish: true};
+            }
+        }
+        if (expression.type === 'TemplateLiteral' && (expression.expressions || []).length === 0) {
+            const quasi = expression.quasis && expression.quasis[0];
+            const value = quasi && quasi.value !== undefined
+                ? (quasi.value.cooked !== undefined ? quasi.value.cooked : quasi.value.raw) : '';
+            return {truthiness: Boolean(value), nullish: false};
         }
         return null;
+    };
+    const constantTruthiness = (expression, context = {}) => {
+        const info = constantLocalInfo(expression, context);
+        return info ? info.truthiness : null;
+    };
+    const constantNullish = (expression, context = {}) => {
+        const info = constantLocalInfo(expression, context);
+        return info ? info.nullish : null;
     };
     const scanGeneratorExpression = (expression, context, state) => {
         if (!expression || typeof expression !== 'object' || state.throws) return;
@@ -4113,36 +4146,28 @@ function scanStaticStyleCalls(code, options = {}) {
             case 'LogicalExpression': {
                 scanGeneratorExpression(expression.left, context, state);
                 if (state.throws) return;
-                const truthiness = constantTruthiness(expression.left);
-                const leftNullish = expression.left &&
-                    ((expression.left.type === 'Literal' &&
-                        (expression.left.value === null || expression.left.value === undefined)) ||
-                        (expression.left.type === 'Identifier' && expression.left.name === 'undefined' &&
-                            !context.undefinedShadowed) ||
-                        (expression.left.type === 'UnaryExpression' && expression.left.operator === 'void'));
+                const truthiness = constantTruthiness(expression.left, context);
+                const leftNullish = constantNullish(expression.left, context);
                 let evaluateRight = null;
                 if (expression.operator === '||') {
                     if (truthiness !== null) evaluateRight = !truthiness;
                 } else if (expression.operator === '&&') {
                     if (truthiness !== null) evaluateRight = truthiness;
                 } else if (expression.operator === '??') {
-                    if (leftNullish) evaluateRight = true;
-                    else if (expression.left && expression.left.type === 'Literal') evaluateRight = false;
+                    if (leftNullish === true) evaluateRight = true;
+                    else if (leftNullish === false) evaluateRight = false;
                 }
                 if (evaluateRight === false) return;
                 if (evaluateRight === true) {
                     scanGeneratorExpression(expression.right, context, state);
                     return;
                 }
-                const branchState = {yielded: false, throws: false};
-                scanGeneratorExpression(expression.right, context, branchState);
-                if (branchState.yielded) state.yielded = true;
                 return;
             }
             case 'ConditionalExpression': {
                 scanGeneratorExpression(expression.test, context, state);
                 if (state.throws) return;
-                const truthiness = constantTruthiness(expression.test);
+                const truthiness = constantTruthiness(expression.test, context);
                 if (truthiness === true) {
                     scanGeneratorExpression(expression.consequent, context, state);
                     return;
@@ -4155,7 +4180,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 const alternateState = {yielded: false, throws: false};
                 scanGeneratorExpression(expression.consequent, context, consequentState);
                 scanGeneratorExpression(expression.alternate, context, alternateState);
-                if (consequentState.yielded || alternateState.yielded) state.yielded = true;
+                if (consequentState.yielded && alternateState.yielded) state.yielded = true;
                 if (consequentState.throws && alternateState.throws) state.throws = true;
                 return;
             }
@@ -4265,9 +4290,10 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const classifyGeneratorFunction = (fn, context) => {
         if (!fn.body) return 'custom';
+        const generatorContext = {...context, localValues: new Map()};
         if (fn.body.type !== 'BlockStatement') {
             const state = {yielded: false, throws: false};
-            scanGeneratorExpression(fn.body, context, state);
+            scanGeneratorExpression(fn.body, generatorContext, state);
             if (state.throws) return state.yielded ? 'yieldThenThrow' : 'incompatible';
             return state.yielded ? 'custom' : 'empty';
         }
@@ -4276,7 +4302,7 @@ function scanStaticStyleCalls(code, options = {}) {
             if (!statement || statement.type === 'EmptyStatement') continue;
             if (statement.type === 'ThrowStatement') {
                 const state = {yielded: false, throws: false};
-                scanGeneratorExpression(statement.argument, context, state);
+                scanGeneratorExpression(statement.argument, generatorContext, state);
                 yielded = yielded || state.yielded;
                 return yielded ? 'yieldThenThrow' : 'incompatible';
             }
@@ -4284,22 +4310,31 @@ function scanStaticStyleCalls(code, options = {}) {
                 for (const declaration of statement.declarations || []) {
                     if (!declaration) continue;
                     const state = {yielded: false, throws: false};
-                    scanGeneratorExpression(declaration.init, context, state);
+                    scanGeneratorExpression(declaration.init, generatorContext, state);
                     yielded = yielded || state.yielded;
                     if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
+                    if (declaration.id && declaration.id.type === 'Identifier') {
+                        const info = constantLocalInfo(declaration.init, generatorContext);
+                        if (info) generatorContext.localValues.set(declaration.id.name, info);
+                        else generatorContext.localValues.delete(declaration.id.name);
+                    }
                 }
                 continue;
             }
             if (statement.type === 'ExpressionStatement') {
                 const state = {yielded: false, throws: false};
-                scanGeneratorExpression(statement.expression, context, state);
+                scanGeneratorExpression(statement.expression, generatorContext, state);
                 yielded = yielded || state.yielded;
                 if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
+                if (statement.expression && statement.expression.type === 'AssignmentExpression' &&
+                    statement.expression.left && statement.expression.left.type === 'Identifier') {
+                    generatorContext.localValues.delete(statement.expression.left.name);
+                }
                 continue;
             }
             if (statement.type === 'ReturnStatement') {
                 const state = {yielded: false, throws: false};
-                scanGeneratorExpression(statement.argument, context, state);
+                scanGeneratorExpression(statement.argument, generatorContext, state);
                 yielded = yielded || state.yielded;
                 if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
                 return yielded ? 'custom' : 'empty';

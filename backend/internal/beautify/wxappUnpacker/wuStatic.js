@@ -309,22 +309,20 @@ function sanitizeModernScript(code) {
                         property.type === 'ObjectProperty' && property.computed);
                     const keyTempFunction = needsKeyCoercion ? allocateNullishTemp() : null;
                     const copySource = '(' + copyTemp + ' = function(__o, __s) {' +
-                        'var __O = ({}).constructor, __k, __ks, __ss, __i;' +
+                        'var __O = ({}).constructor, __k, __ks, __ss, __i, __d;' +
                         'if (__s == null) return __o;' +
                         '__s = __O(__s);' +
-                        '__ks = __O.keys(__s);' +
+                        '__ks = __O.getOwnPropertyNames(__s);' +
+                        '__ss = __O.getOwnPropertySymbols ? __O.getOwnPropertySymbols(__s) : [];' +
                         'for (__i = 0; __i < __ks.length; __i++) {' +
                         '__k = __ks[__i];' +
-                        '__O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
+                        '__d = __O.getOwnPropertyDescriptor(__s, __k);' +
+                        'if (__d && __d.enumerable) __O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
                         '}' +
-                        'if (__O.getOwnPropertySymbols) {' +
-                        '__ss = __O.getOwnPropertySymbols(__s);' +
                         'for (__i = 0; __i < __ss.length; __i++) {' +
                         '__k = __ss[__i];' +
-                        'if (__O.prototype.propertyIsEnumerable.call(__s, __k)) {' +
-                        '__O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
-                        '}' +
-                        '}' +
+                        '__d = __O.getOwnPropertyDescriptor(__s, __k);' +
+                        'if (__d && __d.enumerable) __O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
                         '}' +
                         'return __o; })';
                     const keySource = needsKeyCoercion
