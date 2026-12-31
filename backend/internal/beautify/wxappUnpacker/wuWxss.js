@@ -214,7 +214,9 @@ function extractStaticStylesheetData(code) {
     // the shared table as __COMMON_STYLESHEETS__ or initialize it inside a
     // module wrapper.
     const bindingCandidates = [...topLevelBindings, ...setCssBindings];
-    const tracked = new Set(['_C', '__COMMON_STYLESHEETS__']);
+    const initialTracked = new Set(['_C', '__COMMON_STYLESHEETS__']);
+    const isInitiallyTracked = name => initialTracked.has(name);
+    const tracked = new Set(initialTracked);
     let changed = true;
     while (changed) {
         changed = false;
@@ -226,6 +228,23 @@ function extractStaticStylesheetData(code) {
                     changed = true;
                 }
             }
+        }
+    }
+    // Any top-level name assigned `name = <table>` participates in the shared
+    // table alias graph, so a later `name = { ... }` must detach that alias.
+    const reboundTracked = new Set();
+    for (const statement of program.body) {
+        if (statement.type !== 'ExpressionStatement') continue;
+        const expression = statement.expression;
+        if (expression && expression.type === 'AssignmentExpression' &&
+            expression.operator === '=' && expression.left.type === 'Identifier' &&
+            aliasIdentifiers(expression.right).some(alias => isInitiallyTracked(alias))) {
+            reboundTracked.add(expression.left.name);
+        }
+    }
+    for (const binding of bindingCandidates) {
+        if (aliasIdentifiers(binding.value).some(alias => isInitiallyTracked(alias))) {
+            reboundTracked.add(binding.name);
         }
     }
 
@@ -584,6 +603,59 @@ function extractStaticStylesheetData(code) {
             return;
         }
         env[name] = value;
+        if (existing && existing !== value) {
+            for (const aliasName of tracked) {
+                if (aliasName !== name && hasOwn(env, aliasName) && env[aliasName] === existing) {
+                    delete env[aliasName];
+                    invalidatedTableNames.delete(aliasName);
+                }
+            }
+        }
+    }
+
+    function reassignTrackedAlias(name, assignment) {
+        const aliases = aliasIdentifiers(assignment.right);
+        if (!aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) {
+            if (reboundTracked.has(name)) {
+                try {
+                    const value = evaluateStylesheetInitializer(assignment.right, name, env);
+                    if (Array.isArray(value) || (value && typeof value === 'object')) {
+                        env[name] = value;
+                        invalidatedTableNames.delete(name);
+                        return true;
+                    }
+                    invalidatedTableNames.add(name);
+                    return true;
+                } catch (error) {
+                    // Dynamic values cannot expand the static table safely.
+                }
+            }
+            return false;
+        }
+        try {
+            const value = evaluateStylesheetInitializer(assignment.right, name, env);
+            if (!Array.isArray(value) && (!value || typeof value !== 'object')) {
+                invalidatedTableNames.add(name);
+                return true;
+            }
+            // `alias = _C` attaches to an existing tracked table;
+            // `alias = { ... }` detaches the alias from the shared table.
+            for (const trackedName of tracked) {
+                if (trackedName !== name && hasOwn(env, trackedName) && env[trackedName] === value) {
+                    env[name] = env[trackedName];
+                    invalidatedTableNames.delete(name);
+                    return true;
+                }
+            }
+            if (name === '_C' || name === '__COMMON_STYLESHEETS__' || !reboundTracked.has(name)) return true;
+            const replacement = Object.create(null);
+            for (const key of Object.keys(value)) replacement[key] = value[key];
+            env[name] = replacement;
+            invalidatedTableNames.delete(name);
+        } catch (error) {
+            // A dynamic alias cannot expand the static table safely.
+        }
+        return true;
     }
 
     function processAssignment(assignment, shadowed) {
@@ -630,7 +702,9 @@ function extractStaticStylesheetData(code) {
             if (functionScopes.some(scope => scope.blockedTracked && scope.blockedTracked.has(name))) return;
             for (const scope of functionScopes) {
                 if (scope.pendingTracked && scope.pendingTracked.has(name)) {
-                    if (hasOwn(env, name)) return;
+                    const aliases = aliasIdentifiers(assignment.right);
+                    const aliasesTracked = aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias));
+                    if (hasOwn(env, name) && !aliasesTracked) return;
                     scope.pendingTracked.delete(name);
                     if (scope.shadows) scope.shadows.delete(name);
                     clearLocalValue(name);
@@ -652,6 +726,7 @@ function extractStaticStylesheetData(code) {
             }
             if (shadowed.has(name)) return;
             const kind = trackedKind(name);
+            if (kind === 'base' && reassignTrackedAlias(name, assignment)) return;
             if (kind === 'local') {
                 const aliases = aliasIdentifiers(assignment.right);
                 if (aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias))) {
@@ -1813,6 +1888,18 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         if (init) scan(init, scope, varScope, cssFile);
     };
+    function isJumpResult(result) {
+        return result === 'break' || result === 'continue' ||
+            String(result).startsWith('break:') || String(result).startsWith('continue:');
+    }
+
+    function canExitLoopNormally(result) {
+        // A loop body that always breaks/continues an outer label cannot repeat
+        // and finish normally; unlabeled jumps are handled by isLoopBreak/Continue.
+        return !result || result === 'terminal' ||
+            (isJumpResult(result) && String(result).includes(':'));
+    }
+
     function scanBlockStatements(statements, scope, varScope, cssFile) {
         if (!Array.isArray(statements)) return false;
         for (const statement of statements) {
@@ -2016,9 +2103,7 @@ function scanStaticStyleCalls(code, options = {}) {
             restoreScopeState(branchState);
             if (consequentResult && alternateResult) {
                 if (consequentResult === alternateResult) return consequentResult;
-                const isJump = result => result === 'break' || result === 'continue' ||
-                    String(result).startsWith('break:') || String(result).startsWith('continue:');
-                const nonJump = result => !isJump(result);
+                const nonJump = result => !isJumpResult(result);
                 if (nonJump(consequentResult) && nonJump(alternateResult)) {
                     if (consequentResult === 'terminal' || alternateResult === 'terminal') return 'terminal';
                     return consequentResult === 'throw' || alternateResult === 'throw' ? 'throw' : true;
@@ -2167,7 +2252,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const bodyResult = scan(node.body, scope, varScope, cssFile);
-                if (bodyResult === 'terminal') return false;
+                if (!canExitLoopNormally(bodyResult)) return false;
                 if (isLoopBreak(bodyResult)) return false;
                 if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
@@ -2186,7 +2271,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             if (!consumeLoopIteration()) return false;
             const bodyResult = scan(node.body, scope, varScope, cssFile);
-            if (bodyResult === 'terminal') return false;
+            if (!canExitLoopNormally(bodyResult)) return false;
             if (isLoopBreak(bodyResult)) return false;
             if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
             scan(node.test, scope, varScope, cssFile);
@@ -2200,7 +2285,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const repeated = scan(node.body, scope, varScope, cssFile);
-                if (repeated === 'terminal') return false;
+                if (!canExitLoopNormally(repeated)) return false;
                 if (isLoopBreak(repeated)) return false;
                 if (repeated && !isLoopContinue(repeated)) return repeated;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
@@ -2255,7 +2340,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const bodyResult = scan(node.body, loopScope, varScope, cssFile);
-                if (bodyResult === 'terminal') return false;
+                if (!canExitLoopNormally(bodyResult)) return false;
                 if (isLoopBreak(bodyResult)) return false;
                 if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 if (node.update) scan(node.update, loopScope, varScope, cssFile);
@@ -2341,7 +2426,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
                     restoreScopeState(itemState);
                     invalidateSpeculativeWrites(node.body, loopScope);
-                    if (bodyResult === 'terminal') return false;
+                    if (!canExitLoopNormally(bodyResult)) return false;
                     if (isLoopBreak(bodyResult)) return false;
                     if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                     return false;
@@ -2376,7 +2461,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     bindLoopValue(item);
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
-                    if (bodyResult === 'terminal') return false;
+                    if (!canExitLoopNormally(bodyResult)) return false;
                     if (isLoopBreak(bodyResult)) return false;
                     if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
                 }

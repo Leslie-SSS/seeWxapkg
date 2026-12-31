@@ -928,12 +928,30 @@ function stripLeadingBraceStatement(code) {
                 ['return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete', 'void', 'new', 'else', 'do']
                     .includes(wordMatch[1]);
             let controlHeaderBefore = false;
+            let postfixBefore = false;
             if (previousChar === ')') {
                 const before = code.slice(0, i).replace(/\s+$/, '');
-                controlHeaderBefore = /\b(?:if|while|for|with|switch|catch)\s*\([^()]*\)$/.test(before);
+                let parenDepth = 0;
+                let controlKeyword = '';
+                for (let pos = before.length - 1; pos >= 0; pos -= 1) {
+                    const ch = before[pos];
+                    if (ch === ')') parenDepth += 1;
+                    else if (ch === '(') {
+                        parenDepth -= 1;
+                        if (parenDepth === 0) {
+                            const head = before.slice(0, pos).match(/\b(if|while|for|with|switch|catch)\s*$/);
+                            controlKeyword = head ? head[1] : '';
+                            break;
+                        }
+                    }
+                }
+                controlHeaderBefore = Boolean(controlKeyword);
+            } else if (previousChar === '+' || previousChar === '-') {
+                const before = code.slice(0, previous + 1).replace(/\s+$/, '');
+                postfixBefore = /(\+\+|--)$/.test(before);
             }
             const contextAllowsRegex = previous < 0 ||
-                /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar) ||
+                (!postfixBefore && /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar)) ||
                 controlHeaderBefore || Boolean(keywordBefore);
             const regexEnd = contextAllowsRegex ? findRegexLiteralEnd(code, i) : -1;
             if (regexEnd >= 0) {
