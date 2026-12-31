@@ -793,3 +793,17 @@ test('round38: template fallback tracks control blocks, classic for headers, and
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round39: template fallback tracks multi-declarators, params, patterns, and for-await', () => {
+    const cases = [
+        '{ var s = `${(function(await){ return await / 2; })(4) / 3}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ var x = 1, await = 4; return await / 2; })() / 3}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ var {await} = o; return await / 2; })() / 3}`; }\nvar rest=1;',
+        '{ var s = `${(async function(){ for await (const x of y) /}/.test(x); })()}`; var a = 1 / 2; }\nvar rest=1;',
+        '{ var s = `${(()=>{ var await = 4; return await / 2; })() / 3}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+        assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
+    }
+});
