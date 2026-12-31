@@ -902,3 +902,14 @@ test('round44: template fallback handles modifier names, private/generator metho
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
     }
 });
+
+test('round45: template fallback keeps async/generator context across newline after star', () => {
+    const cases = [
+        '{ var s = `head${ ({ async *\n m(){ await /}/ } }) + "${" }tail`; }\nvar rest=1;',
+        '{ var s = `head${ ({ *\n m(){ yield /}/ } }) + "${" }tail`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+        assert.equal(stripLeadingBraceStatement(`${code}\n@@@`), 'var rest=1;\n@@@', code);
+    }
+});

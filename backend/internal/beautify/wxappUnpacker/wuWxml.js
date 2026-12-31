@@ -937,7 +937,7 @@ function skipStringLike(code, start) {
                 if (exprModifierPending) {
                     const pending = exprModifierPending;
                     const between = code.slice(pending.end, i);
-                    if (/[\r\n]/.test(between)) {
+                    if (/[\r\n]/.test(between) && !pending.generator) {
                         exprModifierPending = null;
                     } else if (!(isIdentifierStartAt(code, i) || exprChar === '[' || exprChar === '#' ||
                         exprChar === '"' || exprChar === "'" || exprChar === '`' ||

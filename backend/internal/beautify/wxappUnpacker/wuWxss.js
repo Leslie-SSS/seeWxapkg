@@ -1922,27 +1922,19 @@ function extractStaticStylesheetData(code) {
         return uncertain ? 'maybe' : 'normal';
     }
 
-    function ignoredStatementAlwaysAbrupt(stmt, depth) {
+    function ignoredStatementAlwaysAbrupt(stmt, depth = 0, overrides = null, getEnv = null) {
         if (!stmt || depth > 12) return false;
         if (stmt.type === 'ThrowStatement' || stmt.type === 'ReturnStatement' ||
             stmt.type === 'BreakStatement' || stmt.type === 'ContinueStatement') return true;
-        if (stmt.type === 'BlockStatement') {
-            for (const child of stmt.body || []) {
-                if (ignoredStatementDefinitelyThrows(child, depth)) return true;
-                if (ignoredStatementAlwaysAbrupt(child, depth)) return true;
-            }
-            return false;
-        }
-        if (stmt.type === 'ExpressionStatement') {
-            return ignoredExpressionDefinitelyThrows(stmt.expression, depth);
-        }
-        return false;
+        const completion = ignoredStatementCompletion(stmt, depth, overrides, getEnv);
+        return completion === 'throw' || completion === 'return' ||
+            completion === 'break' || completion === 'continue';
     }
 
     function ignoredStatementsDefinitelyThrow(statements, depth = 0, overrides = null, getEnv = null) {
         for (const statement of statements || []) {
             if (ignoredStatementDefinitelyThrows(statement, depth, overrides, getEnv)) return true;
-            if (ignoredStatementAlwaysAbrupt(statement, depth)) return false;
+            if (ignoredStatementAlwaysAbrupt(statement, depth, overrides, getEnv)) return false;
         }
         return false;
     }
@@ -2226,8 +2218,25 @@ function extractStaticStylesheetData(code) {
             if (declaration.id && declaration.id.type === 'Identifier') {
                 const name = declaration.id.name;
                 if (kind === 'var' && GLOBAL_OBJECT_NAMES.has(name)) {
-                    const isGlobalInit = Boolean(declaration.init) &&
-                        expressionIsGlobalObject(declaration.init);
+                    if (!declaration.init) {
+                        const functionScope = [...localScopes].reverse()
+                            .find(scope => scope.kind === 'function');
+                        if (!functionScope) {
+                            setHelperLocalFromExpression(name, null);
+                            setHelperFunctionOverride(name, null);
+                            return;
+                        }
+                        const hasBinding = (functionScope.params && functionScope.params.has(name)) ||
+                            (functionScope.globalObjectAliases && functionScope.globalObjectAliases.has(name)) ||
+                            (functionScope.shadowedGlobalNames && functionScope.shadowedGlobalNames.has(name)) ||
+                            (functionScope.shadows && functionScope.shadows.has(name)) ||
+                            (functionScope.values && functionScope.values.has(name));
+                        if (!hasBinding) updateGlobalAliasBinding(name, false, 'var');
+                        setHelperLocalFromExpression(name, null);
+                        setHelperFunctionOverride(name, null);
+                        return;
+                    }
+                    const isGlobalInit = expressionIsGlobalObject(declaration.init);
                     updateGlobalAliasBinding(name, isGlobalInit, 'var');
                 }
                 setHelperLocalFromExpression(name, declaration.init || null);
@@ -2671,6 +2680,16 @@ function extractStaticStylesheetData(code) {
                 }
                 const bindLeft = () => {
                     if (statement.left && statement.left.type === 'VariableDeclaration') {
+                        if (statement.left.kind === 'var') {
+                            for (const declaration of statement.left.declarations || []) {
+                                if (declaration.id && declaration.id.type === 'Identifier' &&
+                                    !declaration.init && GLOBAL_OBJECT_NAMES.has(declaration.id.name)) {
+                                    updateGlobalAliasBinding(declaration.id.name, false, 'assign');
+                                    markHelperUnknown(declaration.id.name);
+                                    return null;
+                                }
+                            }
+                        }
                         return walkStatement(statement.left);
                     }
                     if (statement.left && statement.left.type === 'Identifier') {
@@ -2904,6 +2923,18 @@ function extractStaticStylesheetData(code) {
                     const patternNames = collectPatternNames(declaration.id);
                     for (const bindingName of patternNames) {
                         if (!GLOBAL_OBJECT_NAMES.has(bindingName)) continue;
+                        if (statement.kind === 'var' && !declaration.init &&
+                            declaration.id && declaration.id.type === 'Identifier') {
+                            const functionScope = [...localScopes].reverse()
+                                .find(scope => scope.kind === 'function');
+                            if (!functionScope) continue;
+                            const hasBinding = (functionScope.params && functionScope.params.has(bindingName)) ||
+                                (functionScope.globalObjectAliases && functionScope.globalObjectAliases.has(bindingName)) ||
+                                (functionScope.shadowedGlobalNames && functionScope.shadowedGlobalNames.has(bindingName)) ||
+                                (functionScope.shadows && functionScope.shadows.has(bindingName)) ||
+                                (functionScope.values && functionScope.values.has(bindingName));
+                            if (hasBinding) continue;
+                        }
                         const isGlobalInit = declaration.id && declaration.id.type === 'Identifier' &&
                             Boolean(declaration.init) && expressionIsGlobalObject(declaration.init);
                         updateGlobalAliasBinding(
@@ -2978,6 +3009,8 @@ function extractStaticStylesheetData(code) {
                     if (!declaration.init) {
                         for (const bindingName of names) {
                             if (trackedKind(bindingName) === 'none') {
+                                if (statement.kind === 'var' && GLOBAL_OBJECT_NAMES.has(bindingName) &&
+                                    !localScopes.some(scope => scope.kind === 'function')) continue;
                                 declareUninitializedLocal(bindingName, statement.kind === 'var' ? 'var' : 'block');
                             }
                         }
@@ -3663,12 +3696,19 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return {
             scopes: snapshot,
+            knownCallableIteratorMembers: new Set(knownCallableIteratorMembers),
             mutationCheckpoint: mutationLog.length,
             markerInvalidated,
         };
     };
     const restoreScopeState = snapshot => {
         markerInvalidated = snapshot.markerInvalidated;
+        const survivingCallables = new Set();
+        for (const key of snapshot.knownCallableIteratorMembers || []) {
+            if (knownCallableIteratorMembers.has(key)) survivingCallables.add(key);
+        }
+        knownCallableIteratorMembers.clear();
+        for (const key of survivingCallables) knownCallableIteratorMembers.add(key);
         for (const item of snapshot.scopes) {
             for (const key of Object.keys(item.scope.vars)) {
                 if (!Object.prototype.hasOwnProperty.call(item.vars, key)) delete item.scope.vars[key];
@@ -3676,9 +3716,24 @@ function scanStaticStyleCalls(code, options = {}) {
             for (const key of Object.keys(item.vars)) item.scope.vars[key] = item.vars[key];
             item.scope.functions.clear();
             for (const [key, value] of item.functions) item.scope.functions.set(key, value);
-            if (item.iteratorAugmented) item.scope.iteratorAugmented = new Set(item.iteratorAugmented);
+            const currentAugmented = item.scope.iteratorAugmented;
+            const currentKinds = item.scope.iteratorKinds;
+            let nextAugmented = null;
+            let nextKinds = null;
+            if (item.iteratorAugmented) {
+                for (const name of item.iteratorAugmented) {
+                    if (currentAugmented && currentAugmented.has(name)) {
+                        if (!nextAugmented) nextAugmented = new Set();
+                        nextAugmented.add(name);
+                        if (!nextKinds) nextKinds = new Map();
+                        const kind = currentKinds && currentKinds.get(name);
+                        nextKinds.set(name, kind === 'arrayLike' ? 'arrayLike' : 'custom');
+                    }
+                }
+            }
+            if (nextAugmented) item.scope.iteratorAugmented = nextAugmented;
             else delete item.scope.iteratorAugmented;
-            if (item.iteratorKinds) item.scope.iteratorKinds = new Map(item.iteratorKinds);
+            if (nextKinds) item.scope.iteratorKinds = nextKinds;
             else delete item.scope.iteratorKinds;
         }
         while (mutationLog.length > snapshot.mutationCheckpoint) {
@@ -5532,15 +5587,14 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         if (node.type === 'CatchClause') return false;
         if (node.type === 'UnaryExpression' && node.operator === 'delete' &&
-            node.argument && node.argument.type === 'MemberExpression' && node.argument.computed &&
-            node.argument.object && node.argument.object.type === 'Identifier' &&
-            node.argument.property && node.argument.property.type === 'MemberExpression' &&
-            node.argument.property.object && node.argument.property.object.type === 'Identifier' &&
-            node.argument.property.object.name === 'Symbol' &&
-            node.argument.property.property && node.argument.property.property.type === 'Identifier' &&
-            node.argument.property.property.name === 'iterator') {
-            clearIteratorAugmented(scope, node.argument.object.name);
-            return false;
+            node.argument && node.argument.type === 'MemberExpression') {
+            const iteratorTargetName = iteratorMemberObjectName(node.argument);
+            const iteratorTargetKey = iteratorMemberObjectKey(node.argument);
+            if (iteratorTargetName || iteratorTargetKey) {
+                if (iteratorTargetName) clearIteratorAugmented(scope, iteratorTargetName);
+                if (iteratorTargetKey) knownCallableIteratorMembers.delete(iteratorTargetKey);
+                return false;
+            }
         }
         if (node.type === 'SequenceExpression') {
             for (const expression of node.expressions || []) {
