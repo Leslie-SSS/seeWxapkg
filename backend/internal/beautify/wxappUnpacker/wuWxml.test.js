@@ -665,11 +665,17 @@ test('stripLeadingBraceStatement handles regex after control blocks and nested t
         '{ "./a": function(){ if (foo(a)) /}/.test(z); } }\nvar rest=1;',
         '{ "./a": function(){ if ((a) && b) /}/.test(z); } }\nvar rest=1;',
         '{ "./a": function(){ i++ / 2; function f(){ return 1 / 2; } } }\nvar rest=1;',
+        '{ x = a+++ /}/.test(z); }\nvar rest=1;',
+        '{ x = a--- /}/.test(z); }\nvar rest=1;',
     ];
     for (const code of cases) {
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
     }
     assert.equal(stripLeadingBraceStatement('`a${`{`}``;\nvar rest=1;'), '`a${`{`}``;\nvar rest=1;');
+    assert.equal(
+        stripLeadingBraceStatement('{ x.if(bar(a)) / 2; } var y=1/2; var rest=1;'),
+        'var y=1/2; var rest=1;'
+    );
 });
 
 test('stripLeadingBraceStatement skips regex literals containing braces', () => {

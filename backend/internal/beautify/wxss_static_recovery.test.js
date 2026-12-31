@@ -1955,6 +1955,68 @@ test('round29: local _C alias to shared stylesheet survives an outer _C binding'
   assert.deepEqual(table['./a.wxss'], ['.', [1], 'a{}']);
 });
 
+test('round30: loop terminals preserve return/throw, continue, and break-exit reachability', async () => {
+  const cases = [
+    ['function f(){ while(true){ return; } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ while(true){ throw new Error("x"); } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ for(;;){ return; } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"dead{}"]); } f();', /sibling/, /dead/],
+    ['for (var i=0;i<3;i++){ continue; } if (i===3) __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]);', /after/, /sibling/],
+    ['var i=0; while(i<3){ i++; continue; } if (i===3) __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]);', /after/, /sibling/],
+    ['function f(){ do { if(window.flag){break;} else {continue;} } while(false); __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+    ['var i=0; while(i<3){ i++; if(window.flag){break;} else {continue;} } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]);', /after/, /sibling/],
+    ['function f(){ while(true){ if(window.flag){break;} else {return;} } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+    ['function f(){ for(;;){ if(window.flag){break;} else {throw 1;} } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round30-loop-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test('round30: local _C alias shadows outer _C without clobbering its styles', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+    '(function(){ var _C; _C = __COMMON_STYLESHEETS__ || {}; _C["./extra.wxss"] = [".", [1], "extra{}"]; })();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table).sort(), ['./common.wxss', './extra.wxss', './page.wxss']);
+  assert.deepEqual(table['./page.wxss'], ['.', [1], 'page{}']);
+});
+
+test('round30: chained top-level alias reassignment detaches from shared table', () => {
+  const table = _internals.extractStaticStylesheetData([
+    'var _C = {"./real.wxss": [".", [1], "real{}"]};',
+    'var a = _C;',
+    'var b = a;',
+    'b = {"./decoy.wxss": [".", [1], "decoy{}"]};',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(table), ['./real.wxss']);
+});
+
 test('idle I/O callbacks run immediately through CntEvent.check', () => {
   const event = new wu.CntEvent();
   const calls = [];

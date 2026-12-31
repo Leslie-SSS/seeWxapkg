@@ -230,23 +230,31 @@ function extractStaticStylesheetData(code) {
             }
         }
     }
-    // Any top-level name assigned `name = <table>` participates in the shared
-    // table alias graph, so a later `name = { ... }` must detach that alias.
-    const reboundTracked = new Set();
+    // Top-level names assigned from a shared table (directly or through a
+    // chain of aliases) participate in the alias graph, so a later
+    // `name = { ... }` must detach that alias instead of merging into `_C`.
+    const aliasGraph = new Set(initialTracked);
+    const topLevelAssignments = [];
     for (const statement of program.body) {
         if (statement.type !== 'ExpressionStatement') continue;
         const expression = statement.expression;
         if (expression && expression.type === 'AssignmentExpression' &&
-            expression.operator === '=' && expression.left.type === 'Identifier' &&
-            aliasIdentifiers(expression.right).some(alias => isInitiallyTracked(alias))) {
-            reboundTracked.add(expression.left.name);
+            expression.operator === '=' && expression.left.type === 'Identifier') {
+            topLevelAssignments.push({name: expression.left.name, value: expression.right});
         }
     }
-    for (const binding of bindingCandidates) {
-        if (aliasIdentifiers(binding.value).some(alias => isInitiallyTracked(alias))) {
-            reboundTracked.add(binding.name);
+    let graphChanged = true;
+    while (graphChanged) {
+        graphChanged = false;
+        for (const binding of [...bindingCandidates, ...topLevelAssignments]) {
+            if (aliasIdentifiers(binding.value).some(alias => aliasGraph.has(alias)) &&
+                !aliasGraph.has(binding.name)) {
+                aliasGraph.add(binding.name);
+                graphChanged = true;
+            }
         }
     }
+    const reboundTracked = new Set([...aliasGraph].filter(name => !initialTracked.has(name)));
 
     const env = Object.create(null);
     const localScopes = [];
@@ -704,7 +712,20 @@ function extractStaticStylesheetData(code) {
                 if (scope.pendingTracked && scope.pendingTracked.has(name)) {
                     const aliases = aliasIdentifiers(assignment.right);
                     const aliasesTracked = aliases.some(alias => alias !== name && isTracked(alias) && hasOwn(env, alias));
-                    if (hasOwn(env, name) && !aliasesTracked) return;
+                    if (aliasesTracked || hasOwn(env, name)) {
+                        try {
+                            const value = evaluateStylesheetInitializer(assignment.right, name, env);
+                            if (Array.isArray(value) || (value && typeof value === 'object')) {
+                                markAlias(name, value, 'assign');
+                                scope.pendingTracked.delete(name);
+                                if (scope.shadows) scope.shadows.delete(name);
+                                return;
+                            }
+                        } catch (error) {
+                            // A dynamic alias cannot expand the static table safely.
+                        }
+                        if (hasOwn(env, name)) return;
+                    }
                     scope.pendingTracked.delete(name);
                     if (scope.shadows) scope.shadows.delete(name);
                     clearLocalValue(name);
@@ -1893,11 +1914,59 @@ function scanStaticStyleCalls(code, options = {}) {
             String(result).startsWith('break:') || String(result).startsWith('continue:');
     }
 
-    function canExitLoopNormally(result) {
-        // A loop body that always breaks/continues an outer label cannot repeat
-        // and finish normally; unlabeled jumps are handled by isLoopBreak/Continue.
-        return !result || result === 'terminal' ||
-            (isJumpResult(result) && String(result).includes(':'));
+    function resultOutcomes(result) {
+        if (result === true) return ['return'];
+        if (result === 'throw') return ['throw'];
+        if (typeof result === 'string' && result.startsWith('terminal:')) {
+            return result.slice('terminal:'.length).split(',').filter(Boolean);
+        }
+        if (result === 'terminal') return ['return', 'throw', 'break', 'continue'];
+        if (isJumpResult(result)) return [String(result)];
+        return [];
+    }
+
+    function makeTerminalResult(outcomes) {
+        const unique = [...new Set(outcomes.filter(Boolean))].sort();
+        if (unique.length === 1) {
+            const [only] = unique;
+            if (only === 'return') return true;
+            if (only === 'throw' || isJumpResult(only)) return only;
+        }
+        return unique.length ? 'terminal:' + unique.join(',') : 'terminal';
+    }
+
+    function isTerminalResult(result) {
+        return typeof result === 'string' &&
+            (result === 'terminal' || result.startsWith('terminal:'));
+    }
+
+    function classifyTerminalLoopResult(result, loopLabels, constantTrue) {
+        const outcomes = resultOutcomes(result);
+        const inLoop = label => Boolean(loopLabels && loopLabels.has(label));
+        let hasBreak = false;
+        let hasContinue = false;
+        let hasReturnOrThrow = false;
+        let hasOuterJump = false;
+        for (const outcome of outcomes) {
+            if (outcome === 'break') hasBreak = true;
+            else if (outcome === 'continue') hasContinue = true;
+            else if (outcome.startsWith('break:')) {
+                if (inLoop(outcome.slice(6))) hasBreak = true;
+                else hasOuterJump = true;
+            } else if (outcome.startsWith('continue:')) {
+                if (inLoop(outcome.slice(9))) hasContinue = true;
+                else hasOuterJump = true;
+            } else {
+                hasReturnOrThrow = true;
+            }
+        }
+        if (hasBreak) return 'exit';
+        if (hasReturnOrThrow) {
+            if (hasContinue) return constantTrue ? 'propagate' : 'normal';
+            return 'propagate';
+        }
+        if (hasOuterJump) return constantTrue || !hasContinue ? 'propagate' : 'normal';
+        return 'normal';
     }
 
     function scanBlockStatements(statements, scope, varScope, cssFile) {
@@ -2103,12 +2172,10 @@ function scanStaticStyleCalls(code, options = {}) {
             restoreScopeState(branchState);
             if (consequentResult && alternateResult) {
                 if (consequentResult === alternateResult) return consequentResult;
-                const nonJump = result => !isJumpResult(result);
-                if (nonJump(consequentResult) && nonJump(alternateResult)) {
-                    if (consequentResult === 'terminal' || alternateResult === 'terminal') return 'terminal';
-                    return consequentResult === 'throw' || alternateResult === 'throw' ? 'throw' : true;
-                }
-                return 'terminal';
+                return makeTerminalResult([
+                    ...resultOutcomes(consequentResult),
+                    ...resultOutcomes(alternateResult),
+                ]);
             }
             return false;
         }
@@ -2245,6 +2312,14 @@ function scanStaticStyleCalls(code, options = {}) {
                 (loopLabels && String(result).startsWith('break:') && loopLabels.has(String(result).slice(6)));
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
+            const constantTrue = Boolean(node.test && node.test.type === 'Literal' && node.test.value === true);
+            const handleBody = result => {
+                if (!result) return 'continue';
+                if (isLoopBreak(result)) return 'exit';
+                if (isLoopContinue(result)) return 'continue';
+                if (isTerminalResult(result)) return classifyTerminalLoopResult(result, loopLabels, constantTrue);
+                return 'propagate';
+            };
             let iterations = 0;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
                 if (!consumeLoopIteration()) {
@@ -2252,9 +2327,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const bodyResult = scan(node.body, scope, varScope, cssFile);
-                if (!canExitLoopNormally(bodyResult)) return false;
-                if (isLoopBreak(bodyResult)) return false;
-                if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
+                const action = handleBody(bodyResult);
+                if (action === 'exit') return false;
+                if (action === 'propagate') return bodyResult;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!nextCondition.known) return false;
@@ -2269,11 +2344,19 @@ function scanStaticStyleCalls(code, options = {}) {
                 (loopLabels && String(result).startsWith('break:') && loopLabels.has(String(result).slice(6)));
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
+            const constantTrue = Boolean(node.test && node.test.type === 'Literal' && node.test.value === true);
+            const handleBody = result => {
+                if (!result) return 'continue';
+                if (isLoopBreak(result)) return 'exit';
+                if (isLoopContinue(result)) return 'continue';
+                if (isTerminalResult(result)) return classifyTerminalLoopResult(result, loopLabels, constantTrue);
+                return 'propagate';
+            };
             if (!consumeLoopIteration()) return false;
             const bodyResult = scan(node.body, scope, varScope, cssFile);
-            if (!canExitLoopNormally(bodyResult)) return false;
-            if (isLoopBreak(bodyResult)) return false;
-            if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
+            const initialAction = handleBody(bodyResult);
+            if (initialAction === 'exit') return false;
+            if (initialAction === 'propagate') return bodyResult;
             scan(node.test, scope, varScope, cssFile);
             const condition = evaluateKnownCondition(node.test, scopeEnv(scope));
             if (condition.known && !condition.value) return false;
@@ -2285,9 +2368,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const repeated = scan(node.body, scope, varScope, cssFile);
-                if (!canExitLoopNormally(repeated)) return false;
-                if (isLoopBreak(repeated)) return false;
-                if (repeated && !isLoopContinue(repeated)) return repeated;
+                const repeatedAction = handleBody(repeated);
+                if (repeatedAction === 'exit') return false;
+                if (repeatedAction === 'propagate') return repeated;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!nextCondition.known) return false;
@@ -2317,6 +2400,15 @@ function scanStaticStyleCalls(code, options = {}) {
                 (loopLabels && String(result).startsWith('break:') && loopLabels.has(String(result).slice(6)));
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
+            const constantTrue = !node.test ||
+                (node.test.type === 'Literal' && node.test.value === true);
+            const handleBody = result => {
+                if (!result) return 'continue';
+                if (isLoopBreak(result)) return 'exit';
+                if (isLoopContinue(result)) return 'continue';
+                if (isTerminalResult(result)) return classifyTerminalLoopResult(result, loopLabels, constantTrue);
+                return 'propagate';
+            };
             let iterations = 0;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
                 const condition = node.test
@@ -2340,9 +2432,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     return false;
                 }
                 const bodyResult = scan(node.body, loopScope, varScope, cssFile);
-                if (!canExitLoopNormally(bodyResult)) return false;
-                if (isLoopBreak(bodyResult)) return false;
-                if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
+                const action = handleBody(bodyResult);
+                if (action === 'exit') return false;
+                if (action === 'propagate') return bodyResult;
                 if (node.update) scan(node.update, loopScope, varScope, cssFile);
                 iterations += 1;
             }
@@ -2397,6 +2489,13 @@ function scanStaticStyleCalls(code, options = {}) {
                 (loopLabels && String(result).startsWith('break:') && loopLabels.has(String(result).slice(6)));
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
+            const handleBody = result => {
+                if (!result) return 'continue';
+                if (isLoopBreak(result)) return 'exit';
+                if (isLoopContinue(result)) return 'continue';
+                if (isTerminalResult(result)) return classifyTerminalLoopResult(result, loopLabels, false);
+                return 'propagate';
+            };
             if (node.left) {
                 if (node.left.type === 'VariableDeclaration') {
                     const lexical = node.left.kind === 'let' || node.left.kind === 'const';
@@ -2426,9 +2525,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
                     restoreScopeState(itemState);
                     invalidateSpeculativeWrites(node.body, loopScope);
-                    if (!canExitLoopNormally(bodyResult)) return false;
-                    if (isLoopBreak(bodyResult)) return false;
-                    if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
+                    const action = handleBody(bodyResult);
+                    if (action === 'exit') return false;
+                    if (action === 'propagate') return bodyResult;
                     return false;
                 }
                 const bindLoopValue = value => {
@@ -2461,9 +2560,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     bindLoopValue(item);
                     const bodyResult = scan(node.body, loopScope, varScope, cssFile);
-                    if (!canExitLoopNormally(bodyResult)) return false;
-                    if (isLoopBreak(bodyResult)) return false;
-                    if (bodyResult && !isLoopContinue(bodyResult)) return bodyResult;
+                    const action = handleBody(bodyResult);
+                    if (action === 'exit') return false;
+                    if (action === 'propagate') return bodyResult;
                 }
                 return false;
             }

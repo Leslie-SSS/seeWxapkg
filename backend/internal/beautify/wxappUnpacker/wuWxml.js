@@ -930,7 +930,7 @@ function stripLeadingBraceStatement(code) {
             let controlHeaderBefore = false;
             let postfixBefore = false;
             if (previousChar === ')') {
-                const before = code.slice(0, i).replace(/\s+$/, '');
+                const before = code.slice(0, previous + 1);
                 let parenDepth = 0;
                 let controlKeyword = '';
                 for (let pos = before.length - 1; pos >= 0; pos -= 1) {
@@ -939,16 +939,23 @@ function stripLeadingBraceStatement(code) {
                     else if (ch === '(') {
                         parenDepth -= 1;
                         if (parenDepth === 0) {
-                            const head = before.slice(0, pos).match(/\b(if|while|for|with|switch|catch)\s*$/);
-                            controlKeyword = head ? head[1] : '';
+                            const head = before.slice(0, pos).match(/([A-Za-z_$][\w$]*)\s*$/);
+                            if (head && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(head[1])) {
+                                const beforeWord = before[head.index - 1];
+                                if (!beforeWord || !/[\w$.]/.test(beforeWord)) controlKeyword = head[1];
+                            }
                             break;
                         }
                     }
                 }
                 controlHeaderBefore = Boolean(controlKeyword);
             } else if (previousChar === '+' || previousChar === '-') {
-                const before = code.slice(0, previous + 1).replace(/\s+$/, '');
-                postfixBefore = /(\+\+|--)$/.test(before);
+                let runLength = 0;
+                for (let pos = previous; pos >= 0 && code[pos] === previousChar; pos -= 1) runLength += 1;
+                if (runLength === 2) {
+                    const beforeRun = previous - runLength >= 0 ? code[previous - runLength] : '';
+                    postfixBefore = /[\w$)\]]/.test(beforeRun);
+                }
             }
             const contextAllowsRegex = previous < 0 ||
                 (!postfixBefore && /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar)) ||
