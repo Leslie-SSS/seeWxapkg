@@ -4823,3 +4823,47 @@ test('round70: generator constant nullish paths and spread key snapshots match r
   const source = 'var s=Symbol.for("late");var o={get a(){o[s]=1;return 2;}};var r={...o};return Object.getOwnPropertySymbols(r).length;';
   assert.equal(new Function(combineParseableScripts([source]))(), 0);
 });
+
+test('round71: generator constant tracking and lexical undefined TDZ match runtime', async () => {
+  const loop = fn => `var x={};x[Symbol.iterator]=${fn};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const catchLoop = fn => `var x={};x[Symbol.iterator]=${fn};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('function*(){return (null ?? (yield 1));}'), /^\.body\{\}\.after\{\}$/],
+    [loop('function*(){return (-1 ? (yield 1) : 0);}'), /^\.body\{\}\.after\{\}$/],
+    [loop('function*(){var a=0;a=1;return (a && (yield 1));}'), /^\.body\{\}\.after\{\}$/],
+    [loop('function*(){return (-1 && (yield 1));}'), /^\.body\{\}\.after\{\}$/],
+    [loop('function*(){var a=0;a++;return (a ? (yield 1) : 0);}'), /^\.body\{\}\.after\{\}$/],
+    [loop('function*(){var a=0;return (a=1, a ? (yield 1) : 0);}'), /^\.body\{\}\.after\{\}$/],
+    [loop('function*(){var a=0;var b=(a=1);return (a ? (yield 1) : 0);}'), /^\.body\{\}\.after\{\}$/],
+    [catchLoop('function*(){let undefined=null;return undefined.x;}'), /^\.caught\{\}\.after\{\}$/],
+    [catchLoop('function(){var y=undefined.x;let undefined={foo:1};return {next:function(){return {done:true};}};}'), /^\.caught\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round71-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
