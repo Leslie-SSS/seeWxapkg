@@ -8,6 +8,7 @@ const {relativeContained, resolveContained} = require('./wuPaths.js');
 const diagnostics = require('./wuDiagnostics.js');
 
 const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+const GLOBAL_OBJECT_NAMES = new Set(['window', 'globalThis', 'self', 'global']);
 
 function collectPatternNames(pattern, names = []) {
     if (!pattern) return names;
@@ -219,14 +220,18 @@ function extractStaticStylesheetData(code) {
     const topLevelBoundNames = new Set(topLevelBindings.map(binding => binding.name));
     const nonFunctionBindings = [];
     const nonFunctionAssignments = [];
+    const topLevelFunctionNames = new Set();
     const visitTopLevel = node => {
         if (!node || typeof node !== 'object') return;
         if (Array.isArray(node)) {
             for (const item of node) visitTopLevel(item);
             return;
         }
-        if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
-            node.type === 'ArrowFunctionExpression') return;
+        if (node.type === 'FunctionDeclaration') {
+            if (node.id && node.id.type === 'Identifier') topLevelFunctionNames.add(node.id.name);
+            return;
+        }
+        if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return;
         if (node.type === 'VariableDeclaration') {
             for (const declaration of node.declarations || []) {
                 if (declaration.id && declaration.id.type === 'Identifier') {
@@ -308,6 +313,7 @@ function extractStaticStylesheetData(code) {
     const UNKNOWN_LOCAL = Symbol('unknown-local-value');
     const MAX_EXTRACT_INVOCATIONS_PER_FUNCTION = 1024;
     const rootLocalValues = new Map();
+    const rootGlobalObjectAliases = new Set();
     const activeExtractFunctions = new Set();
     const extractInvocationCache = new Map();
     const extractObjectIds = new WeakMap();
@@ -556,22 +562,74 @@ function extractStaticStylesheetData(code) {
         return null;
     }
 
-    function isUnshadowedGlobalObjectName(name) {
-        if (name !== 'window' && name !== 'globalThis' && name !== 'self' && name !== 'global') return false;
-        if (topLevelBoundNames.has(name)) return false;
-        if (rootLocalValues.has(name)) return false;
+    function bindingNameIsGlobalObjectAlias(name) {
+        if (!GLOBAL_OBJECT_NAMES.has(name)) return false;
         for (let index = localScopes.length - 1; index >= 0; index -= 1) {
             const scope = localScopes[index];
+            if (scope.globalObjectAliases && scope.globalObjectAliases.has(name)) return true;
             if (scope.shadows && scope.shadows.has(name)) return false;
             if (scope.aliases && scope.aliases.has(name)) return false;
             if (scope.params && scope.params.has(name)) return false;
             if (scope.values && scope.values.has(name)) return false;
         }
+        if (rootGlobalObjectAliases.has(name)) return true;
+        if (rootLocalValues.has(name)) return false;
+        if (topLevelFunctionNames.has(name)) return false;
         return true;
+    }
+
+    function expressionIsGlobalObject(node) {
+        if (!node) return false;
+        if (node.type === 'Identifier') return bindingNameIsGlobalObjectAlias(node.name);
+        if (node.type === 'ThisExpression') return true;
+        if (node.type === 'ConditionalExpression') {
+            return expressionIsGlobalObject(node.consequent) && expressionIsGlobalObject(node.alternate);
+        }
+        if (node.type === 'LogicalExpression') {
+            if (node.operator === '||' || node.operator === '??') {
+                return expressionIsGlobalObject(node.left) || expressionIsGlobalObject(node.right);
+            }
+            if (node.operator === '&&') return expressionIsGlobalObject(node.right);
+        }
+        return false;
+    }
+
+    function updateGlobalAliasBinding(name, isGlobal, location = 'assign') {
+        if (!GLOBAL_OBJECT_NAMES.has(name)) return;
+        let scope = null;
+        if (location === 'var' || location === 'function' || location === 'assign') {
+            for (let index = localScopes.length - 1; index >= 0; index -= 1) {
+                if (localScopes[index].kind === 'function') {
+                    scope = localScopes[index];
+                    break;
+                }
+            }
+        } else if (localScopes.length > 0) {
+            scope = localScopes[localScopes.length - 1];
+        }
+        const apply = target => {
+            if (!target.globalObjectAliases) target.globalObjectAliases = new Set();
+            if (isGlobal) target.globalObjectAliases.add(name);
+            else target.globalObjectAliases.delete(name);
+        };
+        if (scope) apply(scope);
+        else if (isGlobal) rootGlobalObjectAliases.add(name);
+        else rootGlobalObjectAliases.delete(name);
+    }
+
+    function isUnshadowedGlobalObjectName(name) {
+        return GLOBAL_OBJECT_NAMES.has(name) && bindingNameIsGlobalObjectAlias(name);
     }
 
     function resolveSharedArgumentValue(node) {
         if (!node) return null;
+        if (node.type === 'LogicalExpression' && (node.operator === '||' || node.operator === '??')) {
+            const leftShared = resolveSharedArgumentValue(node.left);
+            if (leftShared) return leftShared;
+        }
+        if (node.type === 'SequenceExpression' && node.expressions && node.expressions.length > 0) {
+            return resolveSharedArgumentValue(node.expressions[node.expressions.length - 1]);
+        }
         let value;
         let known = false;
         try {
@@ -811,6 +869,9 @@ function extractStaticStylesheetData(code) {
         }
         if (assignment.left.type === 'Identifier') {
             const name = assignment.left.name;
+            if (GLOBAL_OBJECT_NAMES.has(name)) {
+                updateGlobalAliasBinding(name, assignment.operator === '=' && expressionIsGlobalObject(assignment.right), 'assign');
+            }
             const functionScopes = [...localScopes].reverse().filter(scope => scope.kind === 'function');
             if (functionScopes.some(scope => scope.blockedTracked && scope.blockedTracked.has(name))) return;
             for (const scope of functionScopes) {
@@ -1078,6 +1139,7 @@ function extractStaticStylesheetData(code) {
         const innerShadowed = new Set(shadowed);
         const parameterAliases = new Set();
         const parameterShadows = new Set();
+        const paramGlobalObjectAliases = new Set();
         const savedEnvBindings = new Map();
         const sharedParamValues = new Map();
 
@@ -1089,6 +1151,9 @@ function extractStaticStylesheetData(code) {
             const argument = args[index] || null;
             if (target && target.type === 'Identifier') {
                 const effectiveArgument = argument || (param.type === 'AssignmentPattern' ? param.right : null);
+                if (GLOBAL_OBJECT_NAMES.has(target.name) && expressionIsGlobalObject(effectiveArgument)) {
+                    paramGlobalObjectAliases.add(target.name);
+                }
                 try {
                     const argumentValue = resolveSharedArgumentValue(effectiveArgument);
                     if (argumentValue) {
@@ -1167,6 +1232,7 @@ function extractStaticStylesheetData(code) {
             blockedTracked,
             params: parameterNames,
             paramSharedAliases,
+            globalObjectAliases: paramGlobalObjectAliases,
         });
         for (let index = 0; index < params.length; index += 1) {
             const param = params[index];
@@ -1276,6 +1342,15 @@ function extractStaticStylesheetData(code) {
             }
             if (statement.type === 'VariableDeclaration') {
                 for (const declaration of statement.declarations) {
+                    if (declaration.id && declaration.id.type === 'Identifier' &&
+                        GLOBAL_OBJECT_NAMES.has(declaration.id.name)) {
+                        const isGlobalInit = Boolean(declaration.init) && expressionIsGlobalObject(declaration.init);
+                        updateGlobalAliasBinding(
+                            declaration.id.name,
+                            isGlobalInit,
+                            statement.kind === 'var' ? 'var' : 'block'
+                        );
+                    }
                     if (declaration.init) processIIFE(declaration.init, shadowed);
                     const names = collectPatternNames(declaration.id);
                     if (declaration.id && declaration.id.type === 'Identifier' && declaration.init &&
@@ -2985,9 +3060,14 @@ function scanStaticStyleCalls(code, options = {}) {
                     } else if (typeof value === 'function') {
                         definitelyThrows = true;
                     } else {
-                        // Plain objects are not iterable and throw before the body executes.
+                        // Plain objects, regexps, and dates are not iterable and throw before the body executes.
                         const iterableTag = Object.prototype.toString.call(value);
-                        if (iterableTag === '[object Object]') definitelyThrows = true;
+                        if (iterableTag === '[object Object]' || iterableTag === '[object RegExp]' ||
+                            iterableTag === '[object Date]' || iterableTag === '[object Error]' ||
+                            iterableTag === '[object Number]' || iterableTag === '[object Boolean]' ||
+                            iterableTag === '[object Symbol]' || iterableTag === '[object BigInt]') {
+                            definitelyThrows = true;
+                        }
                     }
                 }
             }
@@ -3004,6 +3084,12 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (isTerminalResult(result)) return classifyTerminalLoopResult(result, loopLabels, false);
                 return 'propagate';
             };
+            if (node.right) scan(node.right, scope, varScope, cssFile);
+            if (definitelyThrows) {
+                markThrowUpward();
+                return 'throw';
+            }
+            if (definitelyEmpty) return false;
             if (node.left) {
                 if (node.left.type === 'VariableDeclaration') {
                     const lexical = node.left.kind === 'let' || node.left.kind === 'const';
@@ -3025,12 +3111,6 @@ function scanStaticStyleCalls(code, options = {}) {
                     scan(node.left, scope, varScope, cssFile);
                 }
             }
-            if (node.right) scan(node.right, scope, varScope, cssFile);
-            if (definitelyThrows) {
-                markThrowUpward();
-                return 'throw';
-            }
-            if (definitelyEmpty) return false;
             if (definitelyNonEmpty) {
                 if (!knownItems || knownItems.length > MAX_STATIC_LOOP_ITERATIONS) {
                     const itemState = snapshotScopeState(loopScope);

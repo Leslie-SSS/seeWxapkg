@@ -780,3 +780,16 @@ test('round37: leading brace stripping preserves trailing unary statements and f
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round38: template fallback tracks control blocks, classic for headers, and contextual keywords', () => {
+    const cases = [
+        '{ var s = `${(()=>{ if (x) {} /}/.test(z); return 1; })() + "`"}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ var of = 4; for (let i = 0; i < of / 2; i++) { } })()}`; var a = 1 / 2; }\nvar rest=1;',
+        '{ var s = `${(async function(){ await /}/.test(x); })()}`; var a = 1 / 2; }\nvar rest=1;',
+        '{ var s = `${(function*(){ yield /}/.test(x); })()}`; var a = 1 / 2; }\nvar rest=1;',
+        '{ var s = `${(()=>{ var await = 4; return await / 2; })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

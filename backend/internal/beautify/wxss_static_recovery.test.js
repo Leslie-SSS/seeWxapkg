@@ -2480,6 +2480,94 @@ test('round37: shadowed globals, shared parameter reassignment, loop call dedupe
   }
 });
 
+test('round38: global-object alias tracking, loop target preservation, and deterministic builtin throws', async () => {
+  const base = [
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+  ];
+  const extract = lines => Object.keys(_internals.extractStaticStylesheetData(lines.join('\n'))).sort();
+
+  assert.deepEqual(extract([
+    ...base,
+    '(function(window){ (function(_C){ _C["./extra.wxss"] = [".", [1], "extra{}"]; })(window.__COMMON_STYLESHEETS__); })(window);',
+  ]), ['./common.wxss', './extra.wxss', './page.wxss']);
+
+  assert.deepEqual(extract([
+    'if (false) { var window = {__COMMON_STYLESHEETS__: {}}; }',
+    ...base,
+    '(function(_C){ _C["./extra.wxss"] = [".", [1], "extra{}"]; })(window.__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './extra.wxss', './page.wxss']);
+
+  assert.deepEqual(extract([
+    ...base,
+    'function window(){}',
+    '(function(_C){ _C["./evil.wxss"] = [".", [1], "evil{}"]; })(window.__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './page.wxss']);
+
+  assert.deepEqual(extract([
+    ...base,
+    'var window = {__COMMON_STYLESHEETS__: {}};',
+    '(function(_C){ _C["./evil.wxss"] = [".", [1], "evil{}"]; })(window.__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './page.wxss']);
+
+  assert.deepEqual(extract([
+    ...base,
+    '(function(window){ (function(_C){ _C["./evil.wxss"] = [".", [1], "evil{}"]; })(window.__COMMON_STYLESHEETS__); })({__COMMON_STYLESHEETS__:{}});',
+  ]), ['./common.wxss', './page.wxss']);
+
+  assert.deepEqual(extract([
+    ...base,
+    'var global = window;',
+    '(function(_C){ _C["./extra.wxss"] = [".", [1], "extra{}"]; })(global.__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './extra.wxss', './page.wxss']);
+
+  assert.deepEqual(extract([
+    ...base,
+    'var self = this;',
+    '(function(_C){ _C["./extra.wxss"] = [".", [1], "extra{}"]; })(self.__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './extra.wxss', './page.wxss']);
+
+  assert.deepEqual(extract([
+    ...base,
+    '(function(_C){ _C = window.__COMMON_STYLESHEETS__ || {}; _C["./extra.wxss"] = [".", [1], "extra{}"]; })(__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './extra.wxss', './page.wxss']);
+
+  const cases = [
+    ['function f(){ setCssToHead([".", [1], "inside{}"]); } try { for (var f of null) {} } catch(e) {} f();', /inside/, /sibling/],
+    ['function f(){ setCssToHead([".", [1], "inside{}"]); } try { for (var f of []) {} } catch(e) {} f();', /inside/, /sibling/],
+    ['function f(){ setCssToHead([".", [1], "inside{}"]); } try { for (var f in {}) {} } catch(e) {} f();', /inside/, /sibling/],
+    ['try { for (const x of /a/) {} setCssToHead([".", [1], "dead{}"]); } catch(e) { setCssToHead([".", [1], "caught{}"]); } setCssToHead([".", [1], "after{}"]);', /caught[\s\S]*after/, /dead|sibling/],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round38-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
+
 test('idle I/O callbacks run immediately through CntEvent.check', () => {
   const event = new wu.CntEvent();
   const calls = [];

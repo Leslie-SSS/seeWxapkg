@@ -854,8 +854,11 @@ function skipStringLike(code, start) {
             let depth = 1;
             let exprExpectValue = true;
             let exprExpectProperty = false;
+            let exprBlockExpected = false;
+            let exprExpectDeclarator = false;
             let exprLastIdentifier = '';
             let exprLastWasProperty = false;
+            const exprDeclared = new Set();
             const exprBraceStack = [];
             const exprParenStack = [];
             while (i < code.length && depth > 0) {
@@ -876,11 +879,14 @@ function skipStringLike(code, start) {
                     continue;
                 }
                 const exprPropertyExpected = exprExpectProperty;
+                const exprBlockExpectedHere = exprBlockExpected;
                 exprExpectProperty = false;
+                exprBlockExpected = false;
                 if (exprChar === '"' || exprChar === "'" || exprChar === '`') {
                     i = skipStringLike(code, i);
                     exprExpectValue = false;
                     exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
                     continue;
                 }
                 if (exprChar === '/') {
@@ -890,12 +896,14 @@ function skipStringLike(code, start) {
                             i = regexEnd;
                             exprExpectValue = false;
                             exprLastIdentifier = '';
+                            exprExpectDeclarator = false;
                             continue;
                         }
                     }
                     i += 1;
                     exprExpectValue = true;
                     exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
                     continue;
                 }
                 if (isIdentifierStartAt(code, i)) {
@@ -908,13 +916,22 @@ function skipStringLike(code, start) {
                     }
                     const word = code.slice(startIndex, end);
                     const wasProperty = exprPropertyExpected;
+                    const expectDeclName = exprExpectDeclarator;
+                    exprExpectDeclarator = false;
+                    if (word === 'var' || word === 'let' || word === 'const') {
+                        exprExpectDeclarator = true;
+                    } else if (expectDeclName) {
+                        exprDeclared.add(word);
+                    }
                     const exprParenTop = exprParenStack.length ? exprParenStack[exprParenStack.length - 1] : null;
                     const forOfOperator = word === 'of' && !wasProperty && exprParenTop &&
-                        exprParenTop.control && exprParenTop.keyword === 'for';
+                        exprParenTop.control && exprParenTop.keyword === 'for' && !exprParenTop.hasSemicolon;
+                    const contextualKeyword = (word === 'await' || word === 'yield') &&
+                        !wasProperty && !exprDeclared.has(word);
                     i = end;
                     exprLastIdentifier = word;
                     exprLastWasProperty = wasProperty;
-                    exprExpectValue = forOfOperator ||
+                    exprExpectValue = forOfOperator || contextualKeyword ||
                         (!wasProperty && REGEX_PRECEDING_KEYWORDS.has(word));
                     continue;
                 }
@@ -925,13 +942,15 @@ function skipStringLike(code, start) {
                     i = end;
                     exprExpectValue = false;
                     exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
                     continue;
                 }
                 if (exprChar === '{') {
-                    exprBraceStack.push(exprExpectValue ? 'object' : 'block');
+                    exprBraceStack.push(exprExpectValue && !exprBlockExpectedHere ? 'object' : 'block');
                     depth += 1;
                     exprExpectValue = true;
                     exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
                 } else if (exprChar === '}') {
                     const closedKind = exprBraceStack.pop() || 'block';
                     depth -= 1;
@@ -945,27 +964,48 @@ function skipStringLike(code, start) {
                     exprParenStack.push({
                         control: CONTROL_HEADER_KEYWORDS.has(exprLastIdentifier) && !exprLastWasProperty,
                         keyword: exprLastIdentifier,
+                        hasSemicolon: false,
                     });
                     exprExpectValue = true;
-                    exprLastIdentifier = '';
-                } else if (exprChar === ')') {
-                    const closedParen = exprParenStack.pop();
-                    exprExpectValue = Boolean(closedParen && closedParen.control);
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
+                } else if (exprChar === ')') {
+                    const closedParen = exprParenStack.pop();
+                    const closedControl = Boolean(closedParen && closedParen.control);
+                    exprExpectValue = closedControl;
+                    exprBlockExpected = closedControl;
+                    exprExpectProperty = false;
+                    exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
+                } else if (exprChar === '[') {
+                    exprExpectValue = true;
+                    exprExpectProperty = false;
+                    exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
                 } else if (exprChar === ']') {
                     exprExpectValue = false;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
+                } else if (exprChar === ';') {
+                    const topParen = exprParenStack.length ? exprParenStack[exprParenStack.length - 1] : null;
+                    if (topParen && topParen.control && topParen.keyword === 'for') topParen.hasSemicolon = true;
+                    exprExpectValue = true;
+                    exprExpectProperty = false;
+                    exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
                 } else if (exprChar === '+' && exprNext === '+' || exprChar === '-' && exprNext === '-') {
                     i += 2;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
                     continue;
                 } else {
                     exprExpectValue = true;
                     exprExpectProperty = exprChar === '.';
                     exprLastIdentifier = '';
+                    exprExpectDeclarator = false;
                 }
                 i += 1;
             }
