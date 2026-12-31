@@ -309,9 +309,19 @@ function sanitizeModernScript(code) {
                         property.type === 'ObjectProperty' && property.computed);
                     const keyTempFunction = needsKeyCoercion ? allocateNullishTemp() : null;
                     const copySource = '(' + copyTemp + ' = function(__o, __s) {' +
-                        'var __O = ({}).constructor, __k, __ks, __ss, __i, __d, __ds;' +
+                        'var __O = ({}).constructor, __R = null, __k, __ks, __ss, __i, __d, __ds;' +
                         'if (__s == null) return __o;' +
                         '__s = __O(__s);' +
+                        'try { __R = (function(){}).constructor("return Reflect")(); } catch (__e) {}' +
+                        'if (__R && __R.ownKeys) {' +
+                        '__ks = __R.ownKeys(__s);' +
+                        'for (__i = 0; __i < __ks.length; __i++) {' +
+                        '__k = __ks[__i];' +
+                        '__d = __R.getOwnPropertyDescriptor(__s, __k);' +
+                        'if (__d && __d.enumerable) __O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
+                        '}' +
+                        'return __o;' +
+                        '}' +
                         '__ds = __O.getOwnPropertyDescriptors ? __O.getOwnPropertyDescriptors(__s) : null;' +
                         'if (__ds) {' +
                         '__ks = __O.getOwnPropertyNames(__ds);' +

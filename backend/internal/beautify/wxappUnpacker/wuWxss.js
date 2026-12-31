@@ -4043,22 +4043,17 @@ function scanStaticStyleCalls(code, options = {}) {
     });
     const infoFromConstantValue = value => makeConstantInfo(true, value, Boolean(value),
         value === null || value === undefined);
-    const destructuringCertainlyThrows = (pattern, initInfo) => {
-        if (!pattern || !initInfo || !initInfo.valueKnown) return false;
-        if (pattern.type === 'ObjectPattern') {
-            return initInfo.value === null || initInfo.value === undefined;
-        }
-        if (pattern.type === 'ArrayPattern') {
-            if (initInfo.value === null || initInfo.value === undefined) return true;
-            if (typeof initInfo.value === 'string' || Array.isArray(initInfo.value)) return false;
-            if (typeof initInfo.value === 'object' || typeof initInfo.value === 'function' ||
-                typeof initInfo.value === 'number' || typeof initInfo.value === 'boolean' ||
-                typeof initInfo.value === 'symbol' || typeof initInfo.value === 'bigint') return true;
-        }
-        return false;
+    const normalizeConstantPropertyKey = info => {
+        if (!info || !info.valueKnown) return null;
+        const value = info.value;
+        if (typeof value === 'symbol' || typeof value === 'string') return value;
+        if (value === null) return 'null';
+        if (value === undefined) return 'undefined';
+        if (['number', 'boolean', 'bigint'].includes(typeof value)) return String(value);
+        return null;
     };
-    const bindPatternConstants = (pattern, initInfo, context) => {
-        if (!pattern) return;
+    const processPattern = (pattern, initInfo, context, state) => {
+        if (!pattern || !context || !state) return;
         if (pattern.type === 'Identifier') {
             if (initInfo) context.localValues.set(pattern.name, initInfo);
             else context.localValues.delete(pattern.name);
@@ -4070,13 +4065,19 @@ function scanStaticStyleCalls(code, options = {}) {
         if (pattern.type === 'AssignmentPattern') {
             let info = initInfo;
             if (info && info.valueKnown && info.value === undefined) {
+                scanGeneratorExpression(pattern.right, context, state);
+                if (state.throws) return;
                 const fallback = constantLocalInfo(pattern.right, context);
-                if (fallback) info = fallback;
+                info = fallback || null;
             }
-            bindPatternConstants(pattern.left, info, context);
+            processPattern(pattern.left, info, context, state);
             return;
         }
         if (pattern.type === 'ObjectPattern') {
+            if (initInfo && initInfo.valueKnown && initInfo.nullish) {
+                state.throws = true;
+                return;
+            }
             for (const property of pattern.properties || []) {
                 if (!property) continue;
                 if (property.type === 'RestElement') {
@@ -4090,31 +4091,46 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 let key = null;
                 if (property.computed) {
-                    const keyInfo = constantLocalInfo(property.key, context);
-                    if (keyInfo && keyInfo.valueKnown &&
-                        (typeof keyInfo.value === 'string' || typeof keyInfo.value === 'number' ||
-                            typeof keyInfo.value === 'symbol')) {
-                        key = keyInfo.value;
-                    }
-                } else {
-                    key = property.key && property.key.type === 'Identifier'
-                        ? property.key.name
-                        : (property.key && property.key.type === 'Literal'
-                            ? String(property.key.value) : null);
+                    scanGeneratorExpression(property.key, context, state);
+                    if (state.throws) return;
+                    key = normalizeConstantPropertyKey(constantLocalInfo(property.key, context));
+                } else if (property.key) {
+                    if (property.key.type === 'Identifier') key = property.key.name;
+                    else if (property.key.type === 'Literal') key = String(property.key.value);
                 }
                 let valueInfo = null;
-                if (initInfo && initInfo.valueKnown && initInfo.value !== null &&
-                    typeof initInfo.value === 'object' && key !== null &&
-                    Object.prototype.hasOwnProperty.call(initInfo.value, key)) {
-                    valueInfo = infoFromConstantValue(initInfo.value[key]);
-                } else if (initInfo && initInfo.valueKnown && initInfo.value !== null) {
-                    valueInfo = infoFromConstantValue(undefined);
+                if (initInfo && initInfo.valueKnown) {
+                    const source = initInfo.value;
+                    if (source !== null && source !== undefined) {
+                        const boxed = Object(source);
+                        if (key !== null) {
+                            valueInfo = key in boxed
+                                ? infoFromConstantValue(boxed[key])
+                                : infoFromConstantValue(undefined);
+                        }
+                    }
                 }
-                bindPatternConstants(property.value, valueInfo, context);
+                processPattern(property.value, valueInfo, context, state);
+                if (state.throws) return;
             }
             return;
         }
         if (pattern.type === 'ArrayPattern') {
+            let sequence = null;
+            if (initInfo && initInfo.valueKnown) {
+                const source = initInfo.value;
+                if (source === null || source === undefined) {
+                    state.throws = true;
+                    return;
+                }
+                if (typeof source === 'string' || Array.isArray(source)) {
+                    sequence = Array.from(source);
+                } else if (['object', 'function', 'number', 'boolean', 'symbol', 'bigint']
+                    .includes(typeof source)) {
+                    state.throws = true;
+                    return;
+                }
+            }
             (pattern.elements || []).forEach((element, index) => {
                 if (!element) return;
                 if (element.type === 'RestElement') {
@@ -4123,11 +4139,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     return;
                 }
-                let valueInfo = null;
-                if (initInfo && initInfo.valueKnown && Array.isArray(initInfo.value)) {
-                    valueInfo = infoFromConstantValue(initInfo.value[index]);
-                }
-                bindPatternConstants(element, valueInfo, context);
+                const valueInfo = sequence ? infoFromConstantValue(sequence[index]) : null;
+                processPattern(element, valueInfo, context, state);
             });
             return;
         }
@@ -4170,7 +4183,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 const key = property.key && property.key.type === 'Identifier'
                     ? property.key.name
                     : (property.key && property.key.type === 'Literal' &&
-                        (typeof property.key.value === 'string' || typeof property.key.value === 'number')
+                        property.key.value !== undefined
                         ? String(property.key.value) : null);
                 if (key === null) {
                     known = false;
@@ -4323,6 +4336,17 @@ function scanStaticStyleCalls(code, options = {}) {
             const test = constantTruthiness(expression.test, context);
             if (test === null) return null;
             return constantLocalInfo(test ? expression.consequent : expression.alternate, context);
+        }
+        if (expression.type === 'UpdateExpression' && expression.argument &&
+            expression.argument.type === 'Identifier') {
+            const info = context.localValues && context.localValues.get(expression.argument.name);
+            if (info && info.valueKnown && typeof info.value === 'number') {
+                let value;
+                if (expression.operator === '++') value = expression.prefix ? info.value : info.value - 1;
+                else value = expression.prefix ? info.value : info.value + 1;
+                return infoFromConstantValue(value);
+            }
+            return null;
         }
         if (expression.type === 'AssignmentExpression' && expression.operator === '=' &&
             expression.left && expression.left.type === 'Identifier') {
@@ -4620,10 +4644,11 @@ function scanStaticStyleCalls(code, options = {}) {
                     } else if (declaration.id) {
                         const info = declaration.init
                             ? constantLocalInfo(declaration.init, context) : null;
-                        if (destructuringCertainlyThrows(declaration.id, info)) {
+                        const patternState = {yielded: false, throws: false};
+                        processPattern(declaration.id, info, context, patternState);
+                        if (patternState.throws) {
                             return {throws: true, returns: [], unknown: false};
                         }
-                        bindPatternConstants(declaration.id, info, context);
                     }
                 }
                 continue;
@@ -4699,10 +4724,12 @@ function scanStaticStyleCalls(code, options = {}) {
                     } else if (declaration.id) {
                         const info = declaration.init
                             ? constantLocalInfo(declaration.init, generatorContext) : null;
-                        if (destructuringCertainlyThrows(declaration.id, info)) {
+                        const patternState = {yielded: false, throws: false};
+                        processPattern(declaration.id, info, generatorContext, patternState);
+                        yielded = yielded || patternState.yielded;
+                        if (patternState.throws) {
                             return yielded ? 'yieldThenThrow' : 'incompatible';
                         }
-                        bindPatternConstants(declaration.id, info, generatorContext);
                     }
                 }
                 continue;
