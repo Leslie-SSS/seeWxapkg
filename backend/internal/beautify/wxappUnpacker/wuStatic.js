@@ -305,6 +305,9 @@ function sanitizeModernScript(code) {
                 if (entries.some(property => property.type === 'SpreadElement')) {
                     const resultTemp = allocateNullishTemp();
                     const copyTemp = allocateNullishTemp();
+                    const needsKeyCoercion = entries.some(property =>
+                        property.type === 'ObjectProperty' && property.computed);
+                    const keyTempFunction = needsKeyCoercion ? allocateNullishTemp() : null;
                     const copySource = '(' + copyTemp + ' = function(__o, __s) {' +
                         'var __O = ({}).constructor, __k, __ks, __ss, __i;' +
                         'if (__s == null) return __o;' +
@@ -324,7 +327,21 @@ function sanitizeModernScript(code) {
                         '}' +
                         '}' +
                         'return __o; })';
-                    const pieces = [copySource, '(' + resultTemp + ' = {})'];
+                    const keySource = needsKeyCoercion
+                        ? '(' + keyTempFunction + ' = function(__k) {' +
+                            'var __O = ({}).constructor, __t = {}, __ks, __ss;' +
+                            '__O.defineProperty(__t, __k, {value: 1, enumerable: true});' +
+                            '__ks = __O.keys(__t);' +
+                            'if (__ks.length) return __ks[0];' +
+                            'if (__O.getOwnPropertySymbols) {' +
+                            '__ss = __O.getOwnPropertySymbols(__t);' +
+                            'if (__ss.length) return __ss[0];' +
+                            '}' +
+                            'return __k; })'
+                        : null;
+                    const pieces = [];
+                    if (keySource) pieces.push(keySource);
+                    pieces.push(copySource, '(' + resultTemp + ' = {})');
                     const defineData = (keyText, valueText) =>
                         '({}).constructor.defineProperty(' + resultTemp + ', ' + keyText + ', {' +
                         'value: ' + valueText + ', writable: true, enumerable: true, configurable: true})';
@@ -359,9 +376,8 @@ function sanitizeModernScript(code) {
                             const keyExpression = sanitizeExpression(property.key);
                             if (keyExpression === null) return null;
                             const keyTemp = allocateNullishTemp();
-                            pieces.push('(' + keyTemp + ' = ' + wrapExpression(keyExpression) + ', ' +
-                                keyTemp + ' = (typeof ' + keyTemp + " === 'symbol' ? " + keyTemp +
-                                " : ('').constructor(" + keyTemp + ')), ' +
+                            pieces.push('(' + keyTemp + ' = ' + keyTempFunction + '(' +
+                                wrapExpression(keyExpression) + '), ' +
                                 defineData(keyTemp, valueText) + ')');
                             continue;
                         }

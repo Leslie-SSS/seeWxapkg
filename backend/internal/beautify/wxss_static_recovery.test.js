@@ -4723,3 +4723,55 @@ test('round68: object spread lowering handles literal keys and null prototype', 
     assert.deepEqual(new Function(output)(), expected, source);
   }
 });
+
+test('round69: lexical undefined shadow, constant-truthy branches, and tagged template throws', async () => {
+  const cases = [
+    [
+      'var x={};x[Symbol.iterator]=function(){let undefined={foo:1};var y=undefined.foo;return{next:function(){return{done:true};}};};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function*(){return ([] || (yield 1));};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function*(){return ([] ? 0 : (yield 1));};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function*(){undefined.x`a`;};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round69-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const source = 'var k={};k[Symbol.toPrimitive]=function(){return Symbol.iterator;};var o={...{},[k]:1};return [Object.getOwnPropertySymbols(o).length,Object.keys(o),o[Symbol.iterator]];';
+  assert.deepEqual(new Function(combineParseableScripts([source]))(), [1, [], 1]);
+});

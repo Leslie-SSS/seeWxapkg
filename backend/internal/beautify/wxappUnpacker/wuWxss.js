@@ -3916,6 +3916,17 @@ function scanStaticStyleCalls(code, options = {}) {
         for (const param of fn.params || []) {
             if (collectPatternNames(param).includes('undefined')) return true;
         }
+        const declarationBindsUndefined = declaration => Boolean(declaration && declaration.id &&
+            collectPatternNames(declaration.id).includes('undefined'));
+        if (fn.body && fn.body.type === 'BlockStatement') {
+            for (const statement of fn.body.body || []) {
+                if (!statement) continue;
+                if (statement.type === 'VariableDeclaration' && statement.kind !== 'var' &&
+                    (statement.declarations || []).some(declarationBindsUndefined)) return true;
+                if (statement.type === 'ClassDeclaration' && statement.id &&
+                    statement.id.name === 'undefined') return true;
+            }
+        }
         const visit = node => {
             if (!node || typeof node !== 'object') return false;
             if (Array.isArray(node)) return node.some(visit);
@@ -3924,9 +3935,7 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return false;
             if (node.type === 'VariableDeclaration') {
-                if (node.kind === 'var' && (node.declarations || []).some(declaration =>
-                    declaration && declaration.id &&
-                    collectPatternNames(declaration.id).includes('undefined'))) return true;
+                if (node.kind === 'var' && (node.declarations || []).some(declarationBindsUndefined)) return true;
                 return false;
             }
             for (const key of Object.keys(node)) {
@@ -3971,6 +3980,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 return (expression.elements || []).some(element => expressionCertainlyThrows(element, context));
             case 'TemplateLiteral':
                 return (expression.expressions || []).some(item => expressionCertainlyThrows(item, context));
+            case 'TaggedTemplateExpression':
+                return expressionCertainlyThrows(expression.tag, context) ||
+                    Boolean(expression.quasi && expression.quasi.type === 'TemplateLiteral' &&
+                        (expression.quasi.expressions || []).some(item =>
+                            expressionCertainlyThrows(item, context)));
             case 'UnaryExpression':
             case 'UpdateExpression':
             case 'SpreadElement':
@@ -4007,7 +4021,10 @@ function scanStaticStyleCalls(code, options = {}) {
     const constantTruthiness = expression => {
         if (!expression) return null;
         if (expression.type === 'Literal') return Boolean(expression.value);
+        if (['ArrayExpression', 'ObjectExpression', 'FunctionExpression', 'ArrowFunctionExpression',
+            'ClassExpression'].includes(expression.type)) return true;
         if (expression.type === 'UnaryExpression' && expression.operator === 'void') return false;
+        if (expression.type === 'UnaryExpression' && expression.operator === 'typeof') return true;
         if (expression.type === 'UnaryExpression' && expression.operator === '!' &&
             expression.argument) {
             const inner = constantTruthiness(expression.argument);
@@ -4082,6 +4099,11 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (state.throws) return;
                     scanGeneratorExpression(item, context, state);
                 }
+                return;
+            case 'TaggedTemplateExpression':
+                scanGeneratorExpression(expression.tag, context, state);
+                if (state.throws) return;
+                if (expression.quasi) scanGeneratorExpression(expression.quasi, context, state);
                 return;
             case 'UnaryExpression':
             case 'UpdateExpression':
