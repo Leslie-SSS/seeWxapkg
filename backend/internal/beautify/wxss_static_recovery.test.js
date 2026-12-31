@@ -4315,3 +4315,17 @@ test('round59: sanitized identifier logical assignments preserve iterator augmen
     }
   }
 });
+
+test('round60: nullish sanitization does not depend on a shadowable undefined binding', () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  for (const [source, expected] of [
+    ['return (function(undefined){ var x = void 0; return x ?? 5; })(1);', 5],
+    ['return (function(undefined){ var x = void 0; var y = x ?? 5; return y; })(1);', 5],
+    ['return (function(undefined){ var x = void 0; x ??= 5; return x; })(1);', 5],
+    ['return (function(undefined){ var o = {x: void 0}; o.x ??= 5; return o.x; })(1);', 5],
+    ['return (function(undefined){ var o = {x: void 0}; return o.x ?? 5; })(1);', 5],
+  ]) {
+    const output = combineParseableScripts([source]);
+    assert.equal(new Function(output)(), expected, source);
+  }
+});

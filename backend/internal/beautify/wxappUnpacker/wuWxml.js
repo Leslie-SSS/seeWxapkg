@@ -999,7 +999,7 @@ function skipStringLike(code, start) {
                     let lastWasValue = false;
                     let lastKeyword = '';
                     let lastWasDot = false;
-                    let lastClosedParenControl = false;
+                    let lastClosedParen = false;
                     let lastWasBlockClose = false;
                     const parenControlStack = [];
                     const braceBlockStack = [];
@@ -1019,7 +1019,7 @@ function skipStringLike(code, start) {
                             lastWasValue = true;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1040,7 +1040,7 @@ function skipStringLike(code, start) {
                             lastWasValue = false;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1049,7 +1049,7 @@ function skipStringLike(code, start) {
                                 lastWasValue = true;
                                 lastKeyword = '';
                                 lastWasDot = false;
-                                lastClosedParenControl = false;
+                                lastClosedParen = false;
                                 lastWasBlockClose = false;
                                 continue;
                             }
@@ -1062,7 +1062,7 @@ function skipStringLike(code, start) {
                             lastKeyword = lastWasDot ? '' : word;
                             lastWasValue = lastWasDot || !regexPrefixKeywords.has(word);
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1072,7 +1072,7 @@ function skipStringLike(code, start) {
                             lastWasValue = true;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1082,7 +1082,7 @@ function skipStringLike(code, start) {
                             lastWasValue = false;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1092,7 +1092,7 @@ function skipStringLike(code, start) {
                             lastWasValue = !wasControl;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = wasControl;
+                            lastClosedParen = true;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1101,7 +1101,7 @@ function skipStringLike(code, start) {
                             lastWasValue = false;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1110,23 +1110,23 @@ function skipStringLike(code, start) {
                             lastWasValue = true;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
                         if (ch === '{') {
-                            const isBlock = !lastWasValue && (
-                                lastClosedParenControl || lastWasBlockClose ||
+                            const isBlock = lastClosedParen || (!lastWasValue && (
+                                lastWasBlockClose ||
                                 lastKeyword === 'else' || lastKeyword === 'do' ||
                                 lastKeyword === 'try' || lastKeyword === 'finally'
-                            );
+                            ));
                             if (stopAtBrace) braceDepth += 1;
                             braceBlockStack.push(isBlock);
                             index += 1;
                             lastWasValue = false;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1138,7 +1138,7 @@ function skipStringLike(code, start) {
                             lastWasValue = !wasBlock;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = wasBlock;
                             continue;
                         }
@@ -1148,7 +1148,7 @@ function skipStringLike(code, start) {
                             lastWasValue = true;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1157,7 +1157,7 @@ function skipStringLike(code, start) {
                             lastWasDot = true;
                             lastWasValue = false;
                             lastKeyword = '';
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1166,7 +1166,7 @@ function skipStringLike(code, start) {
                             lastWasValue = false;
                             lastKeyword = '';
                             lastWasDot = false;
-                            lastClosedParenControl = false;
+                            lastClosedParen = false;
                             lastWasBlockClose = false;
                             continue;
                         }
@@ -1174,7 +1174,7 @@ function skipStringLike(code, start) {
                         lastWasValue = false;
                         lastKeyword = '';
                         lastWasDot = false;
-                        lastClosedParenControl = false;
+                        lastClosedParen = false;
                         lastWasBlockClose = false;
                     }
                     return -1;

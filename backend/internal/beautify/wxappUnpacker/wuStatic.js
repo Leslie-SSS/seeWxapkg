@@ -241,7 +241,7 @@ function sanitizeModernScript(code) {
                             access + ' = ' + wrapExpression(right) + ')');
                     } else {
                         result = wrapExpression('((' + valueTemp + ' = ' + access + ') !== null && ' +
-                            valueTemp + ' !== undefined) ? ' + valueTemp + ' : (' +
+                            valueTemp + ' !== void 0) ? ' + valueTemp + ' : (' +
                             access + ' = ' + wrapExpression(right) + ')');
                     }
                     return wrapExpression(
@@ -263,7 +263,7 @@ function sanitizeModernScript(code) {
                     }
                     return wrapExpression(
                         '((' + valueTemp + ' = ' + wrapExpression(leftText) + ') !== null && ' +
-                        valueTemp + ' !== undefined) ? ' + valueTemp + ' : (' +
+                        valueTemp + ' !== void 0) ? ' + valueTemp + ' : (' +
                         leftText + ' = ' + wrapExpression(right) + ')'
                     );
                 }
@@ -279,7 +279,7 @@ function sanitizeModernScript(code) {
                     return wrapExpression('(' + leftText + ' = ' + wrapExpression('(' + leftText + ' && ' + rightText + ')') + ')');
                 }
                 if (node.operator === '??=') {
-                    const condition = '((' + leftText + ' !== null && ' + leftText + ' !== undefined) ? ' + leftText + ' : ' + rightText + ')';
+                    const condition = '((' + leftText + ' !== null && ' + leftText + ' !== void 0) ? ' + leftText + ' : ' + rightText + ')';
                     return wrapExpression('(' + leftText + ' = ' + wrapExpression(condition) + ')');
                 }
                 return wrapExpression('(' + leftText + ') ' + node.operator + ' ' + wrapExpression(rightText));
@@ -347,12 +347,12 @@ function sanitizeModernScript(code) {
                     if (isSimpleNullishLeft(node.left)) {
                         const leftText = wrapExpression(left);
                         return wrapExpression(
-                            '(' + leftText + ' !== null && ' + leftText + ' !== undefined) ? ' +
+                            '(' + leftText + ' !== null && ' + leftText + ' !== void 0) ? ' +
                             leftText + ' : ' + wrapExpression(right)
                         );
                     }
                     const tempName = allocateNullishTemp();
-                    const condition = '(' + tempName + ' !== null && ' + tempName + ' !== undefined) ? ' +
+                    const condition = '(' + tempName + ' !== null && ' + tempName + ' !== void 0) ? ' +
                         tempName + ' : ' + wrapExpression(right);
                     return wrapExpression(
                         '(' + tempName + ' = ' + wrapExpression(left) + '), ' + wrapExpression(condition)

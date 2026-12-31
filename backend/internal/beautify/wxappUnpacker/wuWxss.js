@@ -5293,6 +5293,11 @@ function scanStaticStyleCalls(code, options = {}) {
         return 'normal';
     }
 
+    const isSanitizedUndefinedNode = node => Boolean(node && (
+        (node.type === 'Identifier' && node.name === 'undefined') ||
+        (node.type === 'UnaryExpression' && node.operator === 'void' &&
+            node.argument && node.argument.type === 'Literal' && node.argument.value === 0)
+    ));
     function extractSanitizedLogicalMemberAssignment(node) {
         if (!node || node.type !== 'SequenceExpression' || !Array.isArray(node.expressions) ||
             node.expressions.length !== 3) return null;
@@ -5364,8 +5369,7 @@ function scanStaticStyleCalls(code, options = {}) {
             if (!rightTest || rightTest.type !== 'BinaryExpression' || rightTest.operator !== '!==' ||
                 !rightTest.left || rightTest.left.type !== 'Identifier' ||
                 rightTest.left.name !== tempValue ||
-                !rightTest.right || rightTest.right.type !== 'Identifier' ||
-                rightTest.right.name !== 'undefined') {
+                !isSanitizedUndefinedNode(rightTest.right)) {
                 return null;
             }
             return {
@@ -5451,8 +5455,7 @@ function scanStaticStyleCalls(code, options = {}) {
             if (!rightTest || rightTest.type !== 'BinaryExpression' || rightTest.operator !== '!==' ||
                 !rightTest.left || rightTest.left.type !== 'Identifier' ||
                 rightTest.left.name !== consequence.name ||
-                !rightTest.right || rightTest.right.type !== 'Identifier' ||
-                rightTest.right.name !== 'undefined') return null;
+                !isSanitizedUndefinedNode(rightTest.right)) return null;
             return {
                 targetName: alternate.left.name,
                 operator: '??=',

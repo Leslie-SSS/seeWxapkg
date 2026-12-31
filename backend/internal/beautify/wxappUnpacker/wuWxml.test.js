@@ -1071,3 +1071,8 @@ test('round59: template fallback keeps sloppy static identifiers syntactic and a
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round60: template fallback treats function declaration braces as blocks before regex literals', () => {
+    const code = '{ var s = `${(() => { async function f(){ function g(){} /"/.test(x); ({ a: 1, // comment\nm(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;';
+    assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};');
+});
