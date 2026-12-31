@@ -2675,6 +2675,89 @@ test('round39: scoped global shadows, default undefined args, loop breaks, inter
   }
 });
 
+test('round40: default-param shadows, shadow-aware for-of throws, ignored-statement control flow, and definite throws', async () => {
+  const base = [
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+  ];
+  const extract = lines => Object.keys(_internals.extractStaticStylesheetData(lines.join('\n'))).sort();
+  const evilCall = '(function(_C){ _C["./evil.wxss"] = [".",[1],"evil{}"]; })(window.__COMMON_STYLESHEETS__);';
+
+  assert.deepEqual(extract([
+    ...base,
+    `(function(globalThis, window = globalThis){ ${evilCall} })({}, undefined);`,
+  ]), ['./common.wxss', './page.wxss']);
+  assert.deepEqual(extract([
+    ...base,
+    '(function(window, _C = window.__COMMON_STYLESHEETS__){ _C["./extra.wxss"] = [".",[1],"extra{}"]; })({}, undefined);',
+  ]), ['./common.wxss', './page.wxss']);
+
+  assert.deepEqual(extract([
+    ...base,
+    'while (false) { window = {}; }',
+    '(function(_C){ _C["./extra.wxss"]=[".",[1],"extra{}"]; })(window.__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './extra.wxss', './page.wxss']);
+  assert.deepEqual(extract([
+    ...base,
+    'try { throw 1; window = {}; } catch(e) {}',
+    '(function(_C){ _C["./extra.wxss"]=[".",[1],"extra{}"]; })(window.__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './extra.wxss', './page.wxss']);
+  assert.deepEqual(extract([
+    ...base,
+    'function boom(){throw 1;} try { boom(); window = {}; } catch(e) {}',
+    '(function(_C){ _C["./extra.wxss"]=[".",[1],"extra{}"]; })(window.__COMMON_STYLESHEETS__);',
+  ]), ['./common.wxss', './extra.wxss', './page.wxss']);
+  assert.deepEqual(extract([
+    ...base,
+    `function f(){ var window = {}; try { throw 1; window = globalThis; } catch(e) {} ${evilCall} } f();`,
+  ]), ['./common.wxss', './page.wxss']);
+
+  const cases = [
+    ['function Number(){ return [1,2]; } try { for (const x of Number()) {} setCssToHead([".",[1],"dead{}"]); } catch (e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);', /dead[\s\S]*after/, /caught|sibling/],
+    ['function Date(){ return [1,2]; } try { for (const x of new Date()) {} setCssToHead([".",[1],"dead{}"]); } catch (e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);', /dead[\s\S]*after/, /caught|sibling/],
+    ['var Number = function(){ return [1,2]; }; try { for (const x of Number()) {} setCssToHead([".",[1],"dead{}"]); } catch (e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);', /dead[\s\S]*after/, /caught|sibling/],
+    ['function g(){} g[Symbol.iterator] = Array.prototype[Symbol.iterator]; try { for (const x of g) {} setCssToHead([".",[1],"dead{}"]); } catch (e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);', /dead[\s\S]*after/, /caught|sibling/],
+    ['var i = 0; while (true) { setCssToHead([".",[1],"body{}"]); if (false) break; } setCssToHead([".",[1],"after{}"]);', /^\.body\{\}$/, /after|sibling/],
+    ['var i = 0; do { setCssToHead([".",[1],"body{}"]); if (false) break; } while (true); setCssToHead([".",[1],"after{}"]);', /^\.body\{\}$/, /after|sibling/],
+    ['var i = 0; for (;;) { setCssToHead([".",[1],"body{}"]); if (false) break; } setCssToHead([".",[1],"after{}"]);', /^\.body\{\}$/, /after|sibling/],
+    ['function f(){ outer: { while (true) { if (window.flag) { break outer; } } } setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+    ['for (let i = 0; i < 2; i++) { for (const x of ["a"]) { setCssToHead([".",[1],"A{}"]); } setCssToHead([".",[1],"B{}"]); }', /^\.A\{\}\.B\{\}$/, /sibling/],
+    ['function f(x){ setCssToHead([".",[1],"shared{}"]); } f(1); f(2);', /^\.shared\{\}$/, /sibling/],
+    ['function g(){ throw 1; } try { var x = g(); setCssToHead([".",[1],"dead{}"]); } catch (e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);', /caught[\s\S]*after/, /dead|sibling/],
+    ['function g(){ throw 1; } var x; try { x = g(); setCssToHead([".",[1],"dead{}"]); } catch (e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);', /caught[\s\S]*after/, /dead|sibling/],
+    ['function g(){ throw 1; } try { (g(), setCssToHead([".",[1],"dead{}"])); } catch (e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);', /caught[\s\S]*after/, /dead|sibling/],
+    ['function g(){ throw 1; } try { foo(g(), setCssToHead([".",[1],"dead{}"])); } catch (e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);', /caught[\s\S]*after/, /dead|sibling/],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round40-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
+
 test('idle I/O callbacks run immediately through CntEvent.check', () => {
   const event = new wu.CntEvent();
   const calls = [];

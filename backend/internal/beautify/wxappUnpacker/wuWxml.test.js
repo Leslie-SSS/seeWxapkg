@@ -807,3 +807,18 @@ test('round39: template fallback tracks multi-declarators, params, patterns, and
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
     }
 });
+
+test('round40: template fallback handles destructuring defaults, catch/for-of targets, and parameter defaults', () => {
+    const cases = [
+        '{ var s = `${(() => { const { a = 1, await } = o; return await / "a/b" / 2; })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { const [a = 1, await] = o; return await / "a/b" / 2; })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { for (const { a = 1, await } of xs) { return await / "a/b" / 2; } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { try {} catch(await) { return await / "a/b" / 2; } })()}`; }\nvar rest=1;',
+        '{ var s = `${(function(){ for (await of xs) { return await / "a/b" / 2; } })()}`; }\nvar rest=1;',
+        '{ var s = `${(async (a = { await: 1 }) => { await /}/.test(x); })(), `}`}`; }\nvar rest=1;',
+        '{ var s = `${(async (a = { await() {} }) => { await /}/.test(x); })(), `}`}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

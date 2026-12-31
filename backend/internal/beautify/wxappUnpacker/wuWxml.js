@@ -864,8 +864,14 @@ function skipStringLike(code, start) {
             let exprDeclBraceBase = 0;
             let exprDeclBracketBase = 0;
             let exprBracketDepth = 0;
+            let exprPatternDepth = 0;
+            let exprPatternDefaultActive = false;
+            let exprPatternDefaultDepth = 0;
+            let exprPatternDefaultDeclDepth = 0;
+            let exprPatternDefaultParenDepth = 0;
             let exprFunctionHeader = false;
             const exprDeclared = new Set();
+            const exprDeclPatternStack = [];
             const exprBraceStack = [];
             const exprParenStack = [];
             const exprSkipSpace = position => {
@@ -931,6 +937,7 @@ function skipStringLike(code, start) {
                     const previousIdentifier = exprLastIdentifier;
                     const nextCharIndex = exprSkipSpace(end);
                     const nextChar = code[nextCharIndex];
+                    const exprParenTop = exprParenStack.length ? exprParenStack[exprParenStack.length - 1] : null;
                     i = end;
                     if (word === 'await' && previousIdentifier === 'for' && !wasProperty) {
                         exprLastIdentifier = 'for';
@@ -949,20 +956,28 @@ function skipStringLike(code, start) {
                         exprDeclParenBase = exprParenStack.length;
                         exprDeclBraceBase = exprBraceStack.length;
                         exprDeclBracketBase = exprBracketDepth;
+                        exprPatternDepth = 0;
+                        exprPatternDefaultActive = false;
+                        exprDeclPatternStack.length = 0;
                     } else if (exprInDeclaration && exprDeclarationPhase === 'bind' && !wasProperty &&
                         word !== 'in' && word !== 'of' && word !== 'instanceof') {
                         const isPatternPropertyKey = nextChar === ':';
-                        if (!isPatternPropertyKey) exprDeclared.add(word);
-                        if (nextChar !== ',' && nextChar !== '}' && nextChar !== ']' &&
-                            nextChar !== ':' && nextChar !== '=') {
+                        if (!exprPatternDefaultActive && !isPatternPropertyKey) exprDeclared.add(word);
+                        if (exprPatternDepth === 0 && nextChar !== ',' && nextChar !== '}' &&
+                            nextChar !== ']' && nextChar !== ':' && nextChar !== '=') {
                             exprDeclarationPhase = 'init';
                         }
                     } else if (exprInDeclaration && exprExpectDeclarator) {
                         exprDeclared.add(word);
                     }
-                    const exprParenTop = exprParenStack.length ? exprParenStack[exprParenStack.length - 1] : null;
-                    if (exprParenTop) {
-                        if (exprParenTop.params && !wasProperty) exprDeclared.add(word);
+                    const followedByOf = nextCharIndex < code.length &&
+                        code.startsWith('of', nextCharIndex) &&
+                        !isIdentifierPartAt(code, nextCharIndex + 2);
+                    if (exprParenTop && exprParenTop.control && exprParenTop.keyword === 'for' &&
+                        !exprParenTop.hasSemicolon && followedByOf && word !== 'of' && !wasProperty) {
+                        exprDeclared.add(word);
+                    }
+                    if (exprParenTop && !exprParenTop.paramDefaultActive && nextChar !== ':') {
                         exprParenTop.candidates.push(word);
                     }
                     if (nextChar === '=' && code[nextCharIndex + 1] === '>') {
@@ -990,6 +1005,11 @@ function skipStringLike(code, start) {
                     continue;
                 }
                 if (exprChar === '{') {
+                    if (exprInDeclaration) {
+                        const kind = exprDeclarationPhase === 'bind' && !exprPatternDefaultActive ? 'pattern' : 'expr';
+                        exprDeclPatternStack.push({delim: '{', kind});
+                        if (kind === 'pattern') exprPatternDepth += 1;
+                    }
                     exprBraceStack.push(exprExpectValue && !exprBlockExpectedHere ? 'object' : 'block');
                     depth += 1;
                     exprExpectValue = true;
@@ -998,6 +1018,18 @@ function skipStringLike(code, start) {
                 } else if (exprChar === '}') {
                     const closedKind = exprBraceStack.pop() || 'block';
                     depth -= 1;
+                    if (exprInDeclaration && exprDeclPatternStack.length > 0) {
+                        const top = exprDeclPatternStack[exprDeclPatternStack.length - 1];
+                        if (top.delim === '{') {
+                            exprDeclPatternStack.pop();
+                            if (top.kind === 'pattern') {
+                                exprPatternDepth -= 1;
+                                if (exprPatternDefaultActive && exprPatternDepth < exprPatternDefaultDepth) {
+                                    exprPatternDefaultActive = false;
+                                }
+                            }
+                        }
+                    }
                     if (depth === 0) {
                         i += 1;
                         break;
@@ -1012,6 +1044,10 @@ function skipStringLike(code, start) {
                         hasSemicolon: false,
                         params,
                         candidates: [],
+                        paramDefaultActive: false,
+                        defaultBraceBase: 0,
+                        defaultBracketBase: 0,
+                        defaultParenDepth: 0,
                     });
                     exprFunctionHeader = false;
                     exprExpectValue = true;
@@ -1024,7 +1060,8 @@ function skipStringLike(code, start) {
                     const afterParen = exprSkipSpace(i + 1);
                     const isArrow = code[afterParen] === '=' && code[afterParen + 1] === '>';
                     const looksLikeBody = code[afterParen] === '{' && !closedControl;
-                    if (closedParen && (closedParen.params || isArrow || looksLikeBody)) {
+                    if (closedParen && (closedParen.params || isArrow || looksLikeBody ||
+                        closedParen.keyword === 'catch')) {
                         for (const candidate of closedParen.candidates) exprDeclared.add(candidate);
                     }
                     exprExpectValue = closedControl;
@@ -1033,6 +1070,11 @@ function skipStringLike(code, start) {
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
                 } else if (exprChar === '[') {
+                    if (exprInDeclaration) {
+                        const kind = exprDeclarationPhase === 'bind' && !exprPatternDefaultActive ? 'pattern' : 'expr';
+                        exprDeclPatternStack.push({delim: '[', kind});
+                        if (kind === 'pattern') exprPatternDepth += 1;
+                    }
                     exprBracketDepth += 1;
                     exprExpectValue = true;
                     exprExpectProperty = false;
@@ -1040,6 +1082,18 @@ function skipStringLike(code, start) {
                     exprExpectDeclarator = false;
                 } else if (exprChar === ']') {
                     if (exprBracketDepth > 0) exprBracketDepth -= 1;
+                    if (exprInDeclaration && exprDeclPatternStack.length > 0) {
+                        const top = exprDeclPatternStack[exprDeclPatternStack.length - 1];
+                        if (top.delim === '[') {
+                            exprDeclPatternStack.pop();
+                            if (top.kind === 'pattern') {
+                                exprPatternDepth -= 1;
+                                if (exprPatternDefaultActive && exprPatternDepth < exprPatternDefaultDepth) {
+                                    exprPatternDefaultActive = false;
+                                }
+                            }
+                        }
+                    }
                     exprExpectValue = false;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
@@ -1049,6 +1103,9 @@ function skipStringLike(code, start) {
                     if (topParen && topParen.control && topParen.keyword === 'for') topParen.hasSemicolon = true;
                     exprInDeclaration = false;
                     exprDeclarationPhase = 'bind';
+                    exprPatternDepth = 0;
+                    exprPatternDefaultActive = false;
+                    exprDeclPatternStack.length = 0;
                     exprExpectValue = true;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
@@ -1061,12 +1118,38 @@ function skipStringLike(code, start) {
                         exprDeclarationPhase = 'bind';
                         exprExpectDeclarator = true;
                     }
+                    if (exprPatternDefaultActive && exprPatternDepth === exprPatternDefaultDepth &&
+                        exprDeclPatternStack.length === exprPatternDefaultDeclDepth &&
+                        exprParenStack.length === exprPatternDefaultParenDepth) {
+                        exprPatternDefaultActive = false;
+                    }
+                    const topParen = exprParenStack.length ? exprParenStack[exprParenStack.length - 1] : null;
+                    if (topParen && topParen.paramDefaultActive &&
+                        exprParenStack.length === topParen.defaultParenDepth &&
+                        exprBraceStack.length === topParen.defaultBraceBase &&
+                        exprBracketDepth === topParen.defaultBracketBase) {
+                        topParen.paramDefaultActive = false;
+                    }
                     exprExpectValue = true;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
                 } else if (exprChar === '=') {
-                    if (exprInDeclaration && exprDeclarationPhase !== 'init') {
+                    if (exprInDeclaration && exprDeclarationPhase === 'bind' && exprPatternDepth > 0) {
+                        if (!exprPatternDefaultActive) {
+                            exprPatternDefaultActive = true;
+                            exprPatternDefaultDepth = exprPatternDepth;
+                            exprPatternDefaultDeclDepth = exprDeclPatternStack.length;
+                            exprPatternDefaultParenDepth = exprParenStack.length;
+                        }
+                    } else if (exprInDeclaration && exprDeclarationPhase !== 'init') {
                         exprDeclarationPhase = 'init';
+                    }
+                    const topParen = exprParenStack.length ? exprParenStack[exprParenStack.length - 1] : null;
+                    if (topParen && !topParen.paramDefaultActive) {
+                        topParen.paramDefaultActive = true;
+                        topParen.defaultBraceBase = exprBraceStack.length;
+                        topParen.defaultBracketBase = exprBracketDepth;
+                        topParen.defaultParenDepth = exprParenStack.length;
                     }
                     exprExpectValue = true;
                     exprExpectProperty = false;
