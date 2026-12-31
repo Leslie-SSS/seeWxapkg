@@ -2017,6 +2017,68 @@ test('round30: chained top-level alias reassignment detaches from shared table',
   assert.deepEqual(Object.keys(table), ['./real.wxss']);
 });
 
+test('round31: truthy constant loops stop dead styles, reachable catch/break/after paths survive', async () => {
+  const cases = [
+    ['function f(){ while(1){ if(window.flag){return;} else {continue;} } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ for(;1;){ if(window.flag){return;} else {continue;} } __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ do { if(window.flag){return;} else {continue;} } while(1); __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"dead{}"]); } f();', /sibling/, /dead/],
+    ['function f(){ try { if(window.flag){ throw 1; } else { return 1; } }\n catch(e) { __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"catch{}"]); } } f();', /catch/, /sibling/],
+    ['function f(){ try { if(window.flag){ throw 1; } else { return 1; } }\n catch(e) { }\n __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+    ['function f(){ outer: { if(window.flag){ return; } else { break outer; } }\n __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+    ['function f(){ switch(1){ case 1: if(window.flag){break;}else{return;} break; }\n __wxAppCode__["pages/c/index.wxss"]=setCssToHead([".",[1],"after{}"]); } f();', /after/, /sibling/],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round31-loop-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test('round31: local shadow table self-reference and reverse alias reassignment stay isolated', () => {
+  const shadowSelf = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    '(function(){ var _C; _C = _C || {}; _C["./extra.wxss"] = [".", [1], "extra{}"]; })();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(shadowSelf), ['./page.wxss']);
+
+  const shadowCommon = _internals.extractStaticStylesheetData([
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+    '(function(){ var __COMMON_STYLESHEETS__; __COMMON_STYLESHEETS__ = __COMMON_STYLESHEETS__ || {}; __COMMON_STYLESHEETS__["./extra.wxss"] = [".", [1], "extra{}"]; })();',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(shadowCommon).sort(), ['./common.wxss', './page.wxss']);
+
+  const reverseAlias = _internals.extractStaticStylesheetData([
+    'var table = {"./real.wxss": [".", [1], "real{}"]};',
+    'var _C = table;',
+    'table = {"./decoy.wxss": [".", [1], "decoy{}"]};',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(reverseAlias), ['./real.wxss']);
+});
+
 test('idle I/O callbacks run immediately through CntEvent.check', () => {
   const event = new wu.CntEvent();
   const calls = [];

@@ -901,6 +901,60 @@ function findRegexLiteralEnd(code, start) {
     return -1;
 }
 
+function findParenOpenIndex(code, closeIndex) {
+    const stack = [];
+    let i = 0;
+    while (i <= closeIndex && i < code.length) {
+        const ch = code[i];
+        const next = code[i + 1];
+        if (ch === '/' && next === '/') {
+            while (i <= closeIndex && code[i] !== '\n') i += 1;
+            continue;
+        }
+        if (ch === '/' && next === '*') {
+            i += 2;
+            while (i <= closeIndex && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+            i += 2;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+            const end = skipStringLike(code, i);
+            if (end <= i) return -1;
+            i = end;
+            continue;
+        }
+        if (ch === '/') {
+            let previous = i - 1;
+            while (previous >= 0 && /\s/.test(code[previous])) previous -= 1;
+            const previousChar = previous >= 0 ? code[previous] : '';
+            const wordMatch = code.slice(0, i).match(/([A-Za-z_$][\w$]*)\s*$/);
+            const keywordBefore = wordMatch &&
+                ['return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of', 'delete', 'void', 'new', 'else', 'do']
+                    .includes(wordMatch[1]);
+            const allowsRegex = previous < 0 ||
+                /[([{:;,=!?&|+\-*%^~<>}]/.test(previousChar) ||
+                Boolean(keywordBefore);
+            if (allowsRegex) {
+                const end = findRegexLiteralEnd(code, i);
+                if (end >= 0) {
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (ch === '(') {
+            stack.push(i);
+        } else if (ch === ')') {
+            const open = stack.pop();
+            if (i === closeIndex) return open === undefined ? -1 : open;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
 function stripLeadingBraceStatement(code) {
     let i = 0;
     while (i < code.length && /\s/.test(code[i])) i++;
@@ -930,31 +984,22 @@ function stripLeadingBraceStatement(code) {
             let controlHeaderBefore = false;
             let postfixBefore = false;
             if (previousChar === ')') {
-                const before = code.slice(0, previous + 1);
-                let parenDepth = 0;
-                let controlKeyword = '';
-                for (let pos = before.length - 1; pos >= 0; pos -= 1) {
-                    const ch = before[pos];
-                    if (ch === ')') parenDepth += 1;
-                    else if (ch === '(') {
-                        parenDepth -= 1;
-                        if (parenDepth === 0) {
-                            const head = before.slice(0, pos).match(/([A-Za-z_$][\w$]*)\s*$/);
-                            if (head && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(head[1])) {
-                                const beforeWord = before[head.index - 1];
-                                if (!beforeWord || !/[\w$.]/.test(beforeWord)) controlKeyword = head[1];
-                            }
-                            break;
-                        }
+                const open = findParenOpenIndex(code, previous);
+                if (open >= 0) {
+                    const head = code.slice(0, open).match(/([A-Za-z_$][\w$]*)\s*$/);
+                    if (head && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(head[1])) {
+                        const beforeWord = code[head.index - 1];
+                        if (!beforeWord || !/[\w$.]/.test(beforeWord)) controlHeaderBefore = true;
                     }
                 }
-                controlHeaderBefore = Boolean(controlKeyword);
             } else if (previousChar === '+' || previousChar === '-') {
                 let runLength = 0;
                 for (let pos = previous; pos >= 0 && code[pos] === previousChar; pos -= 1) runLength += 1;
                 if (runLength === 2) {
-                    const beforeRun = previous - runLength >= 0 ? code[previous - runLength] : '';
-                    postfixBefore = /[\w$)\]]/.test(beforeRun);
+                    let beforePos = previous - runLength;
+                    while (beforePos >= 0 && /\s/.test(code[beforePos])) beforePos -= 1;
+                    const beforeRun = beforePos >= 0 ? code[beforePos] : '';
+                    postfixBefore = /[\p{ID_Continue}$)\]]/u.test(beforeRun);
                 }
             }
             const contextAllowsRegex = previous < 0 ||
