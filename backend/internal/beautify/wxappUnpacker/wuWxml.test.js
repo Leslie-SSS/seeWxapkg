@@ -841,3 +841,24 @@ test('round41: template fallback scopes function parameters and tracks await in 
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
     }
 });
+
+test('round42: template fallback tracks async/generator body context across parameter defaults and scopes', () => {
+    const cases = [
+        '{ var s = `${(async function(){ if (x = await /"/.test(y)) {} })()}`; }\nvar rest=1;',
+        '{ var s = `${(async function(){ foo(x = await /"/.test(y)); })()}`; }\nvar rest=1;',
+        '{ var s = `${(function* g(){ if (x = yield /"/.test(y)) {} })()}`; }\nvar rest=1;',
+        '{ var s = `${(function f(a = await / 2){ return 1; })() + (async function(){ await /"/.test(x); })()}`; }\nvar rest=1;',
+        '{ var s = `${(async (a) => await /"/.test(x))()}`; }\nvar rest=1;',
+        '{ var s = `${(async x => { await /"/.test(x); })()}`; }\nvar rest=1;',
+        '{ var s = `${(async x => await /"/.test(x))()}`; }\nvar rest=1;',
+        '{ var s = `${((a = await / 2) => 1)() + (async function(){ await /"/.test(x); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ function f(await) /*c*/ {} return async function(){ await /"/.test(x); }; })()}`; }\nvar rest=1;',
+        '{ var s = `${(await => /*c*/ {})() + (async function(){ await /"/.test(x); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ { let await = 1; } return async function(){ await /"/.test(x); }; })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ for (const await of [1]) {} return async function(){ await /"/.test(x); }; })()}`; }\nvar rest=1;',
+        '{ var s = `${(await => 1)() + (async function(){ await /"/.test(x); })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

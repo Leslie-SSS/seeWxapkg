@@ -870,7 +870,13 @@ function skipStringLike(code, start) {
             let exprPatternDefaultDeclDepth = 0;
             let exprPatternDefaultParenDepth = 0;
             let exprFunctionHeader = false;
+            let exprFunctionAsync = false;
+            let exprFunctionGenerator = false;
             let exprPendingScope = null;
+            const exprFunctionContexts = [];
+            const exprCurrentFunctionContext = () => exprFunctionContexts.length > 0
+                ? exprFunctionContexts[exprFunctionContexts.length - 1]
+                : {async: false, generator: false};
             const exprDeclaredSets = [new Set()];
             const exprScopeBraceDepths = [];
             const exprIsDeclared = name => exprDeclaredSets.some(set => set.has(name));
@@ -884,6 +890,24 @@ function skipStringLike(code, start) {
             const exprSkipSpace = position => {
                 let pos = position;
                 while (pos < code.length && /\s/.test(code[pos])) pos += 1;
+                return pos;
+            };
+            const exprSkipTrivia = position => {
+                let pos = position;
+                while (pos < code.length) {
+                    if (/\s/.test(code[pos])) {
+                        pos += 1;
+                    } else if (code[pos] === '/' && code[pos + 1] === '/') {
+                        pos += 2;
+                        while (pos < code.length && code[pos] !== '\n') pos += 1;
+                    } else if (code[pos] === '/' && code[pos + 1] === '*') {
+                        pos += 2;
+                        while (pos < code.length && !(code[pos] === '*' && code[pos + 1] === '/')) pos += 1;
+                        pos += 2;
+                    } else {
+                        break;
+                    }
+                }
                 return pos;
             };
             while (i < code.length && depth > 0) {
@@ -902,6 +926,16 @@ function skipStringLike(code, start) {
                     while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
                     i += 2;
                     continue;
+                }
+                if ((exprChar === ',' || exprChar === ';' || exprChar === ')' ||
+                    exprChar === ']' || exprChar === '}') && exprFunctionContexts.length > 0) {
+                    const topContext = exprFunctionContexts[exprFunctionContexts.length - 1];
+                    if (topContext.kind === 'concise' &&
+                        topContext.parenDepth === exprParenStack.length &&
+                        topContext.braceDepth === exprBraceStack.length &&
+                        topContext.bracketDepth === exprBracketDepth) {
+                        exprFunctionContexts.pop();
+                    }
                 }
                 const exprPropertyExpected = exprExpectProperty;
                 const exprBlockExpectedHere = exprBlockExpected;
@@ -955,6 +989,8 @@ function skipStringLike(code, start) {
                     }
                     if (word === 'function' && !wasProperty) {
                         exprFunctionHeader = true;
+                        exprFunctionAsync = previousIdentifier === 'async' && !exprLastWasProperty;
+                        exprFunctionGenerator = false;
                     }
                     if (word === 'var' || word === 'let' || word === 'const') {
                         exprInDeclaration = true;
@@ -989,16 +1025,31 @@ function skipStringLike(code, start) {
                     }
                     if (nextChar === '=' && code[nextCharIndex + 1] === '>') {
                         exprAddDeclared(word);
+                        const arrowAsync = previousIdentifier === 'async' && !exprLastWasProperty;
+                        const arrowBodyPosition = exprSkipTrivia(nextCharIndex + 2);
+                        if (code[arrowBodyPosition] === '{') {
+                            exprPendingScope = {
+                                names: [],
+                                functionContext: {async: arrowAsync, generator: false},
+                            };
+                        } else {
+                            exprFunctionContexts.push({
+                                kind: 'concise',
+                                parenDepth: exprParenStack.length,
+                                braceDepth: exprBraceStack.length,
+                                bracketDepth: exprBracketDepth,
+                                async: arrowAsync,
+                                generator: false,
+                            });
+                        }
                     }
                     const forOfOperator = word === 'of' && !wasProperty && exprParenTop &&
                         exprParenTop.control && exprParenTop.keyword === 'for' && !exprParenTop.hasSemicolon;
-                    if ((word === 'await' || word === 'yield') && !wasProperty &&
-                        exprParenTop && exprParenTop.paramDefaultActive &&
-                        nextChar !== ':' && nextChar !== '(') {
-                        exprAddDeclared(word);
-                    }
-                    const contextualKeyword = (word === 'await' || word === 'yield') &&
-                        !wasProperty && !exprIsDeclared(word);
+                    const currentFunctionContext = exprCurrentFunctionContext();
+                    const contextualKeyword = !wasProperty && (
+                        (word === 'await' && currentFunctionContext.async) ||
+                        (word === 'yield' && currentFunctionContext.generator)
+                    );
                     exprExpectDeclarator = false;
                     exprLastIdentifier = word;
                     exprLastWasProperty = wasProperty;
@@ -1023,13 +1074,24 @@ function skipStringLike(code, start) {
                         if (kind === 'pattern') exprPatternDepth += 1;
                     }
                     const opensFunctionScope = exprPendingScope !== null;
+                    let pendingScope = null;
                     if (opensFunctionScope) {
-                        const seed = exprPendingScope;
+                        pendingScope = exprPendingScope;
                         exprPendingScope = null;
-                        exprDeclaredSets.push(new Set(seed));
+                        exprDeclaredSets.push(new Set(pendingScope.names || []));
                     }
                     exprBraceStack.push(exprExpectValue && !exprBlockExpectedHere ? 'object' : 'block');
-                    if (opensFunctionScope) exprScopeBraceDepths.push(exprBraceStack.length);
+                    if (opensFunctionScope) {
+                        exprScopeBraceDepths.push(exprBraceStack.length);
+                        if (pendingScope.functionContext) {
+                            exprFunctionContexts.push({
+                                kind: 'block',
+                                braceDepth: exprBraceStack.length,
+                                async: pendingScope.functionContext.async,
+                                generator: pendingScope.functionContext.generator,
+                            });
+                        }
+                    }
                     depth += 1;
                     exprExpectValue = true;
                     exprLastIdentifier = '';
@@ -1041,6 +1103,11 @@ function skipStringLike(code, start) {
                         exprScopeBraceDepths[exprScopeBraceDepths.length - 1] === closedBraceDepth) {
                         exprScopeBraceDepths.pop();
                         if (exprDeclaredSets.length > 1) exprDeclaredSets.pop();
+                    }
+                    if (exprFunctionContexts.length > 0 &&
+                        exprFunctionContexts[exprFunctionContexts.length - 1].kind === 'block' &&
+                        exprFunctionContexts[exprFunctionContexts.length - 1].braceDepth === closedBraceDepth) {
+                        exprFunctionContexts.pop();
                     }
                     depth -= 1;
                     if (exprInDeclaration && exprDeclPatternStack.length > 0) {
@@ -1063,11 +1130,16 @@ function skipStringLike(code, start) {
                     exprLastIdentifier = '';
                 } else if (exprChar === '(') {
                     const params = exprFunctionHeader || exprLastIdentifier === 'function';
+                    const functionContext = exprFunctionHeader
+                        ? {async: exprFunctionAsync, generator: exprFunctionGenerator}
+                        : null;
                     exprParenStack.push({
                         control: CONTROL_HEADER_KEYWORDS.has(exprLastIdentifier) && !exprLastWasProperty,
                         keyword: exprLastIdentifier,
                         hasSemicolon: false,
                         params,
+                        asyncCandidate: !exprFunctionHeader && exprLastIdentifier === 'async' && !exprLastWasProperty,
+                        functionContext,
                         candidates: [],
                         paramDefaultActive: false,
                         defaultBraceBase: 0,
@@ -1075,6 +1147,8 @@ function skipStringLike(code, start) {
                         defaultParenDepth: 0,
                     });
                     exprFunctionHeader = false;
+                    exprFunctionAsync = false;
+                    exprFunctionGenerator = false;
                     exprExpectValue = true;
                     exprExpectProperty = false;
                     exprLastIdentifier = '';
@@ -1082,19 +1156,39 @@ function skipStringLike(code, start) {
                 } else if (exprChar === ')') {
                     const closedParen = exprParenStack.pop();
                     const closedControl = Boolean(closedParen && closedParen.control);
-                    const afterParen = exprSkipSpace(i + 1);
+                    const afterParen = exprSkipTrivia(i + 1);
                     const isArrow = code[afterParen] === '=' && code[afterParen + 1] === '>';
                     const looksLikeBody = code[afterParen] === '{' && !closedControl;
                     if (closedParen && (closedParen.params || isArrow || looksLikeBody ||
                         closedParen.keyword === 'catch')) {
                         const scopedBlock = isArrow
-                            ? code[exprSkipSpace(afterParen + 2)] === '{'
+                            ? code[exprSkipTrivia(afterParen + 2)] === '{'
                             : code[afterParen] === '{' &&
                                 (closedParen.params || closedParen.keyword === 'catch' || looksLikeBody);
                         if (scopedBlock) {
-                            exprPendingScope = closedParen.candidates.slice();
+                            let functionContext = null;
+                            if (isArrow) {
+                                functionContext = {async: Boolean(closedParen.asyncCandidate), generator: false};
+                            } else if (closedParen.params) {
+                                functionContext = closedParen.functionContext ||
+                                    {async: false, generator: false};
+                            }
+                            exprPendingScope = {
+                                names: closedParen.candidates.slice(),
+                                functionContext,
+                            };
                         } else {
                             for (const candidate of closedParen.candidates) exprAddDeclared(candidate);
+                            if (isArrow) {
+                                exprFunctionContexts.push({
+                                    kind: 'concise',
+                                    parenDepth: exprParenStack.length,
+                                    braceDepth: exprBraceStack.length,
+                                    bracketDepth: exprBracketDepth,
+                                    async: Boolean(closedParen.asyncCandidate),
+                                    generator: false,
+                                });
+                            }
                         }
                     }
                     exprExpectValue = closedControl;
@@ -1197,7 +1291,12 @@ function skipStringLike(code, start) {
                 } else {
                     exprExpectValue = true;
                     exprExpectProperty = exprChar === '.';
-                    if (exprChar !== '*') exprFunctionHeader = false;
+                    if (exprChar === '*' && exprFunctionHeader) exprFunctionGenerator = true;
+                    if (exprChar !== '*') {
+                        exprFunctionHeader = false;
+                        exprFunctionAsync = false;
+                        exprFunctionGenerator = false;
+                    }
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
                 }
