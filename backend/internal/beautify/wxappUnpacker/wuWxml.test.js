@@ -934,3 +934,17 @@ test('round47: template fallback detects declarations after labels, cases, and A
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round48: template fallback handles class keys, identifier ASI, and unicode line terminators', () => {
+    const cases = [
+        '{ var s = `${()=>{ var q={class:1}; var o={m(){ function f(){} /{/.test(z); }}; }}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ async\nfunction f(){}\n/{/.test(z); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ let\nfunction f(){}\n/{/.test(z); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ of\nfunction f(){}\n/{/.test(z); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ x\u2028function f(){}\u2028/{/.test(z); })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ // c\u2028 })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

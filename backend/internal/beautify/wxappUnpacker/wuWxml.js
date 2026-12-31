@@ -926,12 +926,13 @@ function skipStringLike(code, start) {
                 const exprChar = code[i];
                 const exprNext = code[i + 1];
                 if (/\s/.test(exprChar)) {
-                    if (exprChar === '\n' || exprChar === '\r') exprNewlinePending = true;
+                    if (exprChar === '\n' || exprChar === '\r' ||
+                        exprChar === '\u2028' || exprChar === '\u2029') exprNewlinePending = true;
                     i += 1;
                     continue;
                 }
                 if (exprChar === '/' && exprNext === '/') {
-                    while (i < code.length && code[i] !== '\n') i += 1;
+                    while (i < code.length && !/[\n\r\u2028\u2029]/.test(code[i])) i += 1;
                     continue;
                 }
                 if (exprChar === '/' && exprNext === '*') {
@@ -939,7 +940,7 @@ function skipStringLike(code, start) {
                     i += 2;
                     while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
                     i += 2;
-                    if (/[\r\n]/.test(code.slice(commentStart, i))) exprNewlinePending = true;
+                    if (/[\r\n\u2028\u2029]/.test(code.slice(commentStart, i))) exprNewlinePending = true;
                     continue;
                 }
                 const exprLineBreakBeforeToken = exprNewlinePending;
@@ -1081,8 +1082,8 @@ function skipStringLike(code, start) {
                             : !atStatementStart;
                     }
                     if (word === 'class' && !wasProperty) {
-                        const afterClass = exprSkipSpace(end);
-                        if (code[afterClass] !== '(') {
+                        const afterClass = exprSkipTrivia(end);
+                        if (isIdentifierStartAt(code, afterClass) || code[afterClass] === '{') {
                             exprClassPendingStack.push({
                                 braceDepth: exprBraceStack.length,
                                 parenDepth: exprParenStack.length,
@@ -1166,7 +1167,10 @@ function skipStringLike(code, start) {
                     exprExpectValue = forOfOperator || contextualKeyword ||
                         (!wasProperty && REGEX_PRECEDING_KEYWORDS.has(word));
                     exprStatementPosition = word === 'else' || word === 'do';
-                    exprPreviousCanEndStatement = !STATEMENT_NON_ENDING_KEYWORDS.has(word);
+                    const contextualNonEnding = (word === 'await' && currentFunctionContext.async) ||
+                        (word === 'yield' && currentFunctionContext.generator);
+                    exprPreviousCanEndStatement = !STATEMENT_NON_ENDING_KEYWORDS.has(word) &&
+                        !contextualNonEnding;
                     continue;
                 }
                 if ((exprChar >= '0' && exprChar <= '9') ||
@@ -1582,10 +1586,9 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 ]);
 const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
 const STATEMENT_NON_ENDING_KEYWORDS = new Set([
-    'var', 'let', 'const', 'function', 'class', 'if', 'else', 'for', 'while', 'do', 'switch',
+    'var', 'const', 'function', 'class', 'if', 'else', 'for', 'while', 'do', 'switch',
     'case', 'default', 'try', 'catch', 'finally', 'with', 'new', 'typeof', 'void', 'delete',
-    'in', 'instanceof', 'throw', 'yield', 'await', 'extends', 'import', 'export', 'from', 'as',
-    'of', 'async', 'get', 'set',
+    'in', 'instanceof', 'throw', 'extends', 'import', 'export',
 ]);
 const VALUE_END_KEYWORDS = new Set(['true', 'false', 'null', 'undefined', 'this']);
 

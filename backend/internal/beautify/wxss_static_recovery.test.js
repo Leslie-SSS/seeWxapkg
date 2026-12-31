@@ -3488,3 +3488,90 @@ test('round47: labeled switch breaks and overwritten Array iterator prototype', 
     }
   }
 });
+
+test('round48: iterator prototype mutations, nested labeled breaks, and sanitizer function headers', () => {
+  const base = [
+    'var _C = {"./page.wxss": [".", [1], "page{}"]};',
+    'var __COMMON_STYLESHEETS__ = {"./common.wxss": [".", [1], "common{}"]};',
+  ];
+  const extract = lines => Object.keys(_internals.extractStaticStylesheetData(lines.join('\n'))).sort();
+  const evilCall = '(function(_C){ _C["./evil.wxss"] = [".",[1],"evil{}"]; })(window.__COMMON_STYLESHEETS__);';
+  const S = ['./common.wxss', './page.wxss'];
+  assert.deepEqual(extract([
+    ...base,
+    'Array.prototype[Symbol.iterator] = function*(){}; function g(){ for (const x of [1]) { throw 1; } } try { g(); window = {}; } catch(e){}',
+    evilCall,
+  ]), S);
+  assert.deepEqual(extract([
+    ...base,
+    'try { function h(){ outer: { inner: { break outer; } throw 1; } } h(); window = {}; } catch(e){}',
+    evilCall,
+  ]), S);
+  const {combineParseableScripts, parseScript} = require('./wxappUnpacker/wuStatic.js');
+  const arrowSanitized = combineParseableScripts(['var f = x => x ?? 2;']);
+  assert.doesNotThrow(() => parseScript(arrowSanitized), arrowSanitized);
+  assert.match(arrowSanitized, /var f = x =>/);
+});
+
+test('round48: static for-of iterators and prototype self-assignment', async () => {
+  const cases = [
+    [
+      'Array.prototype[Symbol.iterator] = function*(){}; for (const x of [1,2]) { setCssToHead([".",[1],"dead{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+      /dead|sibling/,
+    ],
+    [
+      'delete Array.prototype[Symbol.iterator]; try { for (const x of [1]) { setCssToHead([".",[1],"dead{}"]); } } catch(e){ setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+      /dead|sibling/,
+    ],
+    [
+      'String.prototype[Symbol.iterator] = function*(){}; for (const x of "ab") { setCssToHead([".",[1],"dead{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+      /dead|sibling/,
+    ],
+    [
+      'setCssToHead([".",[1],"before{}"]); Array.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator]; function g(a){} g[Symbol.iterator] = Array.prototype[Symbol.iterator]; for (const x of g) { setCssToHead([".",[1],"dead{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.before\{\}\.dead\{\}\.after\{\}$/,
+      /sibling/,
+    ],
+    [
+      'setCssToHead([".",[1],"before{}"]); Array.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator] || function(){}; function g(){} g[Symbol.iterator] = Array.prototype[Symbol.iterator]; for (const x of g) { setCssToHead([".",[1],"dead{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.before\{\}\.after\{\}$/,
+      /dead|sibling/,
+    ],
+    [
+      'function render(a = 1 ?? 2) { setCssToHead([".",[1],"a{}"]); } render(); setCssToHead([".",[1],"after{}"]);',
+      /^\.a\{\}\.after\{\}$/,
+      /sibling/,
+    ],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round48-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

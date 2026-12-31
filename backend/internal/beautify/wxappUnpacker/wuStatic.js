@@ -51,9 +51,75 @@ function sanitizeModernScript(code) {
             inner += code.slice(cursor, bodyNode.end);
             return inner;
         };
+        const sanitizePattern = pattern => {
+            if (!pattern || typeof pattern.start !== 'number' || typeof pattern.end !== 'number') return null;
+            const piece = code.slice(pattern.start, pattern.end);
+            if (canParse('function __seewx__(' + piece + '){}')) return piece;
+            if (pattern.type === 'AssignmentPattern') {
+                const left = sanitizePattern(pattern.left);
+                const right = sanitizeExpression(pattern.right);
+                if (left === null || right === null) return null;
+                return left + ' = ' + right;
+            }
+            if (pattern.type === 'RestElement') {
+                const argument = sanitizePattern(pattern.argument);
+                return argument === null ? null : '...' + argument;
+            }
+            if (pattern.type === 'ArrayPattern') {
+                const elements = (pattern.elements || []).map(element =>
+                    element === null ? '' : sanitizePattern(element));
+                if (elements.some(element => element === null)) return null;
+                return '[' + elements.join(', ') + ']';
+            }
+            if (pattern.type === 'ObjectPattern') {
+                const parts = [];
+                for (const property of pattern.properties || []) {
+                    if (!property) continue;
+                    if (property.type === 'RestElement') {
+                        const argument = sanitizePattern(property.argument);
+                        if (argument === null) return null;
+                        parts.push('...' + argument);
+                        continue;
+                    }
+                    let keyText;
+                    if (property.computed) {
+                        const keyExpression = sanitizeExpression(property.key);
+                        if (keyExpression === null) return null;
+                        keyText = '[' + keyExpression + ']';
+                    } else {
+                        keyText = code.slice(property.key.start, property.key.end);
+                    }
+                    if (property.shorthand && property.value && property.value.type === 'Identifier' &&
+                        property.key && property.key.type === 'Identifier' &&
+                        property.value.name === property.key.name) {
+                        parts.push(keyText);
+                        continue;
+                    }
+                    const valueText = sanitizePattern(property.value);
+                    if (valueText === null) return null;
+                    parts.push(keyText + ': ' + valueText);
+                }
+                return '{' + parts.join(', ') + '}';
+            }
+            return null;
+        };
+        const sanitizeFunctionHeader = node => {
+            let header = code.slice(node.start, node.body.start);
+            const params = Array.isArray(node.params) ? node.params : [];
+            for (let index = params.length - 1; index >= 0; index -= 1) {
+                const param = params[index];
+                if (!param || typeof param.start !== 'number' || typeof param.end !== 'number') continue;
+                const piece = code.slice(param.start, param.end);
+                const replacement = sanitizePattern(param);
+                if (replacement === null || replacement === piece) continue;
+                const relativeStart = param.start - node.start;
+                const relativeEnd = param.end - node.start;
+                header = header.slice(0, relativeStart) + replacement + header.slice(relativeEnd);
+            }
+            return header;
+        };
         const sanitizeFunctionBody = node => {
-            const header = code.slice(node.start, node.body.start);
-            return header + '{' + sanitizeBlockBody(node.body);
+            return sanitizeFunctionHeader(node) + '{' + sanitizeBlockBody(node.body);
         };
         const modernPlaceholder = '__seewx_modern__';
         const wrapExpression = text => '(' + text + ')';
@@ -78,7 +144,13 @@ function sanitizeModernScript(code) {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);
             if (canParseExpression(piece)) return piece;
-            if ((node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') &&
+            if (node.type === 'ArrowFunctionExpression' && node.body) {
+                if (node.body.type === 'BlockStatement') return sanitizeFunctionBody(node);
+                const body = sanitizeExpression(node.body);
+                if (body === null) return null;
+                return sanitizeFunctionHeader(node) + body;
+            }
+            if (node.type === 'FunctionExpression' &&
                 node.body && node.body.type === 'BlockStatement') {
                 return sanitizeFunctionBody(node);
             }
