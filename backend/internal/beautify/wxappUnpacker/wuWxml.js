@@ -870,7 +870,14 @@ function skipStringLike(code, start) {
             let exprPatternDefaultDeclDepth = 0;
             let exprPatternDefaultParenDepth = 0;
             let exprFunctionHeader = false;
-            const exprDeclared = new Set();
+            let exprPendingScope = null;
+            const exprDeclaredSets = [new Set()];
+            const exprScopeBraceDepths = [];
+            const exprIsDeclared = name => exprDeclaredSets.some(set => set.has(name));
+            const exprAddDeclared = name => {
+                const current = exprDeclaredSets[exprDeclaredSets.length - 1];
+                if (current) current.add(name);
+            };
             const exprDeclPatternStack = [];
             const exprBraceStack = [];
             const exprParenStack = [];
@@ -962,31 +969,36 @@ function skipStringLike(code, start) {
                     } else if (exprInDeclaration && exprDeclarationPhase === 'bind' && !wasProperty &&
                         word !== 'in' && word !== 'of' && word !== 'instanceof') {
                         const isPatternPropertyKey = nextChar === ':';
-                        if (!exprPatternDefaultActive && !isPatternPropertyKey) exprDeclared.add(word);
+                        if (!exprPatternDefaultActive && !isPatternPropertyKey) exprAddDeclared(word);
                         if (exprPatternDepth === 0 && nextChar !== ',' && nextChar !== '}' &&
                             nextChar !== ']' && nextChar !== ':' && nextChar !== '=') {
                             exprDeclarationPhase = 'init';
                         }
                     } else if (exprInDeclaration && exprExpectDeclarator) {
-                        exprDeclared.add(word);
+                        exprAddDeclared(word);
                     }
                     const followedByOf = nextCharIndex < code.length &&
                         code.startsWith('of', nextCharIndex) &&
                         !isIdentifierPartAt(code, nextCharIndex + 2);
                     if (exprParenTop && exprParenTop.control && exprParenTop.keyword === 'for' &&
                         !exprParenTop.hasSemicolon && followedByOf && word !== 'of' && !wasProperty) {
-                        exprDeclared.add(word);
+                        exprAddDeclared(word);
                     }
                     if (exprParenTop && !exprParenTop.paramDefaultActive && nextChar !== ':') {
                         exprParenTop.candidates.push(word);
                     }
                     if (nextChar === '=' && code[nextCharIndex + 1] === '>') {
-                        exprDeclared.add(word);
+                        exprAddDeclared(word);
                     }
                     const forOfOperator = word === 'of' && !wasProperty && exprParenTop &&
                         exprParenTop.control && exprParenTop.keyword === 'for' && !exprParenTop.hasSemicolon;
+                    if ((word === 'await' || word === 'yield') && !wasProperty &&
+                        exprParenTop && exprParenTop.paramDefaultActive &&
+                        nextChar !== ':' && nextChar !== '(') {
+                        exprAddDeclared(word);
+                    }
                     const contextualKeyword = (word === 'await' || word === 'yield') &&
-                        !wasProperty && !exprDeclared.has(word);
+                        !wasProperty && !exprIsDeclared(word);
                     exprExpectDeclarator = false;
                     exprLastIdentifier = word;
                     exprLastWasProperty = wasProperty;
@@ -1010,13 +1022,26 @@ function skipStringLike(code, start) {
                         exprDeclPatternStack.push({delim: '{', kind});
                         if (kind === 'pattern') exprPatternDepth += 1;
                     }
+                    const opensFunctionScope = exprPendingScope !== null;
+                    if (opensFunctionScope) {
+                        const seed = exprPendingScope;
+                        exprPendingScope = null;
+                        exprDeclaredSets.push(new Set(seed));
+                    }
                     exprBraceStack.push(exprExpectValue && !exprBlockExpectedHere ? 'object' : 'block');
+                    if (opensFunctionScope) exprScopeBraceDepths.push(exprBraceStack.length);
                     depth += 1;
                     exprExpectValue = true;
                     exprLastIdentifier = '';
                     exprExpectDeclarator = false;
                 } else if (exprChar === '}') {
+                    const closedBraceDepth = exprBraceStack.length;
                     const closedKind = exprBraceStack.pop() || 'block';
+                    if (exprScopeBraceDepths.length > 0 &&
+                        exprScopeBraceDepths[exprScopeBraceDepths.length - 1] === closedBraceDepth) {
+                        exprScopeBraceDepths.pop();
+                        if (exprDeclaredSets.length > 1) exprDeclaredSets.pop();
+                    }
                     depth -= 1;
                     if (exprInDeclaration && exprDeclPatternStack.length > 0) {
                         const top = exprDeclPatternStack[exprDeclPatternStack.length - 1];
@@ -1062,7 +1087,15 @@ function skipStringLike(code, start) {
                     const looksLikeBody = code[afterParen] === '{' && !closedControl;
                     if (closedParen && (closedParen.params || isArrow || looksLikeBody ||
                         closedParen.keyword === 'catch')) {
-                        for (const candidate of closedParen.candidates) exprDeclared.add(candidate);
+                        const scopedBlock = isArrow
+                            ? code[exprSkipSpace(afterParen + 2)] === '{'
+                            : code[afterParen] === '{' &&
+                                (closedParen.params || closedParen.keyword === 'catch' || looksLikeBody);
+                        if (scopedBlock) {
+                            exprPendingScope = closedParen.candidates.slice();
+                        } else {
+                            for (const candidate of closedParen.candidates) exprAddDeclared(candidate);
+                        }
                     }
                     exprExpectValue = closedControl;
                     exprBlockExpected = closedControl;
@@ -1145,7 +1178,7 @@ function skipStringLike(code, start) {
                         exprDeclarationPhase = 'init';
                     }
                     const topParen = exprParenStack.length ? exprParenStack[exprParenStack.length - 1] : null;
-                    if (topParen && !topParen.paramDefaultActive) {
+                    if (exprNext !== '>' && topParen && !topParen.paramDefaultActive) {
                         topParen.paramDefaultActive = true;
                         topParen.defaultBraceBase = exprBraceStack.length;
                         topParen.defaultBracketBase = exprBracketDepth;

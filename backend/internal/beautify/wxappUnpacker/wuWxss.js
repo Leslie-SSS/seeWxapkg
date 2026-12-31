@@ -1288,6 +1288,127 @@ function extractStaticStylesheetData(code) {
         const recordEarlierParam = (name, info) => {
             earlierParamBindings.set(name, info);
         };
+        const analyzePatternParamGlobals = (param, argument) => {
+            const result = new Map();
+            const pattern = param && param.type === 'AssignmentPattern' ? param.left : param;
+            if (!pattern || (pattern.type !== 'ObjectPattern' && pattern.type !== 'ArrayPattern')) return result;
+            const argumentIsUndefined = !argument || isExplicitUndefinedArgument(argument);
+            let rootSource;
+            if (!argumentIsUndefined) {
+                rootSource = {
+                    status: argument.type === 'ObjectExpression' || argument.type === 'ArrayExpression'
+                        ? 'value' : 'unknown',
+                    node: argument,
+                    useDefaultCtx: false,
+                };
+            } else if (param.type === 'AssignmentPattern') {
+                const init = param.right;
+                rootSource = {
+                    status: init && (init.type === 'ObjectExpression' || init.type === 'ArrayExpression')
+                        ? 'value' : 'unknown',
+                    node: init,
+                    useDefaultCtx: true,
+                };
+            } else {
+                rootSource = {status: 'unknown', node: null, useDefaultCtx: false};
+            }
+            const evalGlobal = (sourceNode, useDefaultCtx) => {
+                if (!sourceNode) return false;
+                try {
+                    const evaluate = () => expressionIsGlobalObject(sourceNode);
+                    return useDefaultCtx ? withEarlierParamScope(evaluate) : evaluate();
+                } catch (error) {
+                    return false;
+                }
+            };
+            const propertyKey = property => {
+                if (!property || !property.key) return null;
+                if (property.key.type === 'Identifier') return property.key.name;
+                if (property.key.type === 'Literal') return String(property.key.value);
+                return null;
+            };
+            const propertySource = (source, keyName) => {
+                if (source.status !== 'value') {
+                    return {status: source.status, node: null, useDefaultCtx: source.useDefaultCtx};
+                }
+                if (source.node && source.node.type === 'ObjectExpression') {
+                    for (const property of source.node.properties || []) {
+                        if (!property || property.type !== 'Property') continue;
+                        if (propertyKey(property) === keyName) {
+                            return {status: 'value', node: property.value, useDefaultCtx: source.useDefaultCtx};
+                        }
+                    }
+                    return {status: 'missing', node: null, useDefaultCtx: source.useDefaultCtx};
+                }
+                return {status: 'unknown', node: null, useDefaultCtx: source.useDefaultCtx};
+            };
+            const elementSource = (source, index) => {
+                if (source.status !== 'value') {
+                    return {status: source.status, node: null, useDefaultCtx: source.useDefaultCtx};
+                }
+                if (source.node && source.node.type === 'ArrayExpression') {
+                    const element = (source.node.elements || [])[index];
+                    if (!element) return {status: 'missing', node: null, useDefaultCtx: source.useDefaultCtx};
+                    return {status: 'value', node: element, useDefaultCtx: source.useDefaultCtx};
+                }
+                return {status: 'unknown', node: null, useDefaultCtx: source.useDefaultCtx};
+            };
+            const visit = (binding, source) => {
+                if (!binding) return;
+                if (binding.type === 'RestElement') {
+                    for (const name of collectPatternNames(binding.argument)) {
+                        if (GLOBAL_OBJECT_NAMES.has(name)) result.set(name, {isGlobal: false});
+                    }
+                    return;
+                }
+                if (binding.type === 'AssignmentPattern') {
+                    let effective = source;
+                    if (source.status === 'missing' ||
+                        (source.status === 'value' && isExplicitUndefinedArgument(source.node))) {
+                        effective = {status: 'value', node: binding.right, useDefaultCtx: true};
+                    }
+                    visit(binding.left, effective);
+                    return;
+                }
+                if (binding.type === 'Identifier') {
+                    if (GLOBAL_OBJECT_NAMES.has(binding.name)) {
+                        result.set(binding.name, {
+                            isGlobal: source.status === 'value' && evalGlobal(source.node, source.useDefaultCtx),
+                        });
+                    }
+                    return;
+                }
+                if (binding.type === 'ObjectPattern') {
+                    for (const property of binding.properties || []) {
+                        if (!property) continue;
+                        if (property.type === 'RestElement') {
+                            visit(property.argument, {status: 'unknown', node: null, useDefaultCtx: source.useDefaultCtx});
+                            continue;
+                        }
+                        const keyName = propertyKey(property);
+                        const childSource = keyName === null
+                            ? {status: 'unknown', node: null, useDefaultCtx: source.useDefaultCtx}
+                            : propertySource(source, keyName);
+                        visit(property.value, childSource);
+                    }
+                    return;
+                }
+                if (binding.type === 'ArrayPattern') {
+                    const elements = binding.elements || [];
+                    for (let index = 0; index < elements.length; index += 1) {
+                        const element = elements[index];
+                        if (!element) continue;
+                        if (element.type === 'RestElement') {
+                            visit(element.argument, {status: 'unknown', node: null, useDefaultCtx: source.useDefaultCtx});
+                            continue;
+                        }
+                        visit(element, elementSource(source, index));
+                    }
+                }
+            };
+            visit(pattern, rootSource);
+            return result;
+        };
         for (let index = 0; index < params.length; index += 1) {
             const param = params[index];
             if (!param) continue;
@@ -1296,6 +1417,9 @@ function extractStaticStylesheetData(code) {
             let paramIsGlobal = false;
             let paramStaticKnown = false;
             let paramStaticValue = UNKNOWN_LOCAL;
+            const patternGlobalInfo = target && target.type !== 'Identifier'
+                ? analyzePatternParamGlobals(param, args[index] || null)
+                : null;
             if (target && target.type === 'Identifier') {
                 const argumentIsUndefined = !argument || isExplicitUndefinedArgument(argument);
                 const hasArgumentValue = Boolean(argument) && !argumentIsUndefined;
@@ -1400,7 +1524,14 @@ function extractStaticStylesheetData(code) {
                     if (isTracked(name)) innerShadowed.add(name);
                     parameterShadows.add(name);
                     localFunctions.set(name, null);
-                    recordEarlierParam(name, {isGlobal: false, known: false, value: UNKNOWN_LOCAL});
+                    const patternInfo = patternGlobalInfo && patternGlobalInfo.get(name);
+                    const isGlobalPattern = Boolean(patternInfo && patternInfo.isGlobal);
+                    if (isGlobalPattern) paramGlobalObjectAliases.add(name);
+                    recordEarlierParam(name, {
+                        isGlobal: isGlobalPattern,
+                        known: false,
+                        value: UNKNOWN_LOCAL,
+                    });
                 }
             }
         }
@@ -1521,43 +1652,106 @@ function extractStaticStylesheetData(code) {
         return null;
     }
 
-    function ignoredExpressionDefinitelyThrows(node, depth = 0) {
+    function ignoredExpressionDefinitelyThrows(node, depth = 0, overrides = null, getEnv = null) {
         if (!node || typeof node !== 'object' || depth > 12) return false;
+        const env = getEnv || localValueEnv;
         if (node.type === 'CallExpression' && node.callee && node.callee.type === 'Identifier') {
-            const fn = findIgnoredFunctionDeclaration(node.callee.name);
+            const name = node.callee.name;
+            const fn = overrides && overrides.has(name)
+                ? overrides.get(name)
+                : findIgnoredFunctionDeclaration(name);
             if (fn && fn.body) {
                 if (fn.body.type === 'BlockStatement') {
-                    return ignoredStatementsDefinitelyThrow(fn.body.body, depth + 1);
+                    return ignoredStatementsDefinitelyThrow(fn.body.body, depth + 1, overrides, getEnv);
                 }
-                return ignoredExpressionDefinitelyThrows(fn.body, depth + 1);
+                return ignoredExpressionDefinitelyThrows(fn.body, depth + 1, overrides, getEnv);
             }
             return false;
         }
         if (node.type === 'SequenceExpression') {
-            return (node.expressions || []).some(expr => ignoredExpressionDefinitelyThrows(expr, depth));
+            return (node.expressions || []).some(expr =>
+                ignoredExpressionDefinitelyThrows(expr, depth, overrides, getEnv));
         }
         if (node.type === 'AssignmentExpression') {
-            return ignoredExpressionDefinitelyThrows(node.right, depth);
+            return ignoredExpressionDefinitelyThrows(node.right, depth, overrides, getEnv);
         }
         if (node.type === 'ConditionalExpression') {
-            const condition = evaluateKnownCondition(node.test, localValueEnv());
+            const condition = evaluateKnownCondition(node.test, env());
             if (condition.known) {
-                return ignoredExpressionDefinitelyThrows(condition.value ? node.consequent : node.alternate, depth);
+                return ignoredExpressionDefinitelyThrows(
+                    condition.value ? node.consequent : node.alternate, depth, overrides, getEnv);
             }
-            return ignoredExpressionDefinitelyThrows(node.consequent, depth) &&
-                ignoredExpressionDefinitelyThrows(node.alternate, depth);
+            return ignoredExpressionDefinitelyThrows(node.consequent, depth, overrides, getEnv) &&
+                ignoredExpressionDefinitelyThrows(node.alternate, depth, overrides, getEnv);
         }
         if (node.type === 'LogicalExpression') {
-            const left = evaluateKnownCondition(node.left, localValueEnv());
-            if (!left.known) return false;
-            if (node.operator === '&&') return left.value ? ignoredExpressionDefinitelyThrows(node.right, depth) : false;
-            if (node.operator === '||') return left.value ? false : ignoredExpressionDefinitelyThrows(node.right, depth);
+            const left = evaluateKnownCondition(node.left, env());
+            if (!left.known) {
+                return ignoredExpressionDefinitelyThrows(node.left, depth, overrides, getEnv) ||
+                    ignoredExpressionDefinitelyThrows(node.right, depth, overrides, getEnv);
+            }
+            if (node.operator === '&&') {
+                return left.value
+                    ? ignoredExpressionDefinitelyThrows(node.right, depth, overrides, getEnv) : false;
+            }
+            if (node.operator === '||') {
+                return left.value
+                    ? false : ignoredExpressionDefinitelyThrows(node.right, depth, overrides, getEnv);
+            }
             if (node.operator === '??') {
                 return left.value === null || left.value === undefined
-                    ? ignoredExpressionDefinitelyThrows(node.right, depth) : false;
+                    ? ignoredExpressionDefinitelyThrows(node.right, depth, overrides, getEnv) : false;
             }
         }
         return false;
+    }
+
+    function ignoredStatementCompletion(stmt, depth = 0, overrides = null, getEnv = null) {
+        if (!stmt || typeof stmt !== 'object' || depth > 12) return 'normal';
+        const env = getEnv || localValueEnv;
+        if (stmt.type === 'ThrowStatement') {
+            return ignoredExpressionDefinitelyThrows(stmt.argument, depth, overrides, getEnv)
+                ? 'throw' : 'throw';
+        }
+        if (stmt.type === 'ReturnStatement') {
+            return ignoredExpressionDefinitelyThrows(stmt.argument, depth, overrides, getEnv)
+                ? 'throw' : 'abrupt';
+        }
+        if (stmt.type === 'BreakStatement' || stmt.type === 'ContinueStatement') return 'abrupt';
+        if (stmt.type === 'BlockStatement') {
+            return ignoredStatementsCompletion(stmt.body, depth + 1, overrides, getEnv);
+        }
+        if (stmt.type === 'ExpressionStatement') {
+            return ignoredExpressionDefinitelyThrows(stmt.expression, depth, overrides, getEnv)
+                ? 'throw' : 'normal';
+        }
+        if (stmt.type === 'VariableDeclaration') {
+            return (stmt.declarations || []).some(declaration =>
+                ignoredExpressionDefinitelyThrows(declaration.init, depth, overrides, getEnv))
+                ? 'throw' : 'normal';
+        }
+        if (stmt.type === 'IfStatement') {
+            const condition = evaluateKnownCondition(stmt.test, env());
+            if (condition.known) {
+                return ignoredStatementCompletion(
+                    condition.value ? stmt.consequent : stmt.alternate, depth + 1, overrides, getEnv);
+            }
+            const first = ignoredStatementCompletion(stmt.consequent, depth + 1, overrides, getEnv);
+            const second = ignoredStatementCompletion(stmt.alternate, depth + 1, overrides, getEnv);
+            return first === second ? first : 'maybe';
+        }
+        return 'normal';
+    }
+
+    function ignoredStatementsCompletion(statements, depth = 0, overrides = null, getEnv = null) {
+        let uncertain = false;
+        for (const statement of statements || []) {
+            const completion = ignoredStatementCompletion(statement, depth, overrides, getEnv);
+            if (completion === 'throw') return 'throw';
+            if (completion === 'abrupt') return 'abrupt';
+            if (completion === 'maybe') uncertain = true;
+        }
+        return uncertain ? 'maybe' : 'normal';
     }
 
     function ignoredStatementAlwaysAbrupt(stmt, depth) {
@@ -1577,66 +1771,157 @@ function extractStaticStylesheetData(code) {
         return false;
     }
 
-    function ignoredStatementsDefinitelyThrow(statements, depth = 0) {
+    function ignoredStatementsDefinitelyThrow(statements, depth = 0, overrides = null, getEnv = null) {
         for (const statement of statements || []) {
-            if (ignoredStatementDefinitelyThrows(statement, depth)) return true;
+            if (ignoredStatementDefinitelyThrows(statement, depth, overrides, getEnv)) return true;
             if (ignoredStatementAlwaysAbrupt(statement, depth)) return false;
         }
         return false;
     }
 
-    function ignoredStatementDefinitelyThrows(stmt, depth = 0) {
+    function ignoredStatementDefinitelyThrows(stmt, depth = 0, overrides = null, getEnv = null) {
         if (!stmt || typeof stmt !== 'object' || depth > 12) return false;
+        const env = getEnv || localValueEnv;
         if (stmt.type === 'ThrowStatement') return true;
-        if (stmt.type === 'BlockStatement') return ignoredStatementsDefinitelyThrow(stmt.body, depth);
-        if (stmt.type === 'ExpressionStatement') return ignoredExpressionDefinitelyThrows(stmt.expression, depth);
+        if (stmt.type === 'BlockStatement') {
+            return ignoredStatementsDefinitelyThrow(stmt.body, depth, overrides, getEnv);
+        }
+        if (stmt.type === 'ExpressionStatement') {
+            return ignoredExpressionDefinitelyThrows(stmt.expression, depth, overrides, getEnv);
+        }
         if (stmt.type === 'VariableDeclaration') {
             return (stmt.declarations || []).some(declaration =>
-                ignoredExpressionDefinitelyThrows(declaration.init, depth));
+                ignoredExpressionDefinitelyThrows(declaration.init, depth, overrides, getEnv));
         }
         if (stmt.type === 'IfStatement') {
-            const condition = evaluateKnownCondition(stmt.test, localValueEnv());
+            const condition = evaluateKnownCondition(stmt.test, env());
             if (condition.known) {
-                return ignoredStatementDefinitelyThrows(condition.value ? stmt.consequent : stmt.alternate, depth);
+                return ignoredStatementDefinitelyThrows(
+                    condition.value ? stmt.consequent : stmt.alternate, depth, overrides, getEnv);
             }
-            return ignoredStatementDefinitelyThrows(stmt.consequent, depth) &&
-                ignoredStatementDefinitelyThrows(stmt.alternate, depth);
+            return ignoredStatementDefinitelyThrows(stmt.consequent, depth, overrides, getEnv) &&
+                ignoredStatementDefinitelyThrows(stmt.alternate, depth, overrides, getEnv);
         }
         if (stmt.type === 'TryStatement') {
-            if (stmt.finalizer && ignoredStatementsDefinitelyThrow(stmt.finalizer.body, depth)) return true;
-            const blockThrows = stmt.block && ignoredStatementsDefinitelyThrow(stmt.block.body, depth);
+            if (stmt.finalizer) {
+                if (ignoredStatementsDefinitelyThrow(stmt.finalizer.body, depth, overrides, getEnv)) return true;
+                if (ignoredStatementsCompletion(stmt.finalizer.body, depth, overrides, getEnv) === 'abrupt') {
+                    return false;
+                }
+            }
+            const blockThrows = stmt.block &&
+                ignoredStatementsDefinitelyThrow(stmt.block.body, depth, overrides, getEnv);
             if (!blockThrows) return false;
             if (!stmt.handler) return true;
-            return ignoredStatementsDefinitelyThrow(stmt.handler.body && stmt.handler.body.body, depth);
+            return ignoredStatementsDefinitelyThrow(
+                stmt.handler.body && stmt.handler.body.body, depth, overrides, getEnv);
         }
         return false;
     }
 
     function shadowGlobalBindingsInIgnoredStatement(node) {
-        const applyVariableDeclaration = declaration => {
-            if (!declaration || !declaration.init) return;
+        const UNKNOWN_HELPER = Symbol('ignored-helper-unknown');
+        const helperLocalValues = new Map();
+        const helperFunctionOverrides = new Map();
+        const helperEnv = () => {
+            const resolved = localValueEnv();
+            for (const [name, value] of helperLocalValues) {
+                if (value === UNKNOWN_HELPER) delete resolved[name];
+                else resolved[name] = value;
+            }
+            return resolved;
+        };
+        const setHelperLocalFromExpression = (name, expression) => {
+            if (!expression) {
+                helperLocalValues.set(name, UNKNOWN_HELPER);
+                return;
+            }
+            try {
+                const value = staticEvaluate(expression, helperEnv());
+                helperLocalValues.set(name, value === undefined ? undefined : value);
+            } catch (error) {
+                helperLocalValues.set(name, UNKNOWN_HELPER);
+            }
+        };
+        const setHelperFunctionOverride = (name, expression) => {
+            if (!expression) {
+                helperFunctionOverrides.delete(name);
+                return;
+            }
+            if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
+                expression.type === 'FunctionDeclaration') {
+                helperFunctionOverrides.set(name, expression);
+            } else if (expression.type === 'Identifier' && helperFunctionOverrides.has(expression.name)) {
+                helperFunctionOverrides.set(name, helperFunctionOverrides.get(expression.name));
+            } else {
+                helperFunctionOverrides.set(name, null);
+            }
+        };
+        const markHelperUnknown = name => {
+            helperLocalValues.set(name, UNKNOWN_HELPER);
+            helperFunctionOverrides.set(name, null);
+        };
+        const applyGlobalDeclaration = (declaration, kind) => {
+            if (!declaration) return;
+            if (declaration.id && declaration.id.type === 'Identifier') {
+                const name = declaration.id.name;
+                if (GLOBAL_OBJECT_NAMES.has(name)) {
+                    const isGlobalInit = Boolean(declaration.init) &&
+                        expressionIsGlobalObject(declaration.init);
+                    updateGlobalAliasBinding(name, isGlobalInit, kind === 'var' ? 'var' : 'block');
+                }
+                if (kind === 'var') {
+                    setHelperLocalFromExpression(name, declaration.init || null);
+                } else {
+                    setHelperLocalFromExpression(name, declaration.init || null);
+                }
+                if (declaration.init) setHelperFunctionOverride(name, declaration.init);
+                return;
+            }
             for (const name of collectPatternNames(declaration.id)) {
-                if (!GLOBAL_OBJECT_NAMES.has(name)) continue;
-                const isGlobalInit = declaration.id && declaration.id.type === 'Identifier' &&
-                    expressionIsGlobalObject(declaration.init);
-                updateGlobalAliasBinding(name, isGlobalInit, 'var');
+                if (GLOBAL_OBJECT_NAMES.has(name)) updateGlobalAliasBinding(name, false, kind === 'var' ? 'var' : 'block');
+                markHelperUnknown(name);
             }
         };
         const walkExpression = expression => {
             if (!expression || typeof expression !== 'object') return null;
+            if (Array.isArray(expression)) {
+                for (const item of expression) {
+                    const control = walkExpression(item);
+                    if (control) return control;
+                }
+                return null;
+            }
+            if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
+                expression.type === 'FunctionDeclaration') {
+                return null;
+            }
             if (expression.type === 'AssignmentExpression') {
                 const rightControl = walkExpression(expression.right);
                 if (rightControl) return rightControl;
-                if (expression.left && expression.left.type === 'Identifier' &&
-                    GLOBAL_OBJECT_NAMES.has(expression.left.name)) {
-                    updateGlobalAliasBinding(
-                        expression.left.name,
-                        expression.operator === '=' && expressionIsGlobalObject(expression.right),
-                        'assign'
-                    );
-                } else if (expression.left && expression.left.type !== 'Identifier') {
+                if (expression.left && expression.left.type === 'Identifier') {
+                    const name = expression.left.name;
+                    if (GLOBAL_OBJECT_NAMES.has(name)) {
+                        updateGlobalAliasBinding(
+                            name,
+                            expression.operator === '=' && expressionIsGlobalObject(expression.right),
+                            'assign'
+                        );
+                    }
+                    if (expression.operator === '=') {
+                        setHelperLocalFromExpression(name, expression.right);
+                        setHelperFunctionOverride(name, expression.right);
+                    } else {
+                        markHelperUnknown(name);
+                    }
+                } else if (expression.left && expression.left.type === 'MemberExpression') {
                     const leftControl = walkExpression(expression.left);
                     if (leftControl) return leftControl;
+                } else if (expression.left && typeof expression.left === 'object') {
+                    for (const name of collectPatternNames(expression.left)) {
+                        if (GLOBAL_OBJECT_NAMES.has(name)) updateGlobalAliasBinding(name, false, 'assign');
+                        markHelperUnknown(name);
+                    }
                 }
                 return null;
             }
@@ -1651,36 +1936,65 @@ function extractStaticStylesheetData(code) {
                 const calleeControl = walkExpression(expression.callee);
                 if (calleeControl) return calleeControl;
                 for (const arg of expression.arguments || []) {
-                    const control = walkExpression(arg);
-                    if (control) return control;
+                    const argControl = walkExpression(arg);
+                    if (argControl) return argControl;
                 }
                 if (expression.callee && expression.callee.type === 'Identifier' &&
-                    ignoredExpressionDefinitelyThrows(expression)) return 'throw';
+                    ignoredExpressionDefinitelyThrows(expression, 0, helperFunctionOverrides, helperEnv)) {
+                    return 'throw';
+                }
                 return null;
             }
             if (expression.type === 'ConditionalExpression') {
-                const condition = evaluateKnownCondition(expression.test, localValueEnv());
-                if (!condition.known) return null;
-                return walkExpression(condition.value ? expression.consequent : expression.alternate);
+                const testControl = walkExpression(expression.test);
+                if (testControl) return testControl;
+                const condition = evaluateKnownCondition(expression.test, helperEnv());
+                if (condition.known) {
+                    return walkExpression(condition.value ? expression.consequent : expression.alternate);
+                }
+                const consequentControl = walkExpression(expression.consequent);
+                const alternateControl = walkExpression(expression.alternate);
+                if (consequentControl && alternateControl && consequentControl === alternateControl) {
+                    return consequentControl;
+                }
+                return null;
             }
             if (expression.type === 'LogicalExpression') {
-                const left = evaluateKnownCondition(expression.left, localValueEnv());
-                if (!left.known) return null;
-                if (expression.operator === '&&') {
-                    return left.value ? walkExpression(expression.right) : null;
+                const leftControl = walkExpression(expression.left);
+                if (leftControl) return leftControl;
+                const left = evaluateKnownCondition(expression.left, helperEnv());
+                if (left.known) {
+                    if (expression.operator === '&&') {
+                        return left.value ? walkExpression(expression.right) : null;
+                    }
+                    if (expression.operator === '||') {
+                        return left.value ? null : walkExpression(expression.right);
+                    }
+                    if (expression.operator === '??') {
+                        return left.value === null || left.value === undefined
+                            ? walkExpression(expression.right) : null;
+                    }
                 }
-                if (expression.operator === '||') {
-                    const rightControl = walkExpression(expression.left);
-                    if (rightControl) return rightControl;
-                    return left.value ? null : walkExpression(expression.right);
-                }
-                if (expression.operator === '??') {
-                    const rightControl = walkExpression(expression.left);
-                    if (rightControl) return rightControl;
-                    return left.value === null || left.value === undefined ? walkExpression(expression.right) : null;
-                }
+                walkExpression(expression.right);
+                return null;
             }
-            if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression') {
+            if (expression.type === 'UpdateExpression' && expression.argument &&
+                expression.argument.type === 'Identifier') {
+                const name = expression.argument.name;
+                let changed = false;
+                try {
+                    const previous = staticEvaluate(expression.argument, helperEnv());
+                    if (typeof previous === 'number') {
+                        const delta = expression.operator === '++' ? 1 : -1;
+                        helperLocalValues.set(name, previous + delta);
+                        changed = true;
+                    }
+                } catch (error) {
+                    // Unknown update result.
+                }
+                if (!changed) helperLocalValues.set(name, UNKNOWN_HELPER);
+                helperFunctionOverrides.set(name, null);
+                if (GLOBAL_OBJECT_NAMES.has(name)) updateGlobalAliasBinding(name, false, 'assign');
                 return null;
             }
             for (const key of Object.keys(expression)) {
@@ -1689,19 +2003,13 @@ function extractStaticStylesheetData(code) {
                 if (value && typeof value === 'object') {
                     if (Array.isArray(value)) {
                         for (const item of value) {
-                            if (item && typeof item === 'object' && typeof item.type === 'string') {
-                                if (item.type === 'AssignmentExpression' || item.type === 'CallExpression' ||
-                                    item.type === 'SequenceExpression' || item.type === 'ConditionalExpression' ||
-                                    item.type === 'LogicalExpression') {
-                                    const control = walkExpression(item);
-                                    if (control) return control;
-                                }
+                            if (item && typeof item === 'object' && typeof item.type === 'string' &&
+                                !item.type.endsWith('Statement')) {
+                                const control = walkExpression(item);
+                                if (control) return control;
                             }
                         }
-                    } else if (typeof value.type === 'string' &&
-                        (value.type === 'AssignmentExpression' || value.type === 'CallExpression' ||
-                         value.type === 'SequenceExpression' || value.type === 'ConditionalExpression' ||
-                         value.type === 'LogicalExpression')) {
+                    } else if (typeof value.type === 'string' && !value.type.endsWith('Statement')) {
                         const control = walkExpression(value);
                         if (control) return control;
                     }
@@ -1723,7 +2031,7 @@ function extractStaticStylesheetData(code) {
                 for (const declaration of statement.declarations || []) {
                     const initControl = walkExpression(declaration.init);
                     if (initControl) return initControl;
-                    if (statement.kind === 'var') applyVariableDeclaration(declaration);
+                    applyGlobalDeclaration(declaration, statement.kind);
                 }
                 return null;
             }
@@ -1733,20 +2041,33 @@ function extractStaticStylesheetData(code) {
                 return control || 'throw';
             }
             if (statement.type === 'ReturnStatement') {
-                walkExpression(statement.argument);
-                return 'return';
+                const control = walkExpression(statement.argument);
+                return control === 'throw' ? 'throw' : 'return';
             }
             if (statement.type === 'BreakStatement') return 'break';
             if (statement.type === 'ContinueStatement') return 'continue';
             if (statement.type === 'IfStatement') {
-                const condition = evaluateKnownCondition(statement.test, localValueEnv());
-                if (!condition.known) return null;
-                return walkStatement(condition.value ? statement.consequent : statement.alternate);
+                const testControl = walkExpression(statement.test);
+                if (testControl) return testControl;
+                const condition = evaluateKnownCondition(statement.test, helperEnv());
+                if (condition.known) {
+                    return walkStatement(condition.value ? statement.consequent : statement.alternate);
+                }
+                const consequentControl = walkStatement(statement.consequent);
+                const alternateControl = walkStatement(statement.alternate);
+                if (consequentControl && alternateControl && consequentControl === alternateControl) {
+                    return consequentControl;
+                }
+                if (consequentControl && alternateControl) {
+                    return consequentControl === 'throw' && alternateControl === 'throw' ? 'throw' : 'return';
+                }
+                return null;
             }
             if (statement.type === 'WhileStatement') {
-                const condition = evaluateKnownCondition(statement.test, localValueEnv());
+                const testControl = walkExpression(statement.test);
+                if (testControl) return testControl;
+                const condition = evaluateKnownCondition(statement.test, helperEnv());
                 if (condition.known && !condition.value) return null;
-                if (!condition.known) return null;
                 const control = walkStatement(statement.body);
                 if (control === 'throw' || control === 'return') return control;
                 return null;
@@ -1754,6 +2075,7 @@ function extractStaticStylesheetData(code) {
             if (statement.type === 'DoWhileStatement') {
                 const control = walkStatement(statement.body);
                 if (control === 'throw' || control === 'return') return control;
+                walkExpression(statement.test);
                 return null;
             }
             if (statement.type === 'ForStatement') {
@@ -1763,10 +2085,9 @@ function extractStaticStylesheetData(code) {
                     if (control) return control;
                 }
                 const condition = statement.test
-                    ? evaluateKnownCondition(statement.test, localValueEnv())
+                    ? evaluateKnownCondition(statement.test, helperEnv())
                     : {known: true, value: true};
                 if (condition.known && !condition.value) return null;
-                if (!condition.known) return null;
                 const bodyControl = walkStatement(statement.body);
                 if (bodyControl === 'throw' || bodyControl === 'return') return bodyControl;
                 if (statement.update) walkExpression(statement.update);
@@ -1778,7 +2099,7 @@ function extractStaticStylesheetData(code) {
                 let rightValue;
                 let rightKnown = false;
                 try {
-                    rightValue = staticEvaluate(statement.right, localValueEnv());
+                    rightValue = staticEvaluate(statement.right, helperEnv());
                     rightKnown = true;
                 } catch (error) {
                     rightKnown = false;
@@ -1793,16 +2114,13 @@ function extractStaticStylesheetData(code) {
                         ? (rightValue === null || rightValue === undefined ? [] : Object.keys(rightValue))
                         : (Array.isArray(rightValue) || typeof rightValue === 'string' ? Array.from(rightValue) : []);
                     if (items.length === 0) return null;
-                } else {
-                    return null;
                 }
-                if (statement.left && statement.left.type === 'VariableDeclaration' && statement.left.kind === 'var') {
-                    for (const declaration of statement.left.declarations || []) {
-                        updateGlobalAliasBinding(collectPatternNames(declaration.id)[0], false, 'var');
-                        for (const name of collectPatternNames(declaration.id)) {
-                            if (GLOBAL_OBJECT_NAMES.has(name)) updateGlobalAliasBinding(name, false, 'var');
-                        }
-                    }
+                if (statement.left && statement.left.type === 'VariableDeclaration') {
+                    walkStatement(statement.left);
+                } else if (statement.left && statement.left.type === 'Identifier') {
+                    const name = statement.left.name;
+                    if (GLOBAL_OBJECT_NAMES.has(name)) updateGlobalAliasBinding(name, false, 'assign');
+                    markHelperUnknown(name);
                 }
                 const bodyControl = walkStatement(statement.body);
                 if (bodyControl === 'throw' || bodyControl === 'return') return bodyControl;
@@ -1823,7 +2141,8 @@ function extractStaticStylesheetData(code) {
                         localScopes.push(catchScope);
                         try {
                             const catchControl = walkStatement(statement.handler.body);
-                            if (catchControl === 'throw' || catchControl === 'return' || catchControl === 'break' || catchControl === 'continue') {
+                            if (catchControl === 'throw' || catchControl === 'return' ||
+                                catchControl === 'break' || catchControl === 'continue') {
                                 propagated = catchControl;
                             }
                         } finally {
@@ -1841,6 +2160,12 @@ function extractStaticStylesheetData(code) {
                 }
                 return propagated;
             }
+            if (statement.type === 'LabeledStatement') {
+                const control = walkStatement(statement.body);
+                if (control === 'break' || control === 'continue') return null;
+                return control;
+            }
+            if (statement.type === 'FunctionDeclaration') return null;
             return null;
         };
         walkStatement(node);
@@ -2267,7 +2592,24 @@ function scanStaticStyleCalls(code, options = {}) {
     let found = false;
     const tryThrowStack = [];
     const loopContextStack = [];
-    const iteratorAugmentedNames = new Set();
+    const bindingScopeFor = (scope, name) => {
+        for (let current = scope; current; current = current.parent) {
+            if (Object.prototype.hasOwnProperty.call(current.vars, name) || current.functions.has(name)) {
+                return current;
+            }
+        }
+        return null;
+    };
+    const isIteratorAugmented = (scope, name) => {
+        const owner = bindingScopeFor(scope, name);
+        return Boolean(owner && owner.iteratorAugmented && owner.iteratorAugmented.has(name));
+    };
+    const markIteratorAugmented = (scope, name) => {
+        const owner = bindingScopeFor(scope, name);
+        if (!owner) return;
+        if (!owner.iteratorAugmented) owner.iteratorAugmented = new Set();
+        owner.iteratorAugmented.add(name);
+    };
     const markThrowUpward = () => {
         if (tryThrowStack.length > 0) {
             tryThrowStack[tryThrowStack.length - 1].mayThrow = true;
@@ -2690,8 +3032,12 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         if (seen.has(invocationKey)) {
             const cached = seen.get(invocationKey);
-            if (cached) replayThrow();
-            return cached === 'throw' ? 'throw' : false;
+            if (!cached) return false;
+            if (cached.mayThrow || cached.outcome === 'throw') replayThrow();
+            for (const entry of cached.calls || []) {
+                emitCallEntry({data: entry.data, cssFile: entry.cssFile, key: entry.key});
+            }
+            return cached.outcome === 'throw' ? 'throw' : false;
         }
         if (seen.size >= MAX_SCAN_INVOCATIONS_PER_FUNCTION) return false;
         if (activeCallDepth >= MAX_STATIC_CALL_DEPTH) return false;
@@ -2701,7 +3047,9 @@ function scanStaticStyleCalls(code, options = {}) {
         bindParameters(fn, argEntries || [], fnScope);
         activeCallDepth += 1;
         const sentinel = {functionBoundary: true, mayThrow: false};
+        const invocationBuffer = {calls: []};
         let bodyResult = false;
+        loopCallBufferStack.push(invocationBuffer);
         tryThrowStack.push(sentinel);
         try {
             if (fn.body.type === 'BlockStatement') {
@@ -2718,10 +3066,18 @@ function scanStaticStyleCalls(code, options = {}) {
             }
         } finally {
             tryThrowStack.pop();
+            loopCallBufferStack.pop();
             const definiteThrow = bodyResult === 'throw';
-            if (definiteThrow) seen.set(invocationKey, 'throw');
-            else if (sentinel.mayThrow) seen.set(invocationKey, true);
+            const recordedCalls = invocationBuffer.calls.slice();
+            seen.set(invocationKey, {
+                outcome: definiteThrow ? 'throw' : 'normal',
+                mayThrow: sentinel.mayThrow,
+                calls: recordedCalls,
+            });
             if (sentinel.mayThrow) markThrowUpward();
+            for (const entry of recordedCalls) {
+                emitCallEntry({data: entry.data, cssFile: entry.cssFile, key: entry.key});
+            }
             activeCallDepth -= 1;
         }
         return bodyResult === 'throw' ? 'throw' : false;
@@ -3003,7 +3359,15 @@ function scanStaticStyleCalls(code, options = {}) {
         return true;
     }
 
-    function loopBodyCanBreakOut(bodyNode, breakLabels) {
+    function loopBodyCanBreakOut(bodyNode, ownLabels) {
+        const labels = ownLabels || new Set();
+        const outerLabels = new Set();
+        for (const active of activeBreakLabels) {
+            for (const label of active) {
+                if (!labels.has(label)) outerLabels.add(label);
+            }
+        }
+        const result = {own: false, outer: new Set()};
         const evaluateCondition = node => {
             try {
                 return {known: true, value: Boolean(staticEvaluate(node, Object.create(null)))};
@@ -3031,29 +3395,39 @@ function scanStaticStyleCalls(code, options = {}) {
             return false;
         };
         const walkStatement = (node, boundaryDepth) => {
-            if (!node || typeof node !== 'object') return false;
-            if (Array.isArray(node)) return node.some(item => walkStatement(item, boundaryDepth));
+            if (!node || typeof node !== 'object') return;
+            if (Array.isArray(node)) {
+                for (const item of node) walkStatement(item, boundaryDepth);
+                return;
+            }
             if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
-                node.type === 'ArrowFunctionExpression') return false;
+                node.type === 'ArrowFunctionExpression') return;
             if (node.type === 'BreakStatement') {
                 const label = node.label && node.label.type === 'Identifier' ? node.label.name : null;
-                if (label) return Boolean(breakLabels && breakLabels.has(label));
-                return boundaryDepth === 0;
+                if (label) {
+                    if (labels.has(label)) result.own = true;
+                    else if (outerLabels.has(label)) result.outer.add(label);
+                } else if (boundaryDepth === 0) {
+                    result.own = true;
+                }
+                return;
             }
             if (node.type === 'BlockStatement') {
                 for (const child of node.body || []) {
-                    if (walkStatement(child, boundaryDepth)) return true;
-                    if (statementAlwaysStops(child)) return false;
+                    walkStatement(child, boundaryDepth);
+                    if (statementAlwaysStops(child)) break;
                 }
-                return false;
+                return;
             }
             if (node.type === 'IfStatement') {
                 const condition = evaluateCondition(node.test);
                 if (condition.known) {
-                    return walkStatement(condition.value ? node.consequent : node.alternate, boundaryDepth);
-                }
-                return walkStatement(node.consequent, boundaryDepth) ||
+                    walkStatement(condition.value ? node.consequent : node.alternate, boundaryDepth);
+                } else {
+                    walkStatement(node.consequent, boundaryDepth);
                     walkStatement(node.alternate, boundaryDepth);
+                }
+                return;
             }
             let nextBoundary = boundaryDepth;
             if (node.type === 'WhileStatement' || node.type === 'DoWhileStatement' ||
@@ -3064,11 +3438,11 @@ function scanStaticStyleCalls(code, options = {}) {
             for (const key of Object.keys(node)) {
                 if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
                 const value = node[key];
-                if (value && typeof value === 'object' && walkStatement(value, nextBoundary)) return true;
+                if (value && typeof value === 'object') walkStatement(value, nextBoundary);
             }
-            return false;
         };
-        return walkStatement(bodyNode, 0);
+        walkStatement(bodyNode, 0);
+        return result;
     }
 
     function scanLoopBody(bodyNode, scope, varScope, cssFile, loopLabels) {
@@ -3147,15 +3521,23 @@ function scanStaticStyleCalls(code, options = {}) {
     function scan(node, scope, varScope, cssFile) {
         if (!node || typeof node !== 'object') return false;
         if (Array.isArray(node)) {
-            for (const item of node) scan(item, scope, varScope, cssFile);
+            for (const item of node) {
+                const result = scan(item, scope, varScope, cssFile);
+                if (result === 'throw') return result;
+            }
             return false;
         }
         if (node.type === 'FunctionDeclaration') return false;
         if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return false;
         if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') {
-            if (node.argument) scan(node.argument, scope, varScope, cssFile);
-            if (node.type === 'ThrowStatement') markThrowUpward();
-            return node.type === 'ThrowStatement' ? 'throw' : true;
+            const argumentResult = node.argument
+                ? scan(node.argument, scope, varScope, cssFile)
+                : false;
+            if (node.type === 'ThrowStatement' || argumentResult === 'throw') {
+                markThrowUpward();
+                return 'throw';
+            }
+            return true;
         }
         if (node.type === 'BreakStatement') {
             const label = node.label && node.label.type === 'Identifier' ? node.label.name : '';
@@ -3251,7 +3633,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 node.left.property.object.name === 'Symbol' &&
                 node.left.property.property && node.left.property.property.type === 'Identifier' &&
                 node.left.property.property.name === 'iterator') {
-                iteratorAugmentedNames.add(node.left.object.name);
+                markIteratorAugmented(scope, node.left.object.name);
             }
             if (node.operator !== '=' && node.left && node.left.type === 'Identifier') {
                 const name = node.left.name;
@@ -3562,8 +3944,13 @@ function scanStaticStyleCalls(code, options = {}) {
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             const constantTrue = isAlwaysTruthyLoopTest(node.test, scope, node.body, null);
-            const bodyCanBreak = loopBodyCanBreakOut(node.body, combinedBreakLabels(loopLabels));
-            const normalAction = () => constantTrue && !bodyCanBreak ? 'terminal' : 'continue';
+            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set());
+            const bodyCanBreak = breakTargets.own;
+            const outerBreakLabels = breakTargets.outer;
+            const outerBreakResult = () => makeTerminalResult(
+                [...outerBreakLabels].map(label => 'break:' + label));
+            const normalAction = () => constantTrue && !bodyCanBreak && outerBreakLabels.size === 0
+                ? 'terminal' : 'continue';
             const handleBody = (result, mayBreak) => {
                 if (!result) return normalAction();
                 if (isLoopBreak(result)) return 'exit';
@@ -3594,6 +3981,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (scopeSnapshot(scope) === beforeState) {
                     if (mayBreak) return false;
                     if (constantTrue && bodyCanBreak) return false;
+                    if (constantTrue && outerBreakLabels.size > 0) return outerBreakResult();
                     return nodeHasPossibleSideEffects(node.body, scope) ? false : true;
                 }
                 iterations += 1;
@@ -3608,8 +3996,13 @@ function scanStaticStyleCalls(code, options = {}) {
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             const constantTrue = isAlwaysTruthyLoopTest(node.test, scope, node.body, null);
-            const bodyCanBreak = loopBodyCanBreakOut(node.body, combinedBreakLabels(loopLabels));
-            const normalAction = () => constantTrue && !bodyCanBreak ? 'terminal' : 'continue';
+            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set());
+            const bodyCanBreak = breakTargets.own;
+            const outerBreakLabels = breakTargets.outer;
+            const outerBreakResult = () => makeTerminalResult(
+                [...outerBreakLabels].map(label => 'break:' + label));
+            const normalAction = () => constantTrue && !bodyCanBreak && outerBreakLabels.size === 0
+                ? 'terminal' : 'continue';
             const handleBody = (result, mayBreak) => {
                 if (!result) return normalAction();
                 if (isLoopBreak(result)) return 'exit';
@@ -3637,6 +4030,7 @@ function scanStaticStyleCalls(code, options = {}) {
             if (scopeSnapshot(scope) === beforeInitialState) {
                 if (initialBreak) return false;
                 if (constantTrue && bodyCanBreak) return false;
+                if (constantTrue && outerBreakLabels.size > 0) return outerBreakResult();
                 return nodeHasPossibleSideEffects(node.body, scope) ? false : true;
             }
             let iterations = 1;
@@ -3658,6 +4052,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (scopeSnapshot(scope) === beforeState) {
                     if (mayBreak) return false;
                     if (constantTrue && bodyCanBreak) return false;
+                    if (constantTrue && outerBreakLabels.size > 0) return outerBreakResult();
                     return nodeHasPossibleSideEffects(node.body, scope) ? false : true;
                 }
                 iterations += 1;
@@ -3687,8 +4082,13 @@ function scanStaticStyleCalls(code, options = {}) {
             const isLoopContinue = result => result === 'continue' ||
                 (loopLabels && String(result).startsWith('continue:') && loopLabels.has(String(result).slice(9)));
             const constantTrue = isAlwaysTruthyLoopTest(node.test, loopScope, node.body, node.update);
-            const bodyCanBreak = loopBodyCanBreakOut(node.body, combinedBreakLabels(loopLabels));
-            const normalAction = () => constantTrue && !bodyCanBreak ? 'terminal' : 'continue';
+            const breakTargets = loopBodyCanBreakOut(node.body, loopLabels || new Set());
+            const bodyCanBreak = breakTargets.own;
+            const outerBreakLabels = breakTargets.outer;
+            const outerBreakResult = () => makeTerminalResult(
+                [...outerBreakLabels].map(label => 'break:' + label));
+            const normalAction = () => constantTrue && !bodyCanBreak && outerBreakLabels.size === 0
+                ? 'terminal' : 'continue';
             const handleBody = (result, mayBreak) => {
                 if (!result) return normalAction();
                 if (isLoopBreak(result)) return 'exit';
@@ -3739,6 +4139,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (nextCondition.known && scopeSnapshot(loopScope) === beforeState) {
                     if (mayBreak) return false;
                     if (constantTrue && bodyCanBreak) return false;
+                    if (constantTrue && outerBreakLabels.size > 0) return outerBreakResult();
                     return nodeHasPossibleSideEffects(node.body, loopScope) ||
                         (node.update && nodeHasPossibleSideEffects(node.update, loopScope)) ? false : true;
                 }
@@ -3763,7 +4164,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     !identifierIsBound(scope, right.callee.name)) {
                     definitelyThrows = true;
                 } else if (right.type === 'Identifier' && lookupFunction(scope, right.name) &&
-                    !iteratorAugmentedNames.has(right.name)) {
+                    !isIteratorAugmented(scope, right.name)) {
                     definitelyThrows = true;
                 } else if (right.type === 'UnaryExpression' &&
                     ['!', '+', '-', '~', 'delete', 'void'].includes(right.operator)) {

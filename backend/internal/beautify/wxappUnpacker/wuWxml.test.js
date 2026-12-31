@@ -822,3 +822,22 @@ test('round40: template fallback handles destructuring defaults, catch/for-of ta
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round41: template fallback scopes function parameters and tracks await in parameter defaults', () => {
+    const cases = [
+        '{ var s = `${(function f(a = { x: await / 2 }){ return 1; })() / 3}`; }\nvar rest=1;',
+        '{ var s = `${(function f({a = await / 2} = {}){ return 1; })() / 3}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ function f(a = { x: await / 2 }){ return 1; } return await / 2; })()}`; }\nvar rest=1;',
+        '{ var s = `${(()=>{ function f({a = await / 2} = {}){ return 1; } return await / 2; })()}`; }\nvar rest=1;',
+        '{ var s = `${(function(await){})() + (async function(){ await /}/.test(x); })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+    for (const code of [
+        '{ var { a = await / 2 } = o; return await / 2; }\nvar rest=1;',
+        '{ var [ a = await / 2 ] = o; return await / 2; }\nvar rest=1;',
+    ]) {
+        assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
+    }
+});
