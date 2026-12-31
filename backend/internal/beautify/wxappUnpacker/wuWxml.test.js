@@ -1029,3 +1029,20 @@ test('round56: template fallback handles regex literals, static class methods, a
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round57: template fallback handles keyword properties, statement regexes, multiline templates, class edges, and arrow ASI', () => {
+    const cases = [
+        '{ var s = `${(() => { async function f(){ ({ a: x.in / 2, // comment\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ ({ a: (function(){ if (flag) /a\\//.test(s); return 1; })(), // real comment\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ ({ a: (function(){ if (flag) {} /a\\//.test(s); return 1; })(), // real comment\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ ({ a: `line\n`, // comment\n m(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { x = /re/\n m(a = await / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { x = a++\n m(a = await / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { #m(a = await / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { static *m(a = await / 2){ var t = "a/"; } } } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ const g = () => x\nawait /{/.test(y); } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

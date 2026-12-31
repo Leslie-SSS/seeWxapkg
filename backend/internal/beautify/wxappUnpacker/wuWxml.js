@@ -851,6 +851,7 @@ function skipStringLike(code, start) {
         if (ch === '`') return i + 1;
         if (ch === '$' && code[i + 1] === '{') {
             i += 2;
+            const exprStart = i;
             let depth = 1;
             let exprExpectValue = true;
             let exprExpectProperty = false;
@@ -926,12 +927,13 @@ function skipStringLike(code, start) {
                 }
                 return pos;
             };
-            const findLineCommentStart = text => {
+            const findLineCommentStart = (text, targetOffset = 0) => {
                 let index = 0;
                 const regexPrefixKeywords = new Set([
                     'return', 'case', 'throw', 'typeof', 'void', 'delete', 'new', 'in', 'of',
-                    'instanceof', 'else', 'do', 'yield', 'await',
+                    'instanceof', 'else', 'do', 'try', 'finally', 'yield', 'await',
                 ]);
+                const controlKeywords = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
                 const skipQuoted = quote => {
                     index += 1;
                     while (index < text.length) {
@@ -996,6 +998,11 @@ function skipStringLike(code, start) {
                     let braceDepth = stopAtBrace ? 1 : 0;
                     let lastWasValue = false;
                     let lastKeyword = '';
+                    let lastWasDot = false;
+                    let lastClosedParenControl = false;
+                    let lastWasBlockClose = false;
+                    const parenControlStack = [];
+                    const braceBlockStack = [];
                     while (index < text.length) {
                         const ch = text[index];
                         if (/\s/.test(ch)) {
@@ -1011,6 +1018,9 @@ function skipStringLike(code, start) {
                             }
                             lastWasValue = true;
                             lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
                             continue;
                         }
                         if (ch === '/' && text[index + 1] === '*') {
@@ -1022,11 +1032,25 @@ function skipStringLike(code, start) {
                             index = end + 2;
                             continue;
                         }
-                        if (ch === '/' && text[index + 1] === '/') return index;
+                        if (ch === '/' && text[index + 1] === '/') {
+                            if (index >= targetOffset) return index;
+                            while (index < text.length && !/[\n\r\u2028\u2029]/.test(text[index])) {
+                                index += 1;
+                            }
+                            lastWasValue = false;
+                            lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
+                            continue;
+                        }
                         if (ch === '/' && (!lastWasValue || regexPrefixKeywords.has(lastKeyword))) {
                             if (skipRegex()) {
                                 lastWasValue = true;
                                 lastKeyword = '';
+                                lastWasDot = false;
+                                lastClosedParenControl = false;
+                                lastWasBlockClose = false;
                                 continue;
                             }
                         }
@@ -1034,8 +1058,12 @@ function skipStringLike(code, start) {
                             const wordStart = index;
                             index += 1;
                             while (index < text.length && /[A-Za-z0-9_$]/.test(text[index])) index += 1;
-                            lastKeyword = text.slice(wordStart, index);
-                            lastWasValue = !regexPrefixKeywords.has(lastKeyword);
+                            const word = text.slice(wordStart, index);
+                            lastKeyword = lastWasDot ? '' : word;
+                            lastWasValue = lastWasDot || !regexPrefixKeywords.has(word);
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
                             continue;
                         }
                         if (/[0-9]/.test(ch)) {
@@ -1043,27 +1071,75 @@ function skipStringLike(code, start) {
                             while (index < text.length && /[A-Za-z0-9_.]/.test(text[index])) index += 1;
                             lastWasValue = true;
                             lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
                             continue;
                         }
-                        if (ch === '{') {
-                            if (stopAtBrace) braceDepth += 1;
+                        if (ch === '(') {
+                            parenControlStack.push(controlKeywords.has(lastKeyword));
                             index += 1;
                             lastWasValue = false;
                             lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
                             continue;
                         }
-                        if (ch === '}') {
-                            if (stopAtBrace) {
-                                braceDepth -= 1;
-                                index += 1;
-                                lastWasValue = true;
-                                lastKeyword = '';
-                                if (braceDepth === 0) return -1;
-                                continue;
-                            }
+                        if (ch === ')') {
+                            const wasControl = parenControlStack.pop() || false;
+                            index += 1;
+                            lastWasValue = !wasControl;
+                            lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = wasControl;
+                            lastWasBlockClose = false;
+                            continue;
+                        }
+                        if (ch === '[') {
+                            index += 1;
+                            lastWasValue = false;
+                            lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
+                            continue;
+                        }
+                        if (ch === ']') {
                             index += 1;
                             lastWasValue = true;
                             lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
+                            continue;
+                        }
+                        if (ch === '{') {
+                            const isBlock = !lastWasValue && (
+                                lastClosedParenControl || lastWasBlockClose ||
+                                lastKeyword === 'else' || lastKeyword === 'do' ||
+                                lastKeyword === 'try' || lastKeyword === 'finally'
+                            );
+                            if (stopAtBrace) braceDepth += 1;
+                            braceBlockStack.push(isBlock);
+                            index += 1;
+                            lastWasValue = false;
+                            lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
+                            continue;
+                        }
+                        if (ch === '}') {
+                            const wasBlock = braceBlockStack.pop() || false;
+                            if (stopAtBrace) braceDepth -= 1;
+                            index += 1;
+                            if (stopAtBrace && braceDepth === 0) return -1;
+                            lastWasValue = !wasBlock;
+                            lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = wasBlock;
                             continue;
                         }
                         if ((ch === '+' && text[index + 1] === '+') ||
@@ -1071,23 +1147,35 @@ function skipStringLike(code, start) {
                             index += 2;
                             lastWasValue = true;
                             lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
                             continue;
                         }
-                        if (ch === ')' || ch === ']') {
+                        if (ch === '.') {
                             index += 1;
-                            lastWasValue = true;
+                            lastWasDot = true;
+                            lastWasValue = false;
                             lastKeyword = '';
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
                             continue;
                         }
                         if (ch === '/') {
                             index += 1;
                             lastWasValue = false;
                             lastKeyword = '';
+                            lastWasDot = false;
+                            lastClosedParenControl = false;
+                            lastWasBlockClose = false;
                             continue;
                         }
                         index += 1;
                         lastWasValue = false;
                         lastKeyword = '';
+                        lastWasDot = false;
+                        lastClosedParenControl = false;
+                        lastWasBlockClose = false;
                     }
                     return -1;
                 };
@@ -1108,9 +1196,10 @@ function skipStringLike(code, start) {
                     } else if (crossedLineBreak) {
                         let lineStart = pos;
                         while (lineStart > 0 && !/[\n\r\u2028\u2029]/.test(code[lineStart - 1])) lineStart -= 1;
-                        const commentIndex = findLineCommentStart(code.slice(lineStart, pos));
+                        const commentIndex = findLineCommentStart(
+                            code.slice(exprStart, pos), lineStart - exprStart);
                         if (commentIndex < 0) break;
-                        pos = lineStart + commentIndex;
+                        pos = exprStart + commentIndex;
                     } else {
                         break;
                     }
@@ -1130,7 +1219,8 @@ function skipStringLike(code, start) {
                 const previous = exprSkipTriviaBackward(position);
                 const previousChar = previous > 0 ? code[previous - 1] : '';
                 if (previousChar === '{' || previousChar === ',' ||
-                    previousChar === ';' || previousChar === '}') {
+                    previousChar === ';' || previousChar === '}' ||
+                    previousChar === '#') {
                     return true;
                 }
                 if (kind === 'classExpression' || kind === 'classDeclaration') {
@@ -1140,15 +1230,56 @@ function skipStringLike(code, start) {
                         const previousWord = code.slice(wordStart, previous);
                         if (previousWord === 'static') return true;
                     }
-                    if (/[\r\n\u2028\u2029]/.test(code.slice(previous, position)) &&
-                        (isIdentifierPartAt(code, previous - 1) ||
-                         (previousChar >= '0' && previousChar <= '9') ||
-                         previousChar === ')' || previousChar === ']' ||
-                         previousChar === '"' || previousChar === "'" || previousChar === '`')) {
+                    if (/[\r\n\u2028\u2029]/.test(code.slice(previous, position))) {
+                        if (isIdentifierPartAt(code, previous - 1) ||
+                            (previousChar >= '0' && previousChar <= '9') ||
+                            previousChar === ')' || previousChar === ']' || previousChar === '}' ||
+                            previousChar === '"' || previousChar === "'" || previousChar === '`') {
+                            return true;
+                        }
+                        if ((previousChar === '+' || previousChar === '-') &&
+                            previous >= 2 && code[previous - 2] === previousChar) {
+                            return true;
+                        }
+                        if (previousChar === '/' && exprLineEndsWithRegexLiteral(previous)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            const exprLineEndsWithRegexLiteral = endPosition => {
+                let lineStart = endPosition;
+                while (lineStart > 0 && !/[\n\r\u2028\u2029]/.test(code[lineStart - 1])) lineStart -= 1;
+                const closeIndex = endPosition - 1;
+                for (let cursor = closeIndex - 1; cursor >= lineStart; cursor -= 1) {
+                    if (code[cursor] !== '/') continue;
+                    let slashCount = 0;
+                    for (let prev = cursor - 1; prev >= lineStart && code[prev] === '\\'; prev -= 1) {
+                        slashCount += 1;
+                    }
+                    if (slashCount % 2 === 1) continue;
+                    let context = cursor - 1;
+                    while (context >= lineStart && /\s/.test(code[context])) context -= 1;
+                    const previousContext = context >= lineStart ? code[context] : '';
+                    if (context < lineStart || '=(:,[!&|?{;'.includes(previousContext)) {
                         return true;
                     }
                 }
                 return false;
+            };
+            const exprPopConciseContextsAtLineBreak = () => {
+                while (exprFunctionContexts.length > 0) {
+                    const top = exprFunctionContexts[exprFunctionContexts.length - 1];
+                    if (top.kind !== 'concise' ||
+                        top.parenDepth !== exprParenStack.length ||
+                        top.braceDepth !== exprBraceStack.length ||
+                        top.bracketDepth !== exprBracketDepth ||
+                        top.ternaryDepth !== exprTernaryDepth) {
+                        break;
+                    }
+                    exprFunctionContexts.pop();
+                }
             };
             while (i < code.length && depth > 0) {
                 const exprChar = code[i];
@@ -1182,7 +1313,7 @@ function skipStringLike(code, start) {
                         exprChar === '"' || exprChar === "'" || exprChar === '`' ||
                         (exprChar >= '0' && exprChar <= '9') ||
                         (exprChar === '.' && exprNext >= '0' && exprNext <= '9') ||
-                        (exprChar === '*' && pending.async))) {
+                        (exprChar === '*' && (pending.async || pending.static)))) {
                         exprModifierPending = null;
                     }
                 }
@@ -1289,7 +1420,7 @@ function skipStringLike(code, start) {
                         exprIsPlainMethodKeyStart(startIndex);
                     if (methodFollowsParen) {
                         exprLastMethodPrefix = Boolean(plainMethodKey || (consumedModifier &&
-                            (methodAsync || methodGenerator || methodAccessor)));
+                            (methodAsync || methodGenerator || methodAccessor || consumedModifier.static)));
                         exprLastMethodAsync = methodAsync;
                         exprLastMethodGenerator = methodGenerator;
                     } else {
@@ -1383,6 +1514,10 @@ function skipStringLike(code, start) {
                     }
                     const forOfOperator = word === 'of' && !wasProperty && exprParenTop &&
                         exprParenTop.control && exprParenTop.keyword === 'for' && !exprParenTop.hasSemicolon;
+                    if (exprLineBreakBeforeToken && exprPreviousCanEndStatement &&
+                        word !== 'in' && word !== 'instanceof') {
+                        exprPopConciseContextsAtLineBreak();
+                    }
                     const activeFunctionContext = exprFunctionContexts.length > 0
                         ? exprFunctionContexts[exprFunctionContexts.length - 1] : null;
                     const activeFunctionSeq = activeFunctionContext ? activeFunctionContext.contextSeq : -1;
@@ -1409,11 +1544,12 @@ function skipStringLike(code, start) {
                     exprExpectDeclarator = false;
                     exprLastIdentifier = word;
                     exprLastWasProperty = wasProperty;
-                    if (!wasProperty && (word === 'async' || word === 'get' || word === 'set')) {
+                    if (!wasProperty && (word === 'async' || word === 'get' || word === 'set' || word === 'static')) {
                         exprModifierPending = {
                             async: word === 'async',
                             generator: false,
                             accessor: word === 'get' || word === 'set',
+                            static: word === 'static',
                             expression: !atStatementStart,
                             end,
                         };
@@ -1458,6 +1594,9 @@ function skipStringLike(code, start) {
                     continue;
                 }
                 if (exprChar === '{') {
+                    if (exprLineBreakBeforeToken && exprPreviousCanEndStatement) {
+                        exprPopConciseContextsAtLineBreak();
+                    }
                     if (exprInDeclaration) {
                         const kind = exprDeclarationPhase === 'bind' && !exprPatternDefaultActive ? 'pattern' : 'expr';
                         exprDeclPatternStack.push({delim: '{', kind});
@@ -1797,7 +1936,8 @@ function skipStringLike(code, start) {
                     if (exprChar === '*') {
                         if (exprFunctionHeader) exprFunctionGenerator = true;
                         if (code[i - 1] !== '*') {
-                            if (exprModifierPending && exprModifierPending.async) {
+                            if (exprModifierPending &&
+                                (exprModifierPending.async || exprModifierPending.static)) {
                                 exprModifierPending.generator = true;
                                 exprModifierPending.end = i + 1;
                             } else if (!exprModifierPending && previousExpectValue) {

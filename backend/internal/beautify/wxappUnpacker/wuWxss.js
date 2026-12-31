@@ -4073,17 +4073,21 @@ function scanStaticStyleCalls(code, options = {}) {
             else knownIteratorMemberValues.delete(targetKey);
         }
     };
-    const applyLogicalIteratorAssignment = (scope, targetName, targetKey, operator, rightExpression) => {
+    const logicalIteratorAssignmentMode = (currentStatus, operator) => {
+        if (!currentStatus || !currentStatus.known) return 'maybe';
+        if (operator === '||=') return currentStatus.truthy ? 'keep' : 'assign';
+        if (operator === '&&=') return currentStatus.truthy ? 'assign' : 'keep';
+        if (operator === '??=') return currentStatus.nullish ? 'assign' : 'keep';
+        return 'maybe';
+    };
+    const applyLogicalIteratorAssignment = (
+        scope, targetName, targetKey, operator, rightExpression, forcedMode = null
+    ) => {
         if (!targetName && !targetKey) return;
         const currentStatus = targetName
             ? iteratorNameStatus(scope, targetName)
             : iteratorKeyStatus(targetKey);
-        let mode = 'maybe';
-        if (currentStatus && currentStatus.known) {
-            if (operator === '||=') mode = currentStatus.truthy ? 'keep' : 'assign';
-            else if (operator === '&&=') mode = currentStatus.truthy ? 'assign' : 'keep';
-            else if (operator === '??=') mode = currentStatus.nullish ? 'assign' : 'keep';
-        }
+        const mode = forcedMode || logicalIteratorAssignmentMode(currentStatus, operator);
         if (mode === 'keep') return;
         if (mode === 'maybe') {
             if (targetName) {
@@ -5380,11 +5384,19 @@ function scanStaticStyleCalls(code, options = {}) {
         const targetName = iteratorMemberObjectName(parsed.target);
         const targetKey = iteratorMemberObjectKey(parsed.target);
         if (!targetName && !targetKey) return null;
-        for (const expression of [parsed.originalObject, parsed.originalKey, parsed.right]) {
+        for (const expression of [parsed.originalObject, parsed.originalKey]) {
             const result = scan(expression, scope, varScope, cssFile);
             if (result) return result;
         }
-        applyLogicalIteratorAssignment(scope, targetName, targetKey, parsed.operator, parsed.right);
+        const currentStatus = targetName
+            ? iteratorNameStatus(scope, targetName)
+            : iteratorKeyStatus(targetKey);
+        const mode = logicalIteratorAssignmentMode(currentStatus, parsed.operator);
+        if (mode === 'keep') return false;
+        const rightResult = scan(parsed.right, scope, varScope, cssFile);
+        if (rightResult) return rightResult;
+        applyLogicalIteratorAssignment(
+            scope, targetName, targetKey, parsed.operator, parsed.right, mode);
         return false;
     }
     function scanBlockStatements(statements, scope, varScope, cssFile) {

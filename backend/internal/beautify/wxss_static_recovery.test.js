@@ -4182,3 +4182,77 @@ test('round56: single-evaluation logical members, iterator value states, and nes
     }
   }
 });
+
+test('round57: logical assignment short-circuit evaluation and scalar sanitizer semantics', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  assert.equal(new Function(combineParseableScripts(['const x = 1; x ||= 2;']) + ' return x;')(), 1);
+  assert.equal(new Function(combineParseableScripts(['const x = 1; x ??= 2;']) + ' return x;')(), 1);
+  assert.equal(new Function(combineParseableScripts(['const x = 0; x &&= 2;']) + ' return x;')(), 0);
+  const setterSource = [
+    'var log=[];',
+    'Object.defineProperty(globalThis, "__seewx_lx", {',
+    '  get(){ log.push("get"); return 1; },',
+    '  set(){ log.push("set"); },',
+    '  configurable: true,',
+    '});',
+    'try { __seewx_lx ||= 2; } finally { delete globalThis.__seewx_lx; }',
+    'return log.join(",");',
+  ].join('\n');
+  assert.equal(new Function(combineParseableScripts([setterSource]) + '\n')(), 'get');
+  const nullishSource = [
+    'var log=0;',
+    'Object.defineProperty(globalThis, "__seewx_g", {',
+    '  get(){ log++; return 0; },',
+    '  configurable: true,',
+    '});',
+    'try { var r = __seewx_g ?? 5; } finally { delete globalThis.__seewx_g; }',
+    'return [r, log];',
+  ].join('\n');
+  assert.deepEqual(new Function(combineParseableScripts([nullishSource]) + '\n')(), [0, 1]);
+
+  const cases = [
+    [
+      'Array.prototype[Symbol.iterator] ||= (Array.prototype[Symbol.iterator] = 0, 0); try { for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+      /caught|sibling/,
+    ],
+    [
+      'function x(){ if (0) return; } x[Symbol.iterator] = 1; x[Symbol.iterator] ||= (x[Symbol.iterator] = function(){ return { next: function(){ return {done:true}; } }; }, function(){ return { next: function(){ return {done:true}; } }; }); try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+      /body|sibling/,
+    ],
+    [
+      'Array.prototype[Symbol.iterator] ??= (Array.prototype[Symbol.iterator] = 0, 0); try { for (const x of [1]) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+      /caught|sibling/,
+    ],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round57-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

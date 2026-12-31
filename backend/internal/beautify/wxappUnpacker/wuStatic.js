@@ -156,7 +156,7 @@ function sanitizeModernScript(code) {
             node.type === 'Literal' || node.type === 'NullLiteral' || node.type === 'StringLiteral' ||
             node.type === 'NumericLiteral' || node.type === 'BooleanLiteral' ||
             node.type === 'BigIntLiteral' || node.type === 'RegExpLiteral' ||
-            node.type === 'Identifier' || node.type === 'ThisExpression'
+            node.type === 'ThisExpression'
         ));
         const sanitizeExpression = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
@@ -247,6 +247,24 @@ function sanitizeModernScript(code) {
                     return wrapExpression(
                         '(' + objectTemp + ' = ' + wrapExpression(objectText) + '), (' +
                         keyTemp + ' = ' + wrapExpression(keyText) + '), ' + result
+                    );
+                }
+                if ((node.operator === '||=' || node.operator === '&&=' || node.operator === '??=') &&
+                    node.left && node.left.type === 'Identifier') {
+                    const valueTemp = allocateNullishTemp();
+                    const leftText = code.slice(node.left.start, node.left.end);
+                    const right = sanitizeExpression(node.right) || modernPlaceholder;
+                    const read = wrapExpression(valueTemp + ' = ' + wrapExpression(leftText));
+                    if (node.operator === '||=') {
+                        return wrapExpression(read + ' || (' + leftText + ' = ' + wrapExpression(right) + ')');
+                    }
+                    if (node.operator === '&&=') {
+                        return wrapExpression(read + ' && (' + leftText + ' = ' + wrapExpression(right) + ')');
+                    }
+                    return wrapExpression(
+                        '((' + valueTemp + ' = ' + wrapExpression(leftText) + ') !== null && ' +
+                        valueTemp + ' !== undefined) ? ' + valueTemp + ' : (' +
+                        leftText + ' = ' + wrapExpression(right) + ')'
                     );
                 }
                 const left = sanitizeExpression(node.left);
