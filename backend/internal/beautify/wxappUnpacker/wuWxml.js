@@ -1320,7 +1320,7 @@ function skipStringLike(code, start) {
                 if (exprModifierPending) {
                     const pending = exprModifierPending;
                     const between = code.slice(pending.end, i);
-                    if (/[\r\n\u2028\u2029]/.test(between) && !pending.generator) {
+                    if (/[\r\n\u2028\u2029]/.test(between) && !pending.generator && !pending.static) {
                         exprModifierPending = null;
                     } else if (!(isIdentifierStartAt(code, i) || exprChar === '[' || exprChar === '#' ||
                         exprChar === '"' || exprChar === "'" || exprChar === '`' ||
@@ -1365,7 +1365,7 @@ function skipStringLike(code, start) {
                     if (exprModifierPending) {
                         const prefix = exprModifierPending;
                         exprModifierPending = null;
-                        exprLastMethodPrefix = Boolean(followsParen &&
+                        exprLastMethodPrefix = Boolean(followsParen && prefix.methodKeyPosition &&
                             (prefix.async || prefix.generator || prefix.accessor || prefix.static));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
@@ -1432,8 +1432,9 @@ function skipStringLike(code, start) {
                     const plainMethodKey = methodFollowsParen && !consumedModifier &&
                         exprIsPlainMethodKeyStart(startIndex);
                     if (methodFollowsParen) {
-                        exprLastMethodPrefix = Boolean(plainMethodKey || (consumedModifier &&
-                            (methodAsync || methodGenerator || methodAccessor || consumedModifier.static)));
+                        const modifierMethod = consumedModifier && consumedModifier.methodKeyPosition &&
+                            (methodAsync || methodGenerator || methodAccessor || consumedModifier.static);
+                        exprLastMethodPrefix = Boolean(plainMethodKey || modifierMethod);
                         exprLastMethodAsync = methodAsync;
                         exprLastMethodGenerator = methodGenerator;
                     } else {
@@ -1563,6 +1564,7 @@ function skipStringLike(code, start) {
                             generator: false,
                             accessor: word === 'get' || word === 'set',
                             static: word === 'static',
+                            methodKeyPosition: exprIsPlainMethodKeyStart(startIndex),
                             expression: !atStatementStart,
                             end,
                         };
@@ -1586,7 +1588,7 @@ function skipStringLike(code, start) {
                     if (exprModifierPending) {
                         const prefix = exprModifierPending;
                         exprModifierPending = null;
-                        exprLastMethodPrefix = Boolean(followsParen &&
+                        exprLastMethodPrefix = Boolean(followsParen && prefix.methodKeyPosition &&
                             (prefix.async || prefix.generator || prefix.accessor || prefix.static));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
@@ -1833,7 +1835,7 @@ function skipStringLike(code, start) {
                         exprComputedMethodStack[exprComputedMethodStack.length - 1].depth === exprBracketDepth) {
                         const computed = exprComputedMethodStack.pop();
                         const prefix = computed.prefix;
-                        exprLastMethodPrefix = Boolean(followsParen &&
+                        exprLastMethodPrefix = Boolean(followsParen && prefix.methodKeyPosition &&
                             (prefix.async || prefix.generator || prefix.accessor || prefix.static));
                         exprLastMethodAsync = Boolean(followsParen && prefix.async);
                         exprLastMethodGenerator = Boolean(followsParen && prefix.generator);
@@ -1958,6 +1960,8 @@ function skipStringLike(code, start) {
                                     async: false,
                                     generator: true,
                                     accessor: false,
+                                    static: false,
+                                    methodKeyPosition: exprIsPlainMethodKeyStart(i),
                                     end: i + 1,
                                 };
                             }

@@ -1060,3 +1060,14 @@ test('round58: template fallback handles static string/computed/numeric methods 
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round59: template fallback keeps sloppy static identifiers syntactic and allows newline after static', () => {
+    const cases = [
+        '{ var s = `${(() => { async function f(){ static`t`(await /}/); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ static[foo](await /}/); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C { static\n*m()\n{ var await = 8; return await / 2 + "a/"; } } return C; } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

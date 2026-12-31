@@ -5399,6 +5399,88 @@ function scanStaticStyleCalls(code, options = {}) {
             scope, targetName, targetKey, parsed.operator, parsed.right, mode);
         return false;
     }
+    function extractSanitizedIdentifierLogicalAssignment(node) {
+        if (!node || (node.type !== 'LogicalExpression' && node.type !== 'ConditionalExpression')) {
+            return null;
+        }
+        const isTemp = name => typeof name === 'string' && /^__seewx_nc_\d+$/.test(name);
+        const matchesAssignment = (expression, tempName, targetName) => Boolean(expression &&
+            expression.type === 'AssignmentExpression' && expression.operator === '=' &&
+            expression.left && expression.left.type === 'Identifier' &&
+            expression.left.name === targetName &&
+            expression.right);
+        if (node.type === 'LogicalExpression' && (node.operator === '||' || node.operator === '&&')) {
+            const left = node.left;
+            const right = node.right;
+            if (!left || left.type !== 'AssignmentExpression' || left.operator !== '=' ||
+                !left.left || left.left.type !== 'Identifier' || !isTemp(left.left.name) ||
+                !left.right || left.right.type !== 'Identifier' ||
+                !right || right.type !== 'AssignmentExpression' || right.operator !== '=' ||
+                !right.left || right.left.type !== 'Identifier' ||
+                right.left.name !== left.right.name || !right.right) {
+                return null;
+            }
+            return {
+                targetName: left.right.name,
+                operator: node.operator === '||' ? '||=' : '&&=',
+                rightAssignment: right,
+            };
+        }
+        if (node.type === 'ConditionalExpression') {
+            const test = node.test;
+            const consequence = node.consequent;
+            const alternate = node.alternate;
+            if (!test || test.type !== 'LogicalExpression' || test.operator !== '&&' ||
+                !consequence || consequence.type !== 'Identifier' || !isTemp(consequence.name) ||
+                !alternate || alternate.type !== 'AssignmentExpression' || alternate.operator !== '=' ||
+                !alternate.left || alternate.left.type !== 'Identifier') {
+                return null;
+            }
+            const leftTest = test.left;
+            const rightTest = test.right;
+            const assigned = leftTest && leftTest.type === 'BinaryExpression' &&
+                leftTest.operator === '!==' && leftTest.right &&
+                leftTest.right.type === 'Literal' && leftTest.right.value === null &&
+                leftTest.left && leftTest.left.type === 'AssignmentExpression' &&
+                leftTest.left.operator === '=' && leftTest.left.left &&
+                leftTest.left.left.type === 'Identifier' && isTemp(leftTest.left.left.name) &&
+                leftTest.left.right && leftTest.left.right.type === 'Identifier';
+            if (!assigned) return null;
+            if (leftTest.left.left.name !== consequence.name ||
+                leftTest.left.right.name !== alternate.left.name) return null;
+            if (!rightTest || rightTest.type !== 'BinaryExpression' || rightTest.operator !== '!==' ||
+                !rightTest.left || rightTest.left.type !== 'Identifier' ||
+                rightTest.left.name !== consequence.name ||
+                !rightTest.right || rightTest.right.type !== 'Identifier' ||
+                rightTest.right.name !== 'undefined') return null;
+            return {
+                targetName: alternate.left.name,
+                operator: '??=',
+                rightAssignment: alternate,
+            };
+        }
+        return null;
+    }
+    function scanSanitizedIdentifierLogicalAssignment(parsed, scope, varScope, cssFile) {
+        const name = parsed.targetName;
+        let currentStatus = null;
+        if (isIteratorAugmented(scope, name) || lookupFunction(scope, name)) {
+            currentStatus = {known: true, truthy: true, nullish: false};
+        } else {
+            const evaluated = tryEvaluate({type: 'Identifier', name}, scope);
+            if (evaluated.known) {
+                currentStatus = {
+                    known: true,
+                    truthy: Boolean(evaluated.value),
+                    nullish: evaluated.value === null || evaluated.value === undefined,
+                };
+            }
+        }
+        const mode = logicalIteratorAssignmentMode(currentStatus, parsed.operator);
+        if (mode === 'keep') return false;
+        if (mode === 'maybe') return null;
+        return scan(parsed.rightAssignment, scope, varScope, cssFile) || false;
+    }
     function scanBlockStatements(statements, scope, varScope, cssFile) {
         if (!Array.isArray(statements)) return false;
         for (const statement of statements) {
@@ -5415,6 +5497,14 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (result === 'throw') return result;
             }
             return false;
+        }
+        if (node.type === 'LogicalExpression' || node.type === 'ConditionalExpression') {
+            const sanitizedIdentifierAssignment = extractSanitizedIdentifierLogicalAssignment(node);
+            if (sanitizedIdentifierAssignment) {
+                const handled = scanSanitizedIdentifierLogicalAssignment(
+                    sanitizedIdentifierAssignment, scope, varScope, cssFile);
+                if (handled !== null) return handled;
+            }
         }
         if (node.type === 'FunctionDeclaration') return false;
         if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return false;

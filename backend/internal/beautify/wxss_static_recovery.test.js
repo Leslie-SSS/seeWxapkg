@@ -4267,3 +4267,51 @@ test('round58: sanitizer temp declarations preserve directive prologues', () => 
     assert.equal(new Function(output)(), 'undefined', source);
   }
 });
+
+test('round59: sanitized identifier logical assignments preserve iterator augmentation on short-circuit', async () => {
+  const cases = [
+    [
+      'function x(){ if (0) return; } x[Symbol.iterator] = function(){ return { next: function(){ return {done:true}; } }; }; x ||= 1; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+      /caught|sibling/,
+    ],
+    [
+      'function x(){ if (0) return; } x[Symbol.iterator] = function(){ return { next: function(){ return {done:true}; } }; }; x ??= 1; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+      /caught|sibling/,
+    ],
+    [
+      'var x = 0; x ||= 1; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+      /body|sibling/,
+    ],
+  ];
+  for (const [body, expect, reject] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round59-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n');
+      assert.match(css, expect, body);
+      assert.doesNotMatch(css, reject, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
