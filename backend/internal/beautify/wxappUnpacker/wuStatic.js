@@ -152,6 +152,13 @@ function sanitizeModernScript(code) {
             node.type === 'BigIntLiteral' || node.type === 'RegExpLiteral' ||
             node.type === 'Identifier' || node.type === 'ThisExpression'
         ));
+        const isSymbolIteratorMember = node => Boolean(node &&
+            node.type === 'MemberExpression' && node.computed &&
+            node.property && node.property.type === 'MemberExpression' && !node.property.computed &&
+            node.property.object && node.property.object.type === 'Identifier' &&
+            node.property.object.name === 'Symbol' &&
+            node.property.property && node.property.property.type === 'Identifier' &&
+            node.property.property.name === 'iterator');
         const sanitizeExpression = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);
@@ -201,6 +208,35 @@ function sanitizeModernScript(code) {
                     const right = sanitizeExpression(node.right);
                     if (pattern === null || right === null) return null;
                     return wrapExpression(pattern + ' = ' + wrapExpression(right));
+                }
+                if ((node.operator === '||=' || node.operator === '&&=' || node.operator === '??=') &&
+                    node.left && node.left.type === 'MemberExpression' &&
+                    !isSymbolIteratorMember(node.left)) {
+                    const objectTemp = allocateNullishTemp();
+                    const keyTemp = allocateNullishTemp();
+                    const valueTemp = allocateNullishTemp();
+                    const objectText = sanitizeExpression(node.left.object) || modernPlaceholder;
+                    const keyText = node.left.computed
+                        ? (sanitizeExpression(node.left.property) || modernPlaceholder)
+                        : JSON.stringify(code.slice(node.left.property.start, node.left.property.end));
+                    const right = sanitizeExpression(node.right) || modernPlaceholder;
+                    const access = objectTemp + '[' + keyTemp + ']';
+                    let result;
+                    if (node.operator === '||=') {
+                        result = wrapExpression('(' + valueTemp + ' = ' + access + ') || (' +
+                            access + ' = ' + wrapExpression(right) + ')');
+                    } else if (node.operator === '&&=') {
+                        result = wrapExpression('(' + valueTemp + ' = ' + access + ') && (' +
+                            access + ' = ' + wrapExpression(right) + ')');
+                    } else {
+                        result = wrapExpression('((' + valueTemp + ' = ' + access + ') !== null && ' +
+                            valueTemp + ' !== undefined) ? ' + valueTemp + ' : (' +
+                            access + ' = ' + wrapExpression(right) + ')');
+                    }
+                    return wrapExpression(
+                        '(' + objectTemp + ' = ' + wrapExpression(objectText) + '), (' +
+                        keyTemp + ' = ' + wrapExpression(keyText) + '), ' + result
+                    );
                 }
                 const left = sanitizeExpression(node.left);
                 if (!left) return null;

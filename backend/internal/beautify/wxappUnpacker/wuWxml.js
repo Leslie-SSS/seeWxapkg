@@ -1168,8 +1168,7 @@ function skipStringLike(code, start) {
                         (!wasProperty && REGEX_PRECEDING_KEYWORDS.has(word));
                     exprStatementPosition = word === 'else' || word === 'do';
                     if (!wasProperty && (word === 'else' || word === 'do')) exprBlockExpected = true;
-                    const contextualNonEnding = (word === 'await' && currentFunctionContext.async) ||
-                        (word === 'yield' && currentFunctionContext.generator);
+                    const contextualNonEnding = word === 'await' && currentFunctionContext.async;
                     exprPreviousCanEndStatement = !STATEMENT_NON_ENDING_KEYWORDS.has(word) &&
                         !contextualNonEnding;
                     continue;

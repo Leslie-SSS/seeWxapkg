@@ -963,3 +963,8 @@ test('round50: template fallback treats else/do blocks as statements', () => {
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round51: template fallback allows yield line break before declaration', () => {
+    const code = '{ var t = `${function* g(){ yield\nfunction f(){} /{/.test(x); }}`; }\nvar rest=1;';
+    assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+});
