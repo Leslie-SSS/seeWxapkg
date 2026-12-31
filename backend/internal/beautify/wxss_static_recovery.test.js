@@ -4913,3 +4913,42 @@ test('round72: generator branch isolation, assignment/update evaluation, and des
   const proxySource = 'var once=0;var sym=Symbol("extra");var p=new Proxy({},{ownKeys:function(){once+=1;return once===1?["a"]:[sym];},getOwnPropertyDescriptor:function(){return {value:1,enumerable:true,configurable:true};},get:function(){return 1;}});var r={...p};return [once,Reflect.ownKeys(r).map(String)];';
   assert.deepEqual(new Function(combineParseableScripts([proxySource]))(), [1, ['a']]);
 });
+
+test('round73: destructuring defaults/computed keys and live spread descriptors match runtime', async () => {
+  const cases = [
+    ['var x={};x[Symbol.iterator]=function*(){var o=unknownSource;var {a=1}=o;return a && (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var k="a";var {[k]:v}={a:1};return v && (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var {a=1}=null;return a && (yield 1);};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.caught\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round73-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const source = 'var src={get a(){delete this.b;return 1;},b:2};var r={...src};return [Object.keys(r).join(","),Object.prototype.hasOwnProperty.call(r,"b")];';
+  assert.deepEqual(new Function(combineParseableScripts([source]))(), ['a', false]);
+});

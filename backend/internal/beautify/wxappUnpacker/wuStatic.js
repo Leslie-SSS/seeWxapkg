@@ -322,12 +322,12 @@ function sanitizeModernScript(code) {
                         '}' +
                         'for (__i = 0; __i < __ks.length; __i++) {' +
                         '__k = __ks[__i];' +
-                        '__d = __ds ? __ds[__k] : __O.getOwnPropertyDescriptor(__s, __k);' +
+                        '__d = __O.getOwnPropertyDescriptor(__s, __k);' +
                         'if (__d && __d.enumerable) __O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
                         '}' +
                         'for (__i = 0; __i < __ss.length; __i++) {' +
                         '__k = __ss[__i];' +
-                        '__d = __ds ? __ds[__k] : __O.getOwnPropertyDescriptor(__s, __k);' +
+                        '__d = __O.getOwnPropertyDescriptor(__s, __k);' +
                         'if (__d && __d.enumerable) __O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
                         '}' +
                         'return __o; })';
