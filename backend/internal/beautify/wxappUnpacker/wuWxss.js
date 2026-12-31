@@ -556,10 +556,11 @@ function extractStaticStylesheetData(code) {
         return null;
     }
 
-    function currentFunctionHasParameter(name) {
+    function currentFunctionParameterIsShared(name) {
         for (let index = localScopes.length - 1; index >= 0; index -= 1) {
             if (localScopes[index].kind === 'function') {
-                return Boolean(localScopes[index].params && localScopes[index].params.has(name));
+                return Boolean(localScopes[index].paramSharedAliases &&
+                    localScopes[index].paramSharedAliases.has(name));
             }
         }
         return false;
@@ -995,6 +996,7 @@ function extractStaticStylesheetData(code) {
                 localFunctions.set(child.id.name, child);
             }
         }
+        const paramSharedAliases = new Set();
         const pendingTracked = new Set();
         const blockedTracked = new Set();
         for (const [name, binding] of localFunctions) {
@@ -1013,6 +1015,25 @@ function extractStaticStylesheetData(code) {
             if (!param) continue;
             const target = param.type === 'AssignmentPattern' ? param.left : param;
             const argument = args[index] || null;
+            if (target && target.type === 'Identifier' && argument) {
+                try {
+                    const argumentValue = argument.type === 'Identifier' &&
+                        hasOwn(env, argument.name) && !shadowed.has(argument.name) &&
+                        isTracked(argument.name)
+                        ? env[argument.name]
+                        : staticEvaluate(argument, localValueEnv());
+                    if (argumentValue && typeof argumentValue === 'object') {
+                        for (const trackedName of tracked) {
+                            if (hasOwn(env, trackedName) && env[trackedName] === argumentValue) {
+                                paramSharedAliases.add(target.name);
+                                break;
+                            }
+                        }
+                    }
+                } catch (error) {
+                    // Dynamic arguments cannot be proven to alias the shared table.
+                }
+            }
             if (target && target.type === 'Identifier') {
                 const name = target.name;
                 const boundFunction = argument ? resolveInlineFunction(argument) : null;
@@ -1066,6 +1087,7 @@ function extractStaticStylesheetData(code) {
             pendingTracked,
             blockedTracked,
             params: parameterNames,
+            paramSharedAliases,
         });
         for (let index = 0; index < params.length; index += 1) {
             const param = params[index];
@@ -1253,7 +1275,7 @@ function extractStaticStylesheetData(code) {
                         declaration.init && tracked.has(name) && hasOwn(env, name) &&
                         trackedKind(name) === 'base' && topLevelBoundNames.has(name) &&
                         localScopes.some(scope => scope.kind === 'function') &&
-                        !currentFunctionHasParameter(name) &&
+                        !currentFunctionParameterIsShared(name) &&
                         aliasIdentifiers(declaration.init).includes(name)
                     ) {
                         try {
@@ -1536,24 +1558,15 @@ function scanStaticStyleCalls(code, options = {}) {
     let markerInvalidated = false;
     let found = false;
     const tryThrowStack = [];
-    const functionThrowStack = [];
     const loopContextStack = [];
-    const markThrowInActiveTry = () => {
-        if (tryThrowStack.length > 0) tryThrowStack[tryThrowStack.length - 1].mayThrow = true;
-    };
-    const markThrowInActiveFunction = () => {
-        if (functionThrowStack.length > 0) {
-            functionThrowStack[functionThrowStack.length - 1].mayThrow = true;
+    const markThrowUpward = () => {
+        for (let index = tryThrowStack.length - 1; index >= 0; index -= 1) {
+            const entry = tryThrowStack[index];
+            entry.mayThrow = true;
+            if (entry.functionBoundary || entry.hasHandler) break;
         }
     };
-    const markThrowContexts = () => {
-        markThrowInActiveTry();
-        markThrowInActiveFunction();
-    };
-    const replayThrow = () => {
-        markThrowInActiveTry();
-        markThrowInActiveFunction();
-    };
+    const replayThrow = () => markThrowUpward();
 
     const hasStylePayload = data => {
         if (Array.isArray(data)) return data.length > 0;
@@ -1907,8 +1920,8 @@ function scanStaticStyleCalls(code, options = {}) {
         hoistVariables(fn.body, fnScope);
         bindParameters(fn, argEntries || [], fnScope);
         activeCallDepth += 1;
-        const meta = {mayThrow: false};
-        functionThrowStack.push(meta);
+        const sentinel = {functionBoundary: true, mayThrow: false};
+        tryThrowStack.push(sentinel);
         try {
             if (fn.body.type === 'BlockStatement') {
                 prepareStatements(fn.body.body, fnScope);
@@ -1919,12 +1932,10 @@ function scanStaticStyleCalls(code, options = {}) {
                 scan(fn.body, fnScope, fnScope, cssFile);
             }
         } finally {
-            functionThrowStack.pop();
-            if (meta.mayThrow) {
+            tryThrowStack.pop();
+            if (sentinel.mayThrow) {
                 seen.set(invocationKey, true);
-                if (functionThrowStack.length > 0) {
-                    functionThrowStack[functionThrowStack.length - 1].mayThrow = true;
-                }
+                markThrowUpward();
             }
             activeCallDepth -= 1;
         }
@@ -2070,11 +2081,13 @@ function scanStaticStyleCalls(code, options = {}) {
         if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
             node.type === 'ArrowFunctionExpression') return false;
         if (node.type === 'AssignmentExpression') {
-            if (node.left && node.left.type === 'Identifier' && names.has(node.left.name)) return true;
+            if (node.left && nodeReferencesAnyName(node.left, names)) return true;
             return nodeMutatesNames(node.right, names);
         }
         if (node.type === 'UpdateExpression' && node.argument &&
-            node.argument.type === 'Identifier' && names.has(node.argument.name)) return true;
+            nodeReferencesAnyName(node.argument, names)) return true;
+        if (node.type === 'UnaryExpression' && node.operator === 'delete' &&
+            node.argument && nodeReferencesAnyName(node.argument, names)) return true;
         if (node.type === 'VariableDeclaration') {
             for (const declaration of node.declarations || []) {
                 if (declaration.init) {
@@ -2090,6 +2103,31 @@ function scanStaticStyleCalls(code, options = {}) {
         for (const key of Object.keys(node)) {
             if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
             if (nodeMutatesNames(node[key], names)) return true;
+        }
+        return false;
+    }
+
+    function nodeReferencesAnyName(node, names) {
+        const referenced = collectExpressionIdentifiers(node, new Set());
+        for (const name of referenced) {
+            if (names.has(name)) return true;
+        }
+        return false;
+    }
+
+    function nodeHasPossibleSideEffects(node) {
+        if (!node || typeof node !== 'object') return false;
+        if (Array.isArray(node)) return node.some(nodeHasPossibleSideEffects);
+        if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
+            node.type === 'ArrowFunctionExpression') return false;
+        if (node.type === 'CallExpression' || node.type === 'NewExpression' ||
+            node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' ||
+            node.type === 'AwaitExpression' || node.type === 'YieldExpression' ||
+            node.type === 'TaggedTemplateExpression') return true;
+        if (node.type === 'UnaryExpression' && node.operator === 'delete') return true;
+        for (const key of Object.keys(node)) {
+            if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
+            if (nodeHasPossibleSideEffects(node[key])) return true;
         }
         return false;
     }
@@ -2195,7 +2233,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return false;
         if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') {
             if (node.argument) scan(node.argument, scope, varScope, cssFile);
-            if (node.type === 'ThrowStatement') markThrowContexts();
+            if (node.type === 'ThrowStatement') markThrowUpward();
             return node.type === 'ThrowStatement' ? 'throw' : true;
         }
         if (node.type === 'BreakStatement') {
@@ -2503,7 +2541,6 @@ function scanStaticStyleCalls(code, options = {}) {
                 blockResult = scan(node.block, scope, varScope, cssFile);
             } finally {
                 tryThrowStack.pop();
-                if (tryContext.mayThrow && !tryContext.hasHandler) markThrowInActiveTry();
             }
             const blockTerminal = Boolean(blockResult);
             const certainThrow = blockResult === 'throw';
@@ -2592,12 +2629,14 @@ function scanStaticStyleCalls(code, options = {}) {
                 const {result: bodyResult, mayBreak} = scanLoopBody(node.body, scope, varScope, cssFile, loopLabels);
                 const action = handleBody(bodyResult, mayBreak);
                 if (action === 'exit') return false;
-                if (action === 'terminal') return 'terminal';
+                if (action === 'terminal') return true;
                 if (action === 'propagate') return bodyResult;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!nextCondition.known) return false;
-                if (!mayBreak && scopeSnapshot(scope) === beforeState) return 'terminal';
+                if (!mayBreak && scopeSnapshot(scope) === beforeState) {
+                    return nodeHasPossibleSideEffects(node.body) ? false : true;
+                }
                 iterations += 1;
             }
             invalidateSpeculativeWrites(node.body, scope);
@@ -2632,13 +2671,15 @@ function scanStaticStyleCalls(code, options = {}) {
             );
             const initialAction = handleBody(bodyResult, initialBreak);
             if (initialAction === 'exit') return false;
-            if (initialAction === 'terminal') return 'terminal';
+            if (initialAction === 'terminal') return true;
             if (initialAction === 'propagate') return bodyResult;
             scan(node.test, scope, varScope, cssFile);
             const condition = evaluateKnownCondition(node.test, scopeEnv(scope));
             if (condition.known && !condition.value) return false;
             if (!condition.known) return false;
-            if (!initialBreak && scopeSnapshot(scope) === beforeInitialState) return 'terminal';
+            if (!initialBreak && scopeSnapshot(scope) === beforeInitialState) {
+                return nodeHasPossibleSideEffects(node.body) ? false : true;
+            }
             let iterations = 1;
             while (iterations < MAX_STATIC_LOOP_ITERATIONS) {
                 if (!consumeLoopIteration()) {
@@ -2649,12 +2690,14 @@ function scanStaticStyleCalls(code, options = {}) {
                 const {result: repeated, mayBreak} = scanLoopBody(node.body, scope, varScope, cssFile, loopLabels);
                 const repeatedAction = handleBody(repeated, mayBreak);
                 if (repeatedAction === 'exit') return false;
-                if (repeatedAction === 'terminal') return 'terminal';
+                if (repeatedAction === 'terminal') return true;
                 if (repeatedAction === 'propagate') return repeated;
                 const nextCondition = evaluateKnownCondition(node.test, scopeEnv(scope));
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!nextCondition.known) return false;
-                if (!mayBreak && scopeSnapshot(scope) === beforeState) return 'terminal';
+                if (!mayBreak && scopeSnapshot(scope) === beforeState) {
+                    return nodeHasPossibleSideEffects(node.body) ? false : true;
+                }
                 iterations += 1;
             }
             invalidateSpeculativeWrites(node.body, scope);
@@ -2725,7 +2768,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 );
                 const action = handleBody(bodyResult, mayBreak);
                 if (action === 'exit') return false;
-                if (action === 'terminal') return 'terminal';
+                if (action === 'terminal') return true;
                 if (action === 'propagate') return bodyResult;
                 if (node.update) scan(node.update, loopScope, varScope, cssFile);
                 iterations += 1;
@@ -2734,7 +2777,8 @@ function scanStaticStyleCalls(code, options = {}) {
                     : {known: true, value: true};
                 if (nextCondition.known && !nextCondition.value) return false;
                 if (!mayBreak && nextCondition.known && scopeSnapshot(loopScope) === beforeState) {
-                    return 'terminal';
+                    return nodeHasPossibleSideEffects(node.body) ||
+                        (node.update && nodeHasPossibleSideEffects(node.update)) ? false : true;
                 }
             }
             invalidateSpeculativeWrites(node.body, loopScope);

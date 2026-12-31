@@ -852,6 +852,7 @@ function skipStringLike(code, start) {
             i += 2;
             let depth = 1;
             let exprExpectValue = true;
+            let exprExpectProperty = false;
             while (i < code.length && depth > 0) {
                 const exprChar = code[i];
                 const exprNext = code[i + 1];
@@ -859,6 +860,8 @@ function skipStringLike(code, start) {
                     i += 1;
                     continue;
                 }
+                const exprPropertyExpected = exprExpectProperty;
+                exprExpectProperty = false;
                 if (exprChar === '/' && exprNext === '/') {
                     while (i < code.length && code[i] !== '\n') i += 1;
                     continue;
@@ -897,7 +900,7 @@ function skipStringLike(code, start) {
                     }
                     const word = code.slice(start, end);
                     i = end;
-                    exprExpectValue = REGEX_PRECEDING_KEYWORDS.has(word);
+                    exprExpectValue = !exprPropertyExpected && REGEX_PRECEDING_KEYWORDS.has(word);
                     continue;
                 }
                 if ((exprChar >= '0' && exprChar <= '9') ||
@@ -920,11 +923,14 @@ function skipStringLike(code, start) {
                     exprExpectValue = true;
                 } else if (exprChar === ')' || exprChar === ']') {
                     exprExpectValue = false;
+                    exprExpectProperty = false;
                 } else if (exprChar === '+' && exprNext === '+' || exprChar === '-' && exprNext === '-') {
                     i += 2;
+                    exprExpectProperty = false;
                     continue;
                 } else {
                     exprExpectValue = true;
+                    exprExpectProperty = exprChar === '.';
                 }
                 i += 1;
             }
@@ -995,8 +1001,11 @@ function stripLeadingBraceStatement(code) {
     let expectProperty = false;
     let objectLiteralAllowed = false;
     let blockExpected = false;
+    let ternaryDepth = 0;
+    let expectDeclaratorName = false;
     let lastIdentifier = '';
     let lastIdentifierWasProperty = false;
+    const nonKeywordIdentifiers = new Set();
     const parenStack = [];
     const braceStack = [];
     const resetIdentifier = () => {
@@ -1028,6 +1037,7 @@ function stripLeadingBraceStatement(code) {
             i = skipStringLike(code, i);
             expectValue = false;
             objectLiteralAllowed = false;
+            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
@@ -1045,6 +1055,8 @@ function stripLeadingBraceStatement(code) {
             i += 1;
             expectValue = true;
             objectLiteralAllowed = false;
+            ternaryDepth = 0;
+            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
@@ -1059,8 +1071,13 @@ function stripLeadingBraceStatement(code) {
             const word = code.slice(start, end);
             const previousIdentifier = lastIdentifier;
             const wasProperty = propertyExpected;
+            const wasDeclaratorName = expectDeclaratorName;
+            expectDeclaratorName = false;
             let lineBreakAfter = false;
-            if (word === 'break' || word === 'continue' || word === 'debugger') {
+            const needsAsiLookahead = word === 'break' || word === 'continue' ||
+                word === 'debugger' || word === 'return' ||
+                previousIdentifier === 'break' || previousIdentifier === 'continue';
+            if (needsAsiLookahead) {
                 let look = end;
                 while (look < code.length) {
                     const c = code[look];
@@ -1069,6 +1086,10 @@ function stripLeadingBraceStatement(code) {
                         continue;
                     }
                     if (c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') {
+                        lineBreakAfter = true;
+                        break;
+                    }
+                    if (c === '/' && code[look + 1] === '/') {
                         lineBreakAfter = true;
                         break;
                     }
@@ -1084,7 +1105,15 @@ function stripLeadingBraceStatement(code) {
                     break;
                 }
             }
+            if (wasDeclaratorName && (word === 'await' || word === 'yield' || word === 'of')) {
+                nonKeywordIdentifiers.add(word);
+            }
             i = end;
+            const parenTop = parenStack.length ? parenStack[parenStack.length - 1] : null;
+            const forOfOperator = word === 'of' && !wasProperty && parenTop &&
+                parenTop.control && parenTop.keyword === 'for';
+            const deferredKeyword = (word === 'await' || word === 'yield') &&
+                !wasProperty && !nonKeywordIdentifiers.has(word);
             if (word === 'await' && previousIdentifier === 'for' && !wasProperty) {
                 lastIdentifier = 'for';
                 lastIdentifierWasProperty = false;
@@ -1093,13 +1122,17 @@ function stripLeadingBraceStatement(code) {
                 lastIdentifier = word;
                 lastIdentifierWasProperty = wasProperty;
                 if (lineBreakAfter) expectValue = true;
-                else if (!wasProperty && REGEX_PRECEDING_KEYWORDS.has(word)) expectValue = true;
+                else if (forOfOperator || deferredKeyword ||
+                    (!wasProperty && REGEX_PRECEDING_KEYWORDS.has(word))) expectValue = true;
                 else expectValue = false;
+            }
+            if (word === 'var' || word === 'let' || word === 'const') {
+                expectDeclaratorName = true;
             }
             if (word === 'else' || word === 'do' || word === 'try' || word === 'finally') {
                 blockExpected = true;
             }
-            objectLiteralAllowed = !wasProperty && !blockWasExpected &&
+            objectLiteralAllowed = !wasProperty && !blockWasExpected && !lineBreakAfter &&
                 ['return', 'throw', 'case', 'new', 'delete', 'void', 'typeof', 'in', 'instanceof']
                     .includes(word);
             continue;
@@ -1110,12 +1143,14 @@ function stripLeadingBraceStatement(code) {
             i = end;
             expectValue = false;
             objectLiteralAllowed = false;
+            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
         if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
             i += 2;
             objectLiteralAllowed = false;
+            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
@@ -1128,19 +1163,27 @@ function stripLeadingBraceStatement(code) {
             continue;
         }
         if (ch === '(') {
-            parenStack.push(CONTROL_HEADER_KEYWORDS.has(lastIdentifier) && !lastIdentifierWasProperty);
+            parenStack.push({
+                control: CONTROL_HEADER_KEYWORDS.has(lastIdentifier) && !lastIdentifierWasProperty,
+                keyword: lastIdentifier,
+            });
             i += 1;
             expectValue = true;
             objectLiteralAllowed = true;
+            ternaryDepth = 0;
+            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
         if (ch === ')') {
-            const wasControlHeader = parenStack.pop();
+            const closedParen = parenStack.pop();
+            const wasControlHeader = Boolean(closedParen && closedParen.control);
             i += 1;
             expectValue = Boolean(wasControlHeader);
             blockExpected = Boolean(wasControlHeader);
             objectLiteralAllowed = false;
+            ternaryDepth = 0;
+            expectDeclaratorName = false;
             resetIdentifier();
             continue;
         }
@@ -1183,7 +1226,21 @@ function stripLeadingBraceStatement(code) {
         }
         expectProperty = ch === '.';
         expectValue = true;
-        objectLiteralAllowed = /[=,:?+\-*%!~&|^<>]/.test(ch);
+        if (ch === '?' && next !== '.' && next !== '?') {
+            ternaryDepth += 1;
+            objectLiteralAllowed = true;
+        } else if (ch === ':') {
+            if (ternaryDepth > 0) {
+                ternaryDepth -= 1;
+                objectLiteralAllowed = true;
+            } else {
+                const braceTop = braceStack.length ? braceStack[braceStack.length - 1] : '';
+                objectLiteralAllowed = braceTop === 'object';
+            }
+        } else {
+            objectLiteralAllowed = /[=,+\-*%!~&|^<>]/.test(ch);
+        }
+        expectDeclaratorName = false;
         resetIdentifier();
         i += 1;
     }

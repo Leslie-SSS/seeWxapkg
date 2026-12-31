@@ -686,6 +686,17 @@ test('stripLeadingBraceStatement handles regex after control blocks and nested t
         '{ var s = `${/}/.test("`")}`; var t = "}"; }\nvar rest=1;',
         '{ var s = `${/`/.test(x)}` + `z`; var t = "}"; }\nvar rest=1;',
         '{ "./a.js": function(){ {x()} /}/.test(z); } }\nvar rest=1;',
+        '{ switch(x){case 1: {foo()} /}/.test(z);} }\nvar rest=1;',
+        '{ switch(x){default: {foo()} /}/.test(z);} }\nvar rest=1;',
+        '{ lbl: {foo()} /}/.test(z); }\nvar rest=1;',
+        '{ function f(){ return\n{foo()} /}/.test(z); } }\nvar rest=1;',
+        '{ while (a) { break // c\n/}/.test(x); } }\nvar rest=1;',
+        '{ while (a) { continue // c\n/}/.test(x); } }\nvar rest=1;',
+        '{ outer: while (a) { break outer\n/}/.test(x); } }\nvar rest=1;',
+        '{ for (const c of /}/.source) ; }\nvar rest=1;',
+        '{ async function f(){ await /}/.test(x); } }\nvar rest=1;',
+        '{ function* f(){ yield /}/.test(x); } }\nvar rest=1;',
+        '{ var s = `${o.return / "/" / 2}`; var t = "}"; }\nvar rest=1;',
     ];
     for (const code of cases) {
         assert.equal(stripLeadingBraceStatement(code), 'var rest=1;', code);
