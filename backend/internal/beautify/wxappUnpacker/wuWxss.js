@@ -1849,10 +1849,8 @@ function extractStaticStylesheetData(code) {
                         (typeof value !== 'object' && typeof value !== 'string')) {
                         return 'throw';
                     }
-                    if ((Array.isArray(value) || typeof value === 'string') && value.length === 0) {
-                        return 'normal';
-                    }
-                    if (Array.isArray(value)) {
+                    if (Array.isArray(value) || typeof value === 'string') {
+                        if (value.length === 0) return 'normal';
                         if (bodyCompletion === 'throw') return 'throw';
                         if (bodyCompletion === 'return') return 'return';
                         if (bodyCompletion === 'maybe') return 'maybe';
@@ -1862,10 +1860,11 @@ function extractStaticStylesheetData(code) {
                     if (value === null || value === undefined) return 'normal';
                     if ((typeof value === 'object' || typeof value === 'function') &&
                         Object.keys(value).length === 0) return 'normal';
+                    if (typeof value === 'string' && value.length === 0) return 'normal';
                     if (typeof value !== 'object' && typeof value !== 'function' && typeof value !== 'string') {
                         return 'normal';
                     }
-                    if (typeof value === 'object' && !Array.isArray(value)) {
+                    if (typeof value === 'object' || typeof value === 'function' || typeof value === 'string') {
                         if (bodyCompletion === 'throw') return 'throw';
                         if (bodyCompletion === 'return') return 'return';
                         if (bodyCompletion === 'maybe') return 'maybe';
@@ -1976,6 +1975,12 @@ function extractStaticStylesheetData(code) {
             if (!stmt.handler) return true;
             return ignoredStatementsDefinitelyThrow(
                 stmt.handler.body && stmt.handler.body.body, depth, overrides, getEnv);
+        }
+        if (stmt.type === 'LabeledStatement' || stmt.type === 'SwitchStatement' ||
+            stmt.type === 'ForStatement' || stmt.type === 'ForInStatement' ||
+            stmt.type === 'ForOfStatement' || stmt.type === 'WhileStatement' ||
+            stmt.type === 'DoWhileStatement') {
+            return ignoredStatementCompletion(stmt, depth, overrides, getEnv) === 'throw';
         }
         return false;
     }
@@ -2128,6 +2133,25 @@ function extractStaticStylesheetData(code) {
             if (unique.length === 1) return unique[0];
             return 'mixed:' + unique.join(',');
         };
+        const pendingAbruptStates = [];
+        const recordPendingAbrupt = (control, state) => {
+            const outcomes = controlOutcomes(control);
+            if (outcomes.length > 0) pendingAbruptStates.push({outcomes, state});
+        };
+        const consumePendingAbrupt = (startIndex, predicate) => {
+            const entries = pendingAbruptStates.splice(startIndex);
+            const remainingEntries = [];
+            const consumedStates = [];
+            for (const entry of entries) {
+                const remainingOutcomes = entry.outcomes.filter(outcome => !predicate(outcome));
+                if (remainingOutcomes.length !== entry.outcomes.length) consumedStates.push(entry.state);
+                if (remainingOutcomes.length > 0) remainingEntries.push({outcomes: remainingOutcomes, state: entry.state});
+            }
+            for (const entry of remainingEntries) pendingAbruptStates.push(entry);
+            if (consumedStates.length > 0) {
+                mergeHelperStates([captureHelperState(), ...consumedStates]);
+            }
+        };
         const runUnknownBranches = branches => {
             const base = captureHelperState();
             const outcomes = [];
@@ -2138,9 +2162,14 @@ function extractStaticStylesheetData(code) {
             }
             restoreHelperState(base);
             const falling = outcomes.filter(outcome => !outcome.control);
-            const selected = falling.length > 0 ? falling : outcomes;
-            mergeHelperStates(selected.map(outcome => outcome.state));
-            if (falling.length > 0) return null;
+            if (falling.length > 0) {
+                mergeHelperStates(falling.map(outcome => outcome.state));
+                for (const outcome of outcomes) {
+                    if (outcome.control) recordPendingAbrupt(outcome.control, outcome.state);
+                }
+                return null;
+            }
+            mergeHelperStates(outcomes.map(outcome => outcome.state));
             const allOutcomes = outcomes.flatMap(outcome => controlOutcomes(outcome.control));
             return combineControlOutcomes(allOutcomes);
         };
@@ -2496,6 +2525,20 @@ function extractStaticStylesheetData(code) {
             if (hasContinue) return 'continue';
             return 'break';
         };
+        const runWithAbruptBoundary = (predicate, fn) => {
+            const startIndex = pendingAbruptStates.length;
+            const result = fn();
+            consumePendingAbrupt(startIndex, predicate);
+            return result;
+        };
+        const withLoopBoundary = (statement, fn) => runWithAbruptBoundary(outcome => {
+            if (outcome === 'break' || outcome === 'continue') return true;
+            const ownLabels = helperLoopLabels.get(statement);
+            if (!ownLabels) return false;
+            if (outcome.startsWith('break:')) return ownLabels.has(outcome.slice(6));
+            if (outcome.startsWith('continue:')) return ownLabels.has(outcome.slice(9));
+            return false;
+        }, fn);
         const walkStatements = statements => {
             for (const statement of statements || []) {
                 const control = walkStatement(statement);
@@ -2583,7 +2626,7 @@ function extractStaticStylesheetData(code) {
                 if (iterations > 100000) return helperLoopBudgetExceeded(statement, ownLabels);
             }
         };
-        const walkStatement = statement => {
+        const walkStatementInner = statement => {
             if (!statement || typeof statement !== 'object') return null;
             if (statement.type === 'BlockStatement') return walkStatements(statement.body);
             if (statement.type === 'VariableDeclaration') {
@@ -2816,14 +2859,31 @@ function extractStaticStylesheetData(code) {
                 return runFromIndex(startIndex);
             }
             if (statement.type === 'TryStatement') {
+                const pendingStart = pendingAbruptStates.length;
                 const tryControl = walkStatement(statement.block);
                 const tryOutcomes = controlOutcomes(tryControl);
+                const innerPending = pendingAbruptStates.splice(pendingStart);
+                const throwEntries = [];
+                const otherEntries = [];
+                for (const entry of innerPending) {
+                    const throwOutcomes = entry.outcomes.filter(outcome => outcome === 'throw');
+                    const otherOutcomes = entry.outcomes.filter(outcome => outcome !== 'throw');
+                    if (throwOutcomes.length > 0) throwEntries.push({outcomes: throwOutcomes, state: entry.state});
+                    if (otherOutcomes.length > 0) otherEntries.push({outcomes: otherOutcomes, state: entry.state});
+                }
+                for (const entry of otherEntries) pendingAbruptStates.push(entry);
                 const nonThrowOutcomes = tryOutcomes.filter(outcome => outcome !== 'throw');
-                const hasThrow = tryOutcomes.includes('throw');
+                const hasDirectThrow = tryOutcomes.includes('throw');
+                const hasThrow = hasDirectThrow || throwEntries.length > 0;
                 const abruptOutcomes = [...nonThrowOutcomes];
                 let normalCompletion = tryControl === null;
                 if (hasThrow) {
                     if (statement.handler) {
+                        const throwStates = [];
+                        if (hasDirectThrow) throwStates.push(captureHelperState());
+                        for (const entry of throwEntries) throwStates.push(entry.state);
+                        const normalState = normalCompletion ? captureHelperState() : null;
+                        if (throwStates.length > 0) mergeHelperStates(throwStates);
                         const param = statement.handler.param;
                         const catchScope = {kind: 'block', aliases: new Set(), shadows: new Set(), values: new Map()};
                         if (param) {
@@ -2838,10 +2898,23 @@ function extractStaticStylesheetData(code) {
                         } finally {
                             localScopes.pop();
                         }
-                        if (catchControl === null) normalCompletion = true;
-                        else abruptOutcomes.push(...controlOutcomes(catchControl));
-                    } else {
+                        if (catchControl === null) {
+                            if (normalCompletion && normalState) {
+                                const catchState = captureHelperState();
+                                mergeHelperStates([normalState, catchState]);
+                            }
+                            normalCompletion = true;
+                        } else if (normalCompletion && normalState) {
+                            recordPendingAbrupt(catchControl, captureHelperState());
+                            restoreHelperState(normalState);
+                        } else {
+                            abruptOutcomes.push(...controlOutcomes(catchControl));
+                        }
+                    } else if (hasDirectThrow) {
                         abruptOutcomes.push('throw');
+                        for (const entry of throwEntries) pendingAbruptStates.push(entry);
+                    } else {
+                        for (const entry of throwEntries) pendingAbruptStates.push(entry);
                     }
                 }
                 if (statement.finalizer) {
@@ -2869,7 +2942,10 @@ function extractStaticStylesheetData(code) {
                         else helperLoopLabels.delete(target);
                     }
                 }
+                const boundaryStart = pendingAbruptStates.length;
                 const control = walkStatement(target);
+                consumePendingAbrupt(boundaryStart,
+                    outcome => labels.some(label => outcome === 'break:' + label));
                 if (control === 'break' || control === 'continue') return null;
                 if (typeof control === 'string') {
                     for (const label of labels) {
@@ -2885,6 +2961,19 @@ function extractStaticStylesheetData(code) {
                 return null;
             }
             return null;
+        };
+        const walkStatement = statement => {
+            if (!statement || typeof statement !== 'object') return null;
+            if (statement.type === 'WhileStatement' || statement.type === 'DoWhileStatement' ||
+                statement.type === 'ForStatement' || statement.type === 'ForInStatement' ||
+                statement.type === 'ForOfStatement') {
+                return withLoopBoundary(statement, () => walkStatementInner(statement));
+            }
+            if (statement.type === 'SwitchStatement') {
+                return runWithAbruptBoundary(outcome => outcome === 'break',
+                    () => walkStatementInner(statement));
+            }
+            return walkStatementInner(statement);
         };
         walkStatement(node);
     }
@@ -3342,7 +3431,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (!owner.iteratorAugmented) owner.iteratorAugmented = new Set();
         owner.iteratorAugmented.add(name);
         if (!owner.iteratorKinds) owner.iteratorKinds = new Map();
-        owner.iteratorKinds.set(name, kind === 'arrayLike' ? 'arrayLike' : 'custom');
+        owner.iteratorKinds.set(name, normalizeIteratorKind(kind));
     };
     const clearIteratorAugmented = (scope, name) => {
         const owner = bindingScopeFor(scope, name);
@@ -3358,6 +3447,13 @@ function scanStaticStyleCalls(code, options = {}) {
         'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
         'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
     ]);
+    const INCOMPATIBLE_ITERATOR_PROTOTYPE_OWNERS = new Set([
+        'Map', 'Set',
+        'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+        'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+    ]);
+    const normalizeIteratorKind = kind =>
+        kind === 'arrayLike' || kind === 'incompatible' ? kind : 'custom';
     const knownCallableIteratorMembers = new Set();
     const iteratorMemberObjectName = node => {
         if (!node || node.type !== 'MemberExpression' || !node.computed) return null;
@@ -3488,32 +3584,44 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return {known: false, truthy: false, nullish: false};
     };
+    const iteratorMemberSourceOwner = expression => {
+        if (!expression || expression.type !== 'MemberExpression' || !expression.computed) return null;
+        const property = expression.property;
+        if (!property || property.type !== 'MemberExpression' || property.computed) return null;
+        if (!property.object || property.object.type !== 'Identifier' || property.object.name !== 'Symbol') return null;
+        if (!property.property || property.property.type !== 'Identifier' || property.property.name !== 'iterator') return null;
+        const object = expression.object;
+        if (!object) return null;
+        if (object.type === 'MemberExpression' && !object.computed && object.object &&
+            object.object.type === 'Identifier' && object.property &&
+            object.property.type === 'Identifier' && object.property.name === 'prototype') {
+            return object.object.name;
+        }
+        if (object.type === 'NewExpression' && object.callee && object.callee.type === 'Identifier') {
+            return object.callee.name;
+        }
+        return null;
+    };
     const isArrayLikeIteratorMember = (expression, scope) => {
         if (!expression || expression.type !== 'MemberExpression' || !expression.computed) return false;
-        const property = expression.property;
-        if (!property || property.type !== 'MemberExpression' || property.computed) return false;
-        if (!property.object || property.object.type !== 'Identifier' || property.object.name !== 'Symbol') return false;
-        if (!property.property || property.property.type !== 'Identifier' || property.property.name !== 'iterator') return false;
         const object = expression.object;
         if (!object) return false;
-        if (object.type === 'ArrayExpression' || object.type === 'TemplateLiteral' ||
-            (object.type === 'Literal' && typeof object.value === 'string')) return true;
-        if (object.type === 'MemberExpression' && !object.computed && object.object &&
-            object.object.type === 'Identifier' && ITERABLE_PROTOTYPE_OWNERS.has(object.object.name) &&
-            object.property && object.property.type === 'Identifier' && object.property.name === 'prototype') {
-            return true;
-        }
+        if (object.type === 'ArrayExpression') return true;
+        const owner = iteratorMemberSourceOwner(expression);
+        if (owner && owner === 'Array') return true;
         if (scope) {
             try {
                 const evaluated = tryEvaluate(object, scope);
-                if (evaluated.known) {
-                    if (Array.isArray(evaluated.value) || typeof evaluated.value === 'string') return true;
-                }
+                if (evaluated.known && Array.isArray(evaluated.value)) return true;
             } catch (error) {
                 // Dynamic object sources fall back to custom iterator behavior.
             }
         }
         return false;
+    };
+    const isIncompatibleIteratorMember = expression => {
+        const owner = iteratorMemberSourceOwner(expression);
+        return Boolean(owner && INCOMPATIBLE_ITERATOR_PROTOTYPE_OWNERS.has(owner));
     };
     const iteratorSourceKind = (expression, scope, targetName, existingKind) => {
         if (!expression) return 'custom';
@@ -3522,6 +3630,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (expression.type === 'MemberExpression') {
             if (iteratorMemberObjectName(expression) === targetName) return existingKind || 'custom';
             if (isArrayLikeIteratorMember(expression, scope)) return 'arrayLike';
+            if (isIncompatibleIteratorMember(expression)) return 'incompatible';
             return 'custom';
         }
         if (expression.type === 'LogicalExpression') {
@@ -3727,7 +3836,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         nextAugmented.add(name);
                         if (!nextKinds) nextKinds = new Map();
                         const kind = currentKinds && currentKinds.get(name);
-                        nextKinds.set(name, kind === 'arrayLike' ? 'arrayLike' : 'custom');
+                        nextKinds.set(name, normalizeIteratorKind(kind));
                     }
                 }
             }
@@ -4818,7 +4927,9 @@ function scanStaticStyleCalls(code, options = {}) {
             if (iteratorTargetName) {
                 const wasAugmented = isIteratorAugmented(scope, iteratorTargetName);
                 let shouldAugment = false;
-                if (sameIteratorMember(node.left, node.right)) {
+                const preservesSameValue = node.operator === '=' || node.operator === '||=' ||
+                    node.operator === '??=' || node.operator === '&&=';
+                if (preservesSameValue && sameIteratorMember(node.left, node.right)) {
                     shouldAugment = wasAugmented;
                 } else if (node.operator === '=') {
                     shouldAugment = iteratorAugmentationIsCallable(node.right, scope);
@@ -5454,10 +5565,20 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
             }
             if (augmentedIteratorKind && node.right && node.right.type === 'Identifier') {
-                if (augmentedIteratorKind === 'arrayLike') {
+                if (augmentedIteratorKind === 'incompatible') {
+                    knownItems = null;
+                    definitelyEmpty = false;
+                    definitelyNonEmpty = false;
+                    definitelyThrows = true;
+                } else if (augmentedIteratorKind === 'arrayLike') {
                     const params = augmentedIteratorFunction && Array.isArray(augmentedIteratorFunction.params)
                         ? augmentedIteratorFunction.params : [];
-                    knownItems = Array.from({length: params.length}, () => undefined);
+                    let declaredLength = 0;
+                    for (const param of params) {
+                        if (!param || param.type === 'AssignmentPattern' || param.type === 'RestElement') break;
+                        declaredLength += 1;
+                    }
+                    knownItems = Array.from({length: declaredLength}, () => undefined);
                     definitelyEmpty = knownItems.length === 0;
                     definitelyNonEmpty = knownItems.length > 0;
                 } else {

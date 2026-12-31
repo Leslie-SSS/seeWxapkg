@@ -913,3 +913,13 @@ test('round45: template fallback keeps async/generator context across newline af
         assert.equal(stripLeadingBraceStatement(`${code}\n@@@`), 'var rest=1;\n@@@', code);
     }
 });
+
+test('round46: template fallback treats class/function expression division as operator', () => {
+    const cases = [
+        '{ var s = `head${class {} / (() => { return 2 / 3; })() + `}`}tail`; }\nvar rest=1;',
+        '{ var s = `head${function(){} / (() => { return 2 / 3; })() + `}`}tail`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

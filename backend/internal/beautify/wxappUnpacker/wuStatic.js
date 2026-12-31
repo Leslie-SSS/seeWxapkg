@@ -57,6 +57,23 @@ function sanitizeModernScript(code) {
         };
         const modernPlaceholder = '__seewx_modern__';
         const wrapExpression = text => '(' + text + ')';
+        let nullishTempCounter = 0;
+        const nullishTempNames = [];
+        const allocateNullishTemp = () => {
+            let name;
+            do {
+                name = '__seewx_nc_' + nullishTempCounter;
+                nullishTempCounter += 1;
+            } while (code.includes(name));
+            nullishTempNames.push(name);
+            return name;
+        };
+        const isSimpleNullishLeft = node => Boolean(node && (
+            node.type === 'Literal' || node.type === 'NullLiteral' || node.type === 'StringLiteral' ||
+            node.type === 'NumericLiteral' || node.type === 'BooleanLiteral' ||
+            node.type === 'BigIntLiteral' || node.type === 'RegExpLiteral' ||
+            node.type === 'Identifier' || node.type === 'ThisExpression'
+        ));
         const sanitizeExpression = node => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);
@@ -153,10 +170,18 @@ function sanitizeModernScript(code) {
                 if (node.operator === '??') {
                     const left = sanitizeExpression(node.left) || modernPlaceholder;
                     const right = sanitizeExpression(node.right) || modernPlaceholder;
-                    const leftText = wrapExpression(left);
+                    if (isSimpleNullishLeft(node.left)) {
+                        const leftText = wrapExpression(left);
+                        return wrapExpression(
+                            '(' + leftText + ' !== null && ' + leftText + ' !== undefined) ? ' +
+                            leftText + ' : ' + wrapExpression(right)
+                        );
+                    }
+                    const tempName = allocateNullishTemp();
+                    const condition = '(' + tempName + ' !== null && ' + tempName + ' !== undefined) ? ' +
+                        tempName + ' : ' + wrapExpression(right);
                     return wrapExpression(
-                        '(' + leftText + ' !== null && ' + leftText + ' !== undefined) ? ' +
-                        leftText + ' : ' + wrapExpression(right)
+                        '(' + tempName + ' = ' + wrapExpression(left) + '), ' + wrapExpression(condition)
                     );
                 }
                 const left = sanitizeExpression(node.left) || modernPlaceholder;
@@ -334,7 +359,10 @@ function sanitizeModernScript(code) {
             cursor = node.end;
         }
         if (anyChanged) {
-            const candidate = output + code.slice(cursor);
+            const prefix = nullishTempNames.length > 0
+                ? 'var ' + nullishTempNames.join(', ') + ';\n'
+                : '';
+            const candidate = prefix + output + code.slice(cursor);
             if (canParse(candidate)) return candidate;
         }
         // Last resort: preserve the legacy statement-dropping behavior.
