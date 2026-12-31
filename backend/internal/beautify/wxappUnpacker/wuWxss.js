@@ -3927,7 +3927,7 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const functionAlwaysReturnsDoneTrue = fn => {
         if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration', 'ObjectMethod']
-            .includes(fn.type)) return false;
+            .includes(fn.type) || fn.async || fn.generator) return false;
         const doneTrueObject = expression => {
             if (!expression || expression.type !== 'ObjectExpression') return false;
             const doneProperty = iteratorObjectProperty(expression, 'done');
@@ -3949,7 +3949,7 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const functionCertainlyEmptyIterator = fn => {
         if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration']
-            .includes(fn.type) || !fn.body) return false;
+            .includes(fn.type) || !fn.body || fn.async || fn.generator) return false;
         const returned = [];
         if (fn.body.type !== 'BlockStatement') {
             returned.push(fn.body);
@@ -3974,6 +3974,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (!expression) return 'custom';
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
             expression.type === 'FunctionDeclaration') {
+            if (expression.async && !expression.generator) return 'incompatible';
             return functionCertainlyEmptyIterator(expression) ? 'empty' : 'custom';
         }
         if (expression.type === 'MemberExpression') {
