@@ -4078,15 +4078,36 @@ function scanStaticStyleCalls(code, options = {}) {
                 state.throws = true;
                 return;
             }
+            const explicitKeys = new Set();
+            let explicitKeysComplete = true;
+            for (const property of pattern.properties || []) {
+                if (!property || property.type === 'RestElement') continue;
+                if (property.computed) {
+                    const keyInfo = constantLocalInfo(property.key, context);
+                    const key = normalizeConstantPropertyKey(keyInfo);
+                    if (key === null) explicitKeysComplete = false;
+                    else explicitKeys.add(key);
+                } else if (property.key) {
+                    if (property.key.type === 'Identifier') explicitKeys.add(property.key.name);
+                    else if (property.key.type === 'Literal') explicitKeys.add(String(property.key.value));
+                    else explicitKeysComplete = false;
+                }
+            }
             for (const property of pattern.properties || []) {
                 if (!property) continue;
                 if (property.type === 'RestElement') {
-                    for (const name of collectPatternNames(property.argument)) {
-                        context.localValues.delete(name);
-                        if (name === 'undefined' && context.undefinedLexical) {
-                            context.undefinedLexicalInitialized = true;
+                    let restInfo = null;
+                    if (explicitKeysComplete && initInfo && initInfo.valueKnown &&
+                        initInfo.value !== null && initInfo.value !== undefined) {
+                        const source = Object(initInfo.value);
+                        const rest = {};
+                        for (const key of Object.keys(source)) {
+                            if (!explicitKeys.has(key)) rest[key] = source[key];
                         }
+                        restInfo = infoFromConstantValue(rest);
                     }
+                    processPattern(property.argument, restInfo, context, state);
+                    if (state.throws) return;
                     continue;
                 }
                 let key = null;
@@ -4131,17 +4152,20 @@ function scanStaticStyleCalls(code, options = {}) {
                     return;
                 }
             }
-            (pattern.elements || []).forEach((element, index) => {
-                if (!element) return;
+            for (let index = 0; index < (pattern.elements || []).length; index += 1) {
+                const element = pattern.elements[index];
+                if (!element) continue;
                 if (element.type === 'RestElement') {
-                    for (const name of collectPatternNames(element.argument)) {
-                        context.localValues.delete(name);
-                    }
-                    return;
+                    const restInfo = sequence
+                        ? infoFromConstantValue(sequence.slice(index)) : null;
+                    processPattern(element.argument, restInfo, context, state);
+                    if (state.throws) return;
+                    continue;
                 }
                 const valueInfo = sequence ? infoFromConstantValue(sequence[index]) : null;
                 processPattern(element, valueInfo, context, state);
-            });
+                if (state.throws) return;
+            }
             return;
         }
         for (const name of collectPatternNames(pattern)) context.localValues.delete(name);
@@ -4342,8 +4366,8 @@ function scanStaticStyleCalls(code, options = {}) {
             const info = context.localValues && context.localValues.get(expression.argument.name);
             if (info && info.valueKnown && typeof info.value === 'number') {
                 let value;
-                if (expression.operator === '++') value = expression.prefix ? info.value : info.value - 1;
-                else value = expression.prefix ? info.value : info.value + 1;
+                if (expression.operator === '++') value = expression.prefix ? info.value + 1 : info.value;
+                else value = expression.prefix ? info.value - 1 : info.value;
                 return infoFromConstantValue(value);
             }
             return null;
@@ -4387,6 +4411,15 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!state.throws) scanGeneratorExpression(expression.right, context, state);
                 return;
             case 'AssignmentExpression':
+                if (expression.operator === '=' && expression.left &&
+                    ['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
+                    const rightInfo = constantLocalInfo(expression.right, context);
+                    scanGeneratorExpression(expression.right, context, state);
+                    if (!state.throws) {
+                        processPattern(expression.left, rightInfo, context, state);
+                    }
+                    return;
+                }
                 if (expression.operator === '=') {
                     if (expression.left && expression.left.type !== 'Identifier') {
                         scanGeneratorExpression(expression.left, context, state);
@@ -4479,10 +4512,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 scanGeneratorExpression(expression.argument, context, state);
                 return;
             case 'LogicalExpression': {
+                const leftInfo = constantLocalInfo(expression.left, context);
                 scanGeneratorExpression(expression.left, context, state);
                 if (state.throws) return;
-                const truthiness = constantTruthiness(expression.left, context);
-                const leftNullish = constantNullish(expression.left, context);
+                const truthiness = leftInfo ? leftInfo.truthiness : null;
+                const leftNullish = leftInfo ? leftInfo.nullish : null;
                 let evaluateRight = null;
                 if (expression.operator === '||') {
                     if (truthiness !== null) evaluateRight = !truthiness;
@@ -4515,9 +4549,10 @@ function scanStaticStyleCalls(code, options = {}) {
                 return;
             }
             case 'ConditionalExpression': {
+                const testInfo = constantLocalInfo(expression.test, context);
                 scanGeneratorExpression(expression.test, context, state);
                 if (state.throws) return;
-                const truthiness = constantTruthiness(expression.test, context);
+                const truthiness = testInfo ? testInfo.truthiness : null;
                 if (truthiness === true) {
                     scanGeneratorExpression(expression.consequent, context, state);
                     return;
@@ -4701,6 +4736,8 @@ function scanStaticStyleCalls(code, options = {}) {
             if (statement.type === 'VariableDeclaration') {
                 for (const declaration of statement.declarations || []) {
                     if (!declaration) continue;
+                    const initInfoBefore = declaration.init
+                        ? constantLocalInfo(declaration.init, generatorContext) : null;
                     const state = {yielded: false, throws: false};
                     scanGeneratorExpression(declaration.init, generatorContext, state);
                     yielded = yielded || state.yielded;
@@ -4708,7 +4745,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (declaration.id && declaration.id.type === 'Identifier') {
                         let info;
                         if (declaration.init) {
-                            info = constantLocalInfo(declaration.init, generatorContext);
+                            info = initInfoBefore;
                         } else if (statement.kind !== 'var' ||
                             !generatorContext.localValues.has(declaration.id.name)) {
                             info = infoFromConstantValue(undefined);
@@ -4722,8 +4759,7 @@ function scanStaticStyleCalls(code, options = {}) {
                             generatorContext.undefinedLexicalInitialized = true;
                         }
                     } else if (declaration.id) {
-                        const info = declaration.init
-                            ? constantLocalInfo(declaration.init, generatorContext) : null;
+                        const info = declaration.init ? initInfoBefore : null;
                         const patternState = {yielded: false, throws: false};
                         processPattern(declaration.id, info, generatorContext, patternState);
                         yielded = yielded || patternState.yielded;

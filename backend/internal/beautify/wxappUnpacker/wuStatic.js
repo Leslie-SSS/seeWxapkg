@@ -143,6 +143,7 @@ function sanitizeModernScript(code) {
             .replace(/\u2029/g, '\\u2029');
         let nullishTempCounter = 0;
         const nullishTempNames = [];
+        const prefixInitializers = new Map();
         const allocateNullishTemp = () => {
             let name;
             do {
@@ -151,6 +152,16 @@ function sanitizeModernScript(code) {
             } while (code.includes(name));
             nullishTempNames.push(name);
             return name;
+        };
+        let reflectCaptureTemp = null;
+        const allocateReflectCapture = () => {
+            if (!reflectCaptureTemp) {
+                reflectCaptureTemp = allocateNullishTemp();
+                prefixInitializers.set(reflectCaptureTemp,
+                    "(function(){try{return (function(){}).constructor('return Reflect')();}" +
+                    'catch(__seewx_reflect_error){return null;}})()');
+            }
+            return reflectCaptureTemp;
         };
         const isSimpleNullishLeft = node => Boolean(node && (
             node.type === 'Literal' || node.type === 'NullLiteral' || node.type === 'StringLiteral' ||
@@ -305,14 +316,14 @@ function sanitizeModernScript(code) {
                 if (entries.some(property => property.type === 'SpreadElement')) {
                     const resultTemp = allocateNullishTemp();
                     const copyTemp = allocateNullishTemp();
+                    const reflectTemp = allocateReflectCapture();
                     const needsKeyCoercion = entries.some(property =>
                         property.type === 'ObjectProperty' && property.computed);
                     const keyTempFunction = needsKeyCoercion ? allocateNullishTemp() : null;
                     const copySource = '(' + copyTemp + ' = function(__o, __s) {' +
-                        'var __O = ({}).constructor, __R = null, __k, __ks, __ss, __i, __d, __ds;' +
+                        'var __O = ({}).constructor, __R = ' + reflectTemp + ', __k, __ks, __ss, __i, __d, __ds;' +
                         'if (__s == null) return __o;' +
                         '__s = __O(__s);' +
-                        'try { __R = (function(){}).constructor("return Reflect")(); } catch (__e) {}' +
                         'if (__R && __R.ownKeys) {' +
                         '__ks = __R.ownKeys(__s);' +
                         'for (__i = 0; __i < __ks.length; __i++) {' +
@@ -699,7 +710,8 @@ function sanitizeModernScript(code) {
         }
         if (anyChanged) {
             const prefix = nullishTempNames.length > 0
-                ? 'var ' + nullishTempNames.join(', ') + ';\n'
+                ? 'var ' + nullishTempNames.map(name => prefixInitializers.has(name)
+                    ? name + ' = ' + prefixInitializers.get(name) : name).join(', ') + ';\n'
                 : '';
             let insertionPoint = 0;
             if (prefix) {
