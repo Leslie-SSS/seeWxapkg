@@ -303,27 +303,69 @@ function sanitizeModernScript(code) {
                     return key + ':' + wrapExpression(value);
                 };
                 if (entries.some(property => property.type === 'SpreadElement')) {
-                    const parts = [];
-                    let current = [];
-                    const flush = () => {
-                        if (current.length > 0) {
-                            parts.push('{' + current.join(',') + '}');
-                            current = [];
-                        }
-                    };
+                    const resultTemp = allocateNullishTemp();
+                    const copyTemp = allocateNullishTemp();
+                    const copySource = '(' + copyTemp + ' = function(__o, __s) {' +
+                        'var __O = ({}).constructor, __k, __ks, __ss, __i;' +
+                        'if (__s == null) return __o;' +
+                        '__s = __O(__s);' +
+                        '__ks = __O.keys(__s);' +
+                        'for (__i = 0; __i < __ks.length; __i++) {' +
+                        '__k = __ks[__i];' +
+                        '__O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
+                        '}' +
+                        'if (__O.getOwnPropertySymbols) {' +
+                        '__ss = __O.getOwnPropertySymbols(__s);' +
+                        'for (__i = 0; __i < __ss.length; __i++) {' +
+                        '__k = __ss[__i];' +
+                        'if (__O.prototype.propertyIsEnumerable.call(__s, __k)) {' +
+                        '__O.defineProperty(__o, __k, {value: __s[__k], writable: true, enumerable: true, configurable: true});' +
+                        '}' +
+                        '}' +
+                        '}' +
+                        'return __o; })';
+                    const pieces = [copySource, '(' + resultTemp + ' = {})'];
+                    const defineData = (keyText, valueText) =>
+                        '({}).constructor.defineProperty(' + resultTemp + ', ' + keyText + ', {' +
+                        'value: ' + valueText + ', writable: true, enumerable: true, configurable: true})';
                     for (const property of entries) {
                         if (property.type === 'SpreadElement') {
-                            flush();
-                            parts.push(wrapExpression(
-                                sanitizeExpression(property.argument) || modernPlaceholder));
+                            const argument = sanitizeExpression(property.argument);
+                            if (argument === null) return null;
+                            pieces.push(copyTemp + '(' + resultTemp + ', ' + wrapExpression(argument) + ')');
                             continue;
                         }
-                        const rendered = renderProperty(property);
-                        if (rendered === null) return null;
-                        current.push(rendered);
+                        const value = sanitizeExpression(property.value);
+                        if (value === null) return null;
+                        const valueText = wrapExpression(value);
+                        const keyName = !property.computed && property.key
+                            ? (property.key.type === 'Identifier' ? property.key.name
+                                : (property.key.type === 'Literal' ? String(property.key.value) : null))
+                            : null;
+                        if (!property.computed && !property.shorthand &&
+                            (!property.kind || property.kind === 'init') &&
+                            keyName === '__proto__') {
+                            const protoTemp = allocateNullishTemp();
+                            pieces.push('(' + protoTemp + ' = ' + valueText + ', ((' + protoTemp +
+                                ' !== null && (typeof ' + protoTemp + " === 'object' || typeof " + protoTemp +
+                                " === 'function')) ? ({}).constructor.setPrototypeOf(" + resultTemp + ', ' +
+                                protoTemp + ') : ' + resultTemp + '))');
+                            continue;
+                        }
+                        if (property.computed) {
+                            const keyExpression = sanitizeExpression(property.key);
+                            if (keyExpression === null) return null;
+                            const keyTemp = allocateNullishTemp();
+                            pieces.push('(' + keyTemp + ' = ' + wrapExpression(keyExpression) + ', ' +
+                                keyTemp + ' = (typeof ' + keyTemp + " === 'symbol' ? " + keyTemp +
+                                " : ('').constructor(" + keyTemp + ')), ' +
+                                defineData(keyTemp, valueText) + ')');
+                            continue;
+                        }
+                        if (keyName === null) return null;
+                        pieces.push(defineData(quoteString(keyName), valueText));
                     }
-                    flush();
-                    return 'Object.assign({}, ' + parts.join(', ') + ')';
+                    return wrapExpression('(' + pieces.join(', ') + ')');
                 }
                 const properties = entries.map(renderProperty);
                 if (properties.some(property => property === null)) return null;

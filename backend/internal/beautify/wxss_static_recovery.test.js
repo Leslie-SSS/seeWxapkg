@@ -4590,3 +4590,79 @@ test('round66: generator and parameter iterator outcomes follow runtime semantic
     }
   }
 });
+
+test('round67: generator yield expressions and scoped undefined shadowing match runtime', async () => {
+  const cases = [
+    [
+      'var x={};x[Symbol.iterator]=function*(){return yield 1;};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function*(){var y=yield 1;};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function*(){throw yield 1;};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function(){var y=undefined.foo;{let undefined={foo:1};}return{next:function(){return{done:true};}};};try{for(const v of x){}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function(){var y=undefined.foo;try{}catch(undefined){}return{next:function(){return{done:true};}};};try{for(const v of x){}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function undefined(){var y=undefined.foo;return{next:function(){return{done:true};}};};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+    [
+      'var undefined={foo:1};var x={};x[Symbol.iterator]=function(){var y=undefined.foo;return{next:function(){return{done:true};}};};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round67-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
+
+test('round67: object spread lowering preserves intrinsic Object and prototype semantics', () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  for (const [source, expected] of [
+    ['function f(Object){ return {...{a:1}}; } return f(null);', {a: 1}],
+    ['var p={x:1}; var o={...{a:1}, __proto__: p}; return [o.a, Object.getPrototypeOf(o)===p];', [1, true]],
+    ['var p={x:1}; var o={__proto__: p, ...[{a:1}][0]}; return [o.a, Object.getPrototypeOf(o)===p];', [1, true]],
+    ['var p={x:1}; var o={...{a:1}, __proto__: 5}; return [o.a, Object.getPrototypeOf(o)===Object.prototype];', [1, true]],
+    ['var s={a:1, get b(){ return 2; }}; var o={...s, c:3}; return [o.a,o.b,o.c];', [1, 2, 3]],
+    ['var o={...null, ...undefined, ..."ab"}; return Object.keys(o);', ['0', '1']],
+  ]) {
+    const output = combineParseableScripts([source]);
+    assert.deepEqual(new Function(output)(), expected, source);
+  }
+});

@@ -3912,6 +3912,7 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const functionShadowsUndefined = fn => {
         if (!fn) return false;
+        if (fn.id && fn.id.name === 'undefined') return true;
         for (const param of fn.params || []) {
             if (collectPatternNames(param).includes('undefined')) return true;
         }
@@ -3922,10 +3923,12 @@ function scanStaticStyleCalls(code, options = {}) {
                 return Boolean(node.id && node.id.name === 'undefined');
             }
             if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') return false;
-            if (node.type === 'VariableDeclarator' && node.id &&
-                collectPatternNames(node.id).includes('undefined')) return true;
-            if (node.type === 'CatchClause' && node.param &&
-                collectPatternNames(node.param).includes('undefined')) return true;
+            if (node.type === 'VariableDeclaration') {
+                if (node.kind === 'var' && (node.declarations || []).some(declaration =>
+                    declaration && declaration.id &&
+                    collectPatternNames(declaration.id).includes('undefined'))) return true;
+                return false;
+            }
             for (const key of Object.keys(node)) {
                 if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' || key === 'type') continue;
                 if (visit(node[key])) return true;
@@ -4000,6 +4003,90 @@ function scanStaticStyleCalls(code, options = {}) {
             if (expressionContainsYield(node[key])) return true;
         }
         return false;
+    };
+    const scanGeneratorExpression = (expression, context, state) => {
+        if (!expression || typeof expression !== 'object' || state.throws) return;
+        if (Array.isArray(expression)) {
+            for (const item of expression) scanGeneratorExpression(item, context, state);
+            return;
+        }
+        if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
+            expression.type === 'FunctionDeclaration') return;
+        switch (expression.type) {
+            case 'YieldExpression':
+                scanGeneratorExpression(expression.argument, context, state);
+                if (!state.throws) state.yielded = true;
+                return;
+            case 'SequenceExpression':
+                for (const item of expression.expressions || []) {
+                    scanGeneratorExpression(item, context, state);
+                    if (state.throws) return;
+                }
+                return;
+            case 'BinaryExpression':
+            case 'AssignmentExpression':
+                scanGeneratorExpression(expression.left, context, state);
+                if (!state.throws) scanGeneratorExpression(expression.right, context, state);
+                return;
+            case 'MemberExpression':
+                scanGeneratorExpression(expression.object, context, state);
+                if (state.throws) return;
+                if (expression.computed) {
+                    scanGeneratorExpression(expression.property, context, state);
+                    if (state.throws) return;
+                }
+                if (isDefinitelyNullishExpression(expression.object, context)) state.throws = true;
+                return;
+            case 'CallExpression':
+            case 'NewExpression':
+                scanGeneratorExpression(expression.callee, context, state);
+                for (const argument of expression.arguments || []) {
+                    if (state.throws) return;
+                    scanGeneratorExpression(argument, context, state);
+                }
+                return;
+            case 'ObjectExpression':
+                for (const property of expression.properties || []) {
+                    if (!property || state.throws) continue;
+                    if (['SpreadElement', 'SpreadProperty', 'ExperimentalSpreadProperty'].includes(property.type)) {
+                        scanGeneratorExpression(property.argument || property.value, context, state);
+                        continue;
+                    }
+                    if (property.computed) {
+                        scanGeneratorExpression(property.key, context, state);
+                        if (state.throws) return;
+                    }
+                    scanGeneratorExpression(property.value, context, state);
+                    if (state.throws) return;
+                }
+                return;
+            case 'ArrayExpression':
+                for (const element of expression.elements || []) {
+                    if (state.throws) return;
+                    scanGeneratorExpression(element, context, state);
+                }
+                return;
+            case 'TemplateLiteral':
+                for (const item of expression.expressions || []) {
+                    if (state.throws) return;
+                    scanGeneratorExpression(item, context, state);
+                }
+                return;
+            case 'UnaryExpression':
+            case 'UpdateExpression':
+            case 'SpreadElement':
+                scanGeneratorExpression(expression.argument, context, state);
+                return;
+            case 'LogicalExpression':
+                scanGeneratorExpression(expression.left, context, state);
+                return;
+            case 'ConditionalExpression':
+                scanGeneratorExpression(expression.test, context, state);
+                return;
+            default:
+                if (expressionCertainlyThrows(expression, context)) state.throws = true;
+                return;
+        }
     };
     const functionParametersCertainlyThrow = (fn, context) => {
         for (const param of fn.params || []) {
@@ -4103,31 +4190,42 @@ function scanStaticStyleCalls(code, options = {}) {
     const classifyGeneratorFunction = (fn, context) => {
         if (!fn.body) return 'custom';
         if (fn.body.type !== 'BlockStatement') {
-            if (expressionCertainlyThrows(fn.body, context)) return 'incompatible';
-            return expressionContainsYield(fn.body) ? 'custom' : 'empty';
+            const state = {yielded: false, throws: false};
+            scanGeneratorExpression(fn.body, context, state);
+            if (state.throws) return state.yielded ? 'yieldThenThrow' : 'incompatible';
+            return state.yielded ? 'custom' : 'empty';
         }
         let yielded = false;
         for (const statement of fn.body.body || []) {
             if (!statement || statement.type === 'EmptyStatement') continue;
-            if (statement.type === 'ThrowStatement') return yielded ? 'yieldThenThrow' : 'incompatible';
+            if (statement.type === 'ThrowStatement') {
+                const state = {yielded: false, throws: false};
+                scanGeneratorExpression(statement.argument, context, state);
+                yielded = yielded || state.yielded;
+                return yielded ? 'yieldThenThrow' : 'incompatible';
+            }
             if (statement.type === 'VariableDeclaration') {
-                if ((statement.declarations || []).some(declaration =>
-                    declaration && expressionCertainlyThrows(declaration.init, context))) {
-                    return yielded ? 'yieldThenThrow' : 'incompatible';
+                for (const declaration of statement.declarations || []) {
+                    if (!declaration) continue;
+                    const state = {yielded: false, throws: false};
+                    scanGeneratorExpression(declaration.init, context, state);
+                    yielded = yielded || state.yielded;
+                    if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
                 }
                 continue;
             }
             if (statement.type === 'ExpressionStatement') {
-                if (expressionContainsYield(statement.expression)) yielded = true;
-                if (expressionCertainlyThrows(statement.expression, context)) {
-                    return yielded ? 'yieldThenThrow' : 'incompatible';
-                }
+                const state = {yielded: false, throws: false};
+                scanGeneratorExpression(statement.expression, context, state);
+                yielded = yielded || state.yielded;
+                if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
                 continue;
             }
             if (statement.type === 'ReturnStatement') {
-                if (expressionCertainlyThrows(statement.argument, context)) {
-                    return yielded ? 'yieldThenThrow' : 'incompatible';
-                }
+                const state = {yielded: false, throws: false};
+                scanGeneratorExpression(statement.argument, context, state);
+                yielded = yielded || state.yielded;
+                if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
                 return yielded ? 'custom' : 'empty';
             }
             return 'custom';
@@ -4159,7 +4257,9 @@ function scanStaticStyleCalls(code, options = {}) {
         if (!expression) return 'custom';
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
             expression.type === 'FunctionDeclaration') {
-            return classifyIteratorFunction(expression, {});
+            return classifyIteratorFunction(expression, {
+                undefinedShadowed: Boolean(bindingScopeFor(scope, 'undefined')),
+            });
         }
         if (expression.type === 'MemberExpression') {
             if (iteratorMemberObjectName(expression) === targetName) return existingKind || 'custom';
