@@ -5467,7 +5467,7 @@ function scanStaticStyleCalls(code, options = {}) {
     function scanSanitizedIdentifierLogicalAssignment(parsed, scope, varScope, cssFile) {
         const name = parsed.targetName;
         let currentStatus = null;
-        if (isIteratorAugmented(scope, name) || lookupFunction(scope, name)) {
+        if (lookupFunction(scope, name)) {
             currentStatus = {known: true, truthy: true, nullish: false};
         } else {
             const evaluated = tryEvaluate({type: 'Identifier', name}, scope);

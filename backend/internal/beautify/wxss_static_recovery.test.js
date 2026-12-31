@@ -4329,3 +4329,44 @@ test('round60: nullish sanitization does not depend on a shadowable undefined bi
     assert.equal(new Function(output)(), expected, source);
   }
 });
+
+test('round61: augmented non-function identifiers classify logical assignments by variable value', async () => {
+  const cases = [
+    [
+      'var x = 0; x[Symbol.iterator] = function(){ return { next: function(){ return {done:true}; } }; }; x ||= setCssToHead([".",[1],"right{}"]); setCssToHead([".",[1],"after{}"]);',
+      /\.right\{\}\.after\{\}/,
+    ],
+    [
+      'var x = 0; x[Symbol.iterator] = function(){ return { next: function(){ return {done:true}; } }; }; x &&= setCssToHead([".",[1],"right{}"]); setCssToHead([".",[1],"after{}"]);',
+      /^\.after\{\}$/,
+    ],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round61-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
