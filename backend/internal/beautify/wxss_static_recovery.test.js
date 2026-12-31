@@ -4666,3 +4666,60 @@ test('round67: object spread lowering preserves intrinsic Object and prototype s
     assert.deepEqual(new Function(output)(), expected, source);
   }
 });
+
+test('round68: generator logical and conditional yield expressions are detected', async () => {
+  const cases = [
+    [
+      'var x={};x[Symbol.iterator]=function*(){return (false || (yield 1));};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function*(){return (true ? (yield 1) : 0);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+    ],
+    [
+      'var x={};x[Symbol.iterator]=function*(){throw (false || (yield 1));};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.caught\{\}\.after\{\}$/,
+    ],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round68-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
+
+test('round68: object spread lowering handles literal keys and null prototype', () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  for (const [source, expected] of [
+    ["var a={y:2}; var o={...a, 'x':1}; return [o.x,o.y];", [1, 2]],
+    ['var a={y:2}; var o={...a, 1:3}; return [o[1],o.y];', [3, 2]],
+    ['var o={...{a:1}, __proto__: null}; return [Object.getPrototypeOf(o)===null, Object.keys(o)];', [true, ['a']]],
+  ]) {
+    const output = combineParseableScripts([source]);
+    assert.deepEqual(new Function(output)(), expected, source);
+  }
+});

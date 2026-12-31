@@ -340,15 +340,18 @@ function sanitizeModernScript(code) {
                         const valueText = wrapExpression(value);
                         const keyName = !property.computed && property.key
                             ? (property.key.type === 'Identifier' ? property.key.name
-                                : (property.key.type === 'Literal' ? String(property.key.value) : null))
+                                : (['Literal', 'StringLiteral', 'NumericLiteral', 'BooleanLiteral',
+                                    'BigIntLiteral'].includes(property.key.type) &&
+                                    property.key.value !== undefined
+                                    ? String(property.key.value) : null))
                             : null;
                         if (!property.computed && !property.shorthand &&
                             (!property.kind || property.kind === 'init') &&
                             keyName === '__proto__') {
                             const protoTemp = allocateNullishTemp();
                             pieces.push('(' + protoTemp + ' = ' + valueText + ', ((' + protoTemp +
-                                ' !== null && (typeof ' + protoTemp + " === 'object' || typeof " + protoTemp +
-                                " === 'function')) ? ({}).constructor.setPrototypeOf(" + resultTemp + ', ' +
+                                ' === null || typeof ' + protoTemp + " === 'object' || typeof " + protoTemp +
+                                " === 'function') ? ({}).constructor.setPrototypeOf(" + resultTemp + ', ' +
                                 protoTemp + ') : ' + resultTemp + '))');
                             continue;
                         }

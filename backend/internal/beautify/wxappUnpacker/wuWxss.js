@@ -4004,6 +4004,17 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return false;
     };
+    const constantTruthiness = expression => {
+        if (!expression) return null;
+        if (expression.type === 'Literal') return Boolean(expression.value);
+        if (expression.type === 'UnaryExpression' && expression.operator === 'void') return false;
+        if (expression.type === 'UnaryExpression' && expression.operator === '!' &&
+            expression.argument) {
+            const inner = constantTruthiness(expression.argument);
+            return inner === null ? null : !inner;
+        }
+        return null;
+    };
     const scanGeneratorExpression = (expression, context, state) => {
         if (!expression || typeof expression !== 'object' || state.throws) return;
         if (Array.isArray(expression)) {
@@ -4077,12 +4088,55 @@ function scanStaticStyleCalls(code, options = {}) {
             case 'SpreadElement':
                 scanGeneratorExpression(expression.argument, context, state);
                 return;
-            case 'LogicalExpression':
+            case 'LogicalExpression': {
                 scanGeneratorExpression(expression.left, context, state);
+                if (state.throws) return;
+                const truthiness = constantTruthiness(expression.left);
+                const leftNullish = expression.left &&
+                    ((expression.left.type === 'Literal' &&
+                        (expression.left.value === null || expression.left.value === undefined)) ||
+                        (expression.left.type === 'Identifier' && expression.left.name === 'undefined' &&
+                            !context.undefinedShadowed) ||
+                        (expression.left.type === 'UnaryExpression' && expression.left.operator === 'void'));
+                let evaluateRight = null;
+                if (expression.operator === '||') {
+                    if (truthiness !== null) evaluateRight = !truthiness;
+                } else if (expression.operator === '&&') {
+                    if (truthiness !== null) evaluateRight = truthiness;
+                } else if (expression.operator === '??') {
+                    if (leftNullish) evaluateRight = true;
+                    else if (expression.left && expression.left.type === 'Literal') evaluateRight = false;
+                }
+                if (evaluateRight === false) return;
+                if (evaluateRight === true) {
+                    scanGeneratorExpression(expression.right, context, state);
+                    return;
+                }
+                const branchState = {yielded: false, throws: false};
+                scanGeneratorExpression(expression.right, context, branchState);
+                if (branchState.yielded) state.yielded = true;
                 return;
-            case 'ConditionalExpression':
+            }
+            case 'ConditionalExpression': {
                 scanGeneratorExpression(expression.test, context, state);
+                if (state.throws) return;
+                const truthiness = constantTruthiness(expression.test);
+                if (truthiness === true) {
+                    scanGeneratorExpression(expression.consequent, context, state);
+                    return;
+                }
+                if (truthiness === false) {
+                    scanGeneratorExpression(expression.alternate, context, state);
+                    return;
+                }
+                const consequentState = {yielded: false, throws: false};
+                const alternateState = {yielded: false, throws: false};
+                scanGeneratorExpression(expression.consequent, context, consequentState);
+                scanGeneratorExpression(expression.alternate, context, alternateState);
+                if (consequentState.yielded || alternateState.yielded) state.yielded = true;
+                if (consequentState.throws && alternateState.throws) state.throws = true;
                 return;
+            }
             default:
                 if (expressionCertainlyThrows(expression, context)) state.throws = true;
                 return;
