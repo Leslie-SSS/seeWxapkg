@@ -286,10 +286,11 @@ function sanitizeModernScript(code) {
             }
             if (node.type === 'ObjectExpression') {
                 const entries = node.properties || [];
-                if (entries.some(property => !property || property.type !== 'ObjectProperty')) {
+                if (entries.some(property => !property ||
+                    (property.type !== 'ObjectProperty' && property.type !== 'SpreadElement'))) {
                     return modernPlaceholder;
                 }
-                const properties = entries.map(property => {
+                const renderProperty = property => {
                     if (!property.computed && property.shorthand && property.value &&
                         property.value.type === 'Identifier') {
                         return property.key && property.key.name ? property.key.name : code.slice(property.key.start, property.key.end);
@@ -300,7 +301,31 @@ function sanitizeModernScript(code) {
                     const value = sanitizeExpression(property.value);
                     if (value === null) return null;
                     return key + ':' + wrapExpression(value);
-                });
+                };
+                if (entries.some(property => property.type === 'SpreadElement')) {
+                    const parts = [];
+                    let current = [];
+                    const flush = () => {
+                        if (current.length > 0) {
+                            parts.push('{' + current.join(',') + '}');
+                            current = [];
+                        }
+                    };
+                    for (const property of entries) {
+                        if (property.type === 'SpreadElement') {
+                            flush();
+                            parts.push(wrapExpression(
+                                sanitizeExpression(property.argument) || modernPlaceholder));
+                            continue;
+                        }
+                        const rendered = renderProperty(property);
+                        if (rendered === null) return null;
+                        current.push(rendered);
+                    }
+                    flush();
+                    return 'Object.assign({}, ' + parts.join(', ') + ')';
+                }
+                const properties = entries.map(renderProperty);
                 if (properties.some(property => property === null)) return null;
                 return '{' + properties.join(',') + '}';
             }

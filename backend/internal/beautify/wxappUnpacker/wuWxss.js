@@ -3909,6 +3909,79 @@ function scanStaticStyleCalls(code, options = {}) {
         return Boolean(owner && INCOMPATIBLE_ITERATOR_PROTOTYPE_OWNERS.has(owner) &&
             !modifiedIteratorPrototypeMembers.has(owner + '.prototype'));
     };
+    const isDefinitelyNullishExpression = expression => Boolean(expression && (
+        (expression.type === 'Literal' && (expression.value === null || expression.value === undefined)) ||
+        (expression.type === 'Identifier' && expression.name === 'undefined') ||
+        (expression.type === 'UnaryExpression' && expression.operator === 'void')
+    ));
+    const expressionCertainlyThrows = expression => {
+        if (!expression || typeof expression !== 'object') return false;
+        if (Array.isArray(expression)) return expression.some(expressionCertainlyThrows);
+        switch (expression.type) {
+            case 'MemberExpression':
+                return isDefinitelyNullishExpression(expression.object) ||
+                    expressionCertainlyThrows(expression.object) ||
+                    (expression.computed && expressionCertainlyThrows(expression.property));
+            case 'CallExpression':
+            case 'NewExpression':
+                return expressionCertainlyThrows(expression.callee) ||
+                    (expression.arguments || []).some(expressionCertainlyThrows);
+            case 'ObjectExpression':
+                return (expression.properties || []).some(property => {
+                    if (!property) return false;
+                    if (['SpreadElement', 'SpreadProperty', 'ExperimentalSpreadProperty'].includes(property.type)) {
+                        return expressionCertainlyThrows(property.argument || property.value);
+                    }
+                    return (property.computed && expressionCertainlyThrows(property.key)) ||
+                        expressionCertainlyThrows(property.value);
+                });
+            case 'ArrayExpression':
+                return (expression.elements || []).some(expressionCertainlyThrows);
+            case 'TemplateLiteral':
+                return (expression.expressions || []).some(expressionCertainlyThrows);
+            case 'UnaryExpression':
+            case 'UpdateExpression':
+            case 'SpreadElement':
+                return expressionCertainlyThrows(expression.argument);
+            case 'BinaryExpression':
+                return expressionCertainlyThrows(expression.left) ||
+                    expressionCertainlyThrows(expression.right);
+            case 'AssignmentExpression':
+                return expressionCertainlyThrows(expression.left) ||
+                    expressionCertainlyThrows(expression.right);
+            case 'LogicalExpression':
+                return expressionCertainlyThrows(expression.left);
+            case 'ConditionalExpression':
+                return expressionCertainlyThrows(expression.test);
+            case 'SequenceExpression':
+                return (expression.expressions || []).some(expressionCertainlyThrows);
+            default:
+                return false;
+        }
+    };
+    const functionDefinitelyThrowsBeforeReturn = fn => {
+        if (!fn || !fn.body) return false;
+        if (fn.body.type !== 'BlockStatement') return expressionCertainlyThrows(fn.body);
+        for (const statement of fn.body.body || []) {
+            if (!statement) continue;
+            if (statement.type === 'ThrowStatement') return true;
+            if (statement.type === 'VariableDeclaration') {
+                if ((statement.declarations || []).some(declaration =>
+                    declaration && expressionCertainlyThrows(declaration.init))) return true;
+                continue;
+            }
+            if (statement.type === 'ExpressionStatement') {
+                if (expressionCertainlyThrows(statement.expression)) return true;
+                continue;
+            }
+            if (statement.type === 'ReturnStatement') {
+                return expressionCertainlyThrows(statement.argument);
+            }
+            if (statement.type === 'EmptyStatement') continue;
+            return false;
+        }
+        return false;
+    };
     const iteratorPropertyName = property => {
         if (!property || property.computed) return null;
         if (property.key && property.key.type === 'Identifier') return property.key.name;
@@ -3992,6 +4065,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
             expression.type === 'FunctionDeclaration') {
             if (expression.async && !expression.generator) return 'incompatible';
+            if (functionDefinitelyThrowsBeforeReturn(expression)) return 'incompatible';
             return functionCertainlyEmptyIterator(expression) ? 'empty' : 'custom';
         }
         if (expression.type === 'MemberExpression') {
@@ -6401,16 +6475,21 @@ function scanStaticStyleCalls(code, options = {}) {
                 } else if (augmentedIteratorKind === 'arrayLike') {
                     definitelyThrows = false;
                     maybeThrows = false;
-                    const params = augmentedIteratorFunction && Array.isArray(augmentedIteratorFunction.params)
-                        ? augmentedIteratorFunction.params : [];
-                    let declaredLength = 0;
-                    for (const param of params) {
-                        if (!param || param.type === 'AssignmentPattern' || param.type === 'RestElement') break;
-                        declaredLength += 1;
+                    if (!augmentedIteratorFunction || !Array.isArray(augmentedIteratorFunction.params)) {
+                        knownItems = null;
+                        definitelyEmpty = false;
+                        definitelyNonEmpty = true;
+                    } else {
+                        const params = augmentedIteratorFunction.params;
+                        let declaredLength = 0;
+                        for (const param of params) {
+                            if (!param || param.type === 'AssignmentPattern' || param.type === 'RestElement') break;
+                            declaredLength += 1;
+                        }
+                        knownItems = Array.from({length: declaredLength}, () => undefined);
+                        definitelyEmpty = knownItems.length === 0;
+                        definitelyNonEmpty = knownItems.length > 0;
                     }
-                    knownItems = Array.from({length: declaredLength}, () => undefined);
-                    definitelyEmpty = knownItems.length === 0;
-                    definitelyNonEmpty = knownItems.length > 0;
                 } else {
                     definitelyThrows = false;
                     maybeThrows = false;

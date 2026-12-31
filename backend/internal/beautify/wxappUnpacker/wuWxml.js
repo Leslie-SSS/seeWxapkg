@@ -1001,11 +1001,14 @@ function skipStringLike(code, start) {
                     let lastWasDot = false;
                     let lastClosedParen = false;
                     let lastWasBlockClose = false;
-                    let classHeader = false;
-                    let classHeaderDepth = 0;
-                    let classHeaderStage = 0;
+                    const classHeaders = [];
+                    let bracketDepth = 0;
                     const parenControlStack = [];
                     const braceBlockStack = [];
+                    const classHeaderMatches = entry => Boolean(entry &&
+                        entry.parenDepth === parenControlStack.length &&
+                        entry.bracketDepth === bracketDepth &&
+                        entry.braceDepth === braceBlockStack.length);
                     while (index < text.length) {
                         const ch = text[index];
                         if (/\s/.test(ch)) {
@@ -1063,11 +1066,14 @@ function skipStringLike(code, start) {
                             const word = text.slice(wordStart, index);
                             if (!lastWasDot) {
                                 if (word === 'class') {
-                                    classHeader = true;
-                                    classHeaderDepth = 0;
-                                    classHeaderStage = 1;
-                                } else if (classHeader) {
-                                    classHeaderStage = 2;
+                                    classHeaders.push({
+                                        parenDepth: parenControlStack.length,
+                                        bracketDepth,
+                                        braceDepth: braceBlockStack.length,
+                                        stage: 1,
+                                    });
+                                } else if (classHeaders.length > 0) {
+                                    classHeaders[classHeaders.length - 1].stage = 2;
                                 }
                             }
                             lastKeyword = lastWasDot ? '' : word;
@@ -1088,9 +1094,9 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === '(') {
-                            if (classHeader) {
-                                if (classHeaderStage === 1) classHeader = false;
-                                else classHeaderDepth += 1;
+                            if (classHeaders.length > 0) {
+                                const top = classHeaders[classHeaders.length - 1];
+                                if (top.stage === 1 && classHeaderMatches(top)) classHeaders.pop();
                             }
                             parenControlStack.push(controlKeywords.has(lastKeyword));
                             index += 1;
@@ -1102,7 +1108,6 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === ')') {
-                            if (classHeader && classHeaderDepth > 0) classHeaderDepth -= 1;
                             const wasControl = parenControlStack.pop() || false;
                             index += 1;
                             lastWasValue = !wasControl;
@@ -1113,7 +1118,7 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === '[') {
-                            if (classHeader) classHeaderDepth += 1;
+                            bracketDepth += 1;
                             index += 1;
                             lastWasValue = false;
                             lastKeyword = '';
@@ -1123,7 +1128,7 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === ']') {
-                            if (classHeader && classHeaderDepth > 0) classHeaderDepth -= 1;
+                            if (bracketDepth > 0) bracketDepth -= 1;
                             index += 1;
                             lastWasValue = true;
                             lastKeyword = '';
@@ -1133,8 +1138,12 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === '{') {
-                            const classBody = classHeader && classHeaderDepth === 0 && classHeaderStage >= 1;
-                            if (classBody) classHeader = false;
+                            let classBody = false;
+                            if (classHeaders.length > 0 &&
+                                classHeaderMatches(classHeaders[classHeaders.length - 1])) {
+                                classBody = true;
+                                classHeaders.pop();
+                            }
                             const isBlock = classBody || lastClosedParen || (!lastWasValue && (
                                 lastWasBlockClose ||
                                 lastKeyword === 'else' || lastKeyword === 'do' ||
@@ -1164,7 +1173,6 @@ function skipStringLike(code, start) {
                             continue;
                         }
                         if (ch === '=' && text[index + 1] === '>') {
-                            classHeader = false;
                             index += 2;
                             lastWasValue = false;
                             lastKeyword = '=>';
@@ -1201,7 +1209,10 @@ function skipStringLike(code, start) {
                             lastWasBlockClose = false;
                             continue;
                         }
-                        if (classHeader && classHeaderDepth === 0 && classHeaderStage === 1) classHeader = false;
+                        if (classHeaders.length > 0) {
+                            const top = classHeaders[classHeaders.length - 1];
+                            if (top.stage === 1 && classHeaderMatches(top)) classHeaders.pop();
+                        }
                         index += 1;
                         lastWasValue = false;
                         lastKeyword = '';

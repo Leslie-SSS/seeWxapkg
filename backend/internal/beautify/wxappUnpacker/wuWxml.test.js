@@ -1087,3 +1087,13 @@ test('round62: template fallback handles class bodies, comments before bodies, a
         assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
     }
 });
+
+test('round65: template fallback keeps outer class header across nested class and arrow extends expressions', () => {
+    const cases = [
+        '{ var s = `${(() => { async function f(){ class C extends (class {})[0] {} /"/.test(x); ({ a: 1, // comment\nm(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+        '{ var s = `${(() => { async function f(){ class C extends (() => class {})() {} /"/.test(x); ({ a: 1, // comment\nm(a = await / 2){ var t = "a/"; } }); } })()}`; }\nvar rest=1;',
+    ];
+    for (const code of cases) {
+        assert.equal(stripLeadingBraceStatement(`${code}\nexport {};`), 'var rest=1;\nexport {};', code);
+    }
+});

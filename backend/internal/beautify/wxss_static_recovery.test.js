@@ -4473,3 +4473,59 @@ test('round64: duplicate iterator properties use the effective last definition',
     fs.rmSync(directory, {recursive: true, force: true});
   }
 });
+
+test('round65: throwing iterator factories, unknown arrayLike arity, and spread evaluation stay conservative', async () => {
+  const cases = [
+    [
+      'var x = {}; x[Symbol.iterator] = function(){ throw 1; return { next: function(){ return {done:true}; } }; }; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function(){ var y = undefined.foo; return { next: function(){ return {done:true}; } }; }; try { for (const v of x) { setCssToHead([".",[1],"body{}"]); } } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var g = true ? function(a, b){} : function(c, d){}; g[Symbol.iterator] = Array.prototype[Symbol.iterator]; for (const x of g) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.body\{\}\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function(){ return { next: function(){ return {done:true}; }, [Symbol.iterator]: undefined.foo }; }; try { for (const v of x) {} } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+    [
+      'var x = {}; x[Symbol.iterator] = function(){ return { ...undefined.foo, next: function(){ return {done:true}; } }; }; try { for (const v of x) {} } catch(e) { setCssToHead([".",[1],"caught{}"]); } setCssToHead([".",[1],"after{}"]);',
+      /^\.caught\{\}\.after\{\}$/,
+    ],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round65-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const spread = combineParseableScripts(['var base={a:1,b:2}; var o={...base,b:3}; return o;']);
+  assert.deepEqual(new Function(spread)(), {a: 1, b: 3});
+});
