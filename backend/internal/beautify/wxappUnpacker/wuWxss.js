@@ -3621,6 +3621,10 @@ function scanStaticStyleCalls(code, options = {}) {
         return labels;
     };
     let markerInvalidated = false;
+    const uncertainValueNames = new Set();
+    const markBindingCertain = name => {
+        if (speculativeCallDepth === 0) uncertainValueNames.delete(name);
+    };
     let found = false;
     const tryThrowStack = [];
     const loopContextStack = [];
@@ -3631,6 +3635,14 @@ function scanStaticStyleCalls(code, options = {}) {
             }
         }
         return null;
+    };
+    const isImmutableScopeBinding = (scope, name) => {
+        for (let current = scope; current; current = current.parent) {
+            if (current.immutableBindings && current.immutableBindings.has(name)) return true;
+            if (Object.prototype.hasOwnProperty.call(current.vars, name) ||
+                current.functions.has(name)) return false;
+        }
+        return false;
     };
     const isIteratorAugmented = (scope, name) => {
         const owner = bindingScopeFor(scope, name);
@@ -4665,6 +4677,23 @@ function scanStaticStyleCalls(code, options = {}) {
             return constantLocalInfo(expression.right, context);
         }
         if (expression.type === 'CallExpression') {
+            if (expression.callee && expression.callee.type === 'Identifier' &&
+                expression.callee.name === 'BigInt' &&
+                !(context && ((context.localValues && context.localValues.has('BigInt')) ||
+                    (context.parameterNames && context.parameterNames.has('BigInt')) ||
+                    (context.hoistedNames && context.hoistedNames.has('BigInt')))) &&
+                (expression.arguments || []).length === 1 &&
+                expression.arguments[0] && expression.arguments[0].type !== 'SpreadElement') {
+                const argumentInfo = constantLocalInfo(expression.arguments[0], context);
+                if (argumentInfo && argumentInfo.valueKnown) {
+                    try {
+                        const value = BigInt(argumentInfo.value);
+                        return makeConstantInfo(true, value, Boolean(value), false);
+                    } catch (error) {
+                        return null;
+                    }
+                }
+            }
             const result = evaluateIifeCall(expression, context);
             if (result) return result.throws ? null : result.info;
             const argumentInfos = (expression.arguments || []).map(argument =>
@@ -6532,7 +6561,37 @@ function scanStaticStyleCalls(code, options = {}) {
             if (mutation.arrayLength !== null) mutation.container.length = mutation.arrayLength;
         }
     };
+    const collectSpeculativeAssignedNames = (node, names) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+            for (const item of node) collectSpeculativeAssignedNames(item, names);
+            return;
+        }
+        if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
+            node.type === 'ArrowFunctionExpression') return;
+        if (node.type === 'AssignmentExpression' && node.left) {
+            if (node.left.type === 'Identifier') {
+                names.add(node.left.name);
+            } else if (node.left.type === 'ObjectPattern' || node.left.type === 'ArrayPattern') {
+                for (const name of collectPatternNames(node.left)) names.add(name);
+            }
+        } else if (node.type === 'UpdateExpression' && node.argument &&
+            node.argument.type === 'Identifier') {
+            names.add(node.argument.name);
+        } else if (node.type === 'VariableDeclaration') {
+            for (const declaration of node.declarations || []) {
+                if (!declaration || !declaration.id) continue;
+                for (const name of collectPatternNames(declaration.id)) names.add(name);
+            }
+        }
+        for (const key of Object.keys(node)) {
+            if (key === 'loc' || key === 'range' || key === 'start' ||
+                key === 'end' || key === 'type') continue;
+            collectSpeculativeAssignedNames(node[key], names);
+        }
+    };
     const scanSpeculative = (node, scope, varScope, cssFile) => {
+        collectSpeculativeAssignedNames(node, uncertainValueNames);
         speculativeCallDepth += 1;
         try {
             return scan(node, scope, varScope, cssFile);
@@ -6627,7 +6686,10 @@ function scanStaticStyleCalls(code, options = {}) {
                     left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0).map(([name, info]) => {
                     const argPart = ((info && info.args) || []).map(entry =>
                         entry && entry.known ? stableSerialize(entry.value) : '?').join(',');
-                    return `${name}:${scanFunctionId(info && info.fn)}:${info && info.strict ? 's' : 'l'}[${argPart}]`;
+                    const statePart = info && info.started
+                        ? (info.done ? 'D' : 'S') + String(info.bodyIndex || 0)
+                        : 'N';
+                    return `${name}:${scanFunctionId(info && info.fn)}:${info && info.strict ? 's' : 'l'}[${argPart}]${statePart}`;
                 });
                 augmentedPart.push(`#gen${scopeDepth}:${names.join('|')}`);
             }
@@ -6885,6 +6947,7 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const scanFunction = (record, argEntries, cssFile) => {
         if (!record || !record.fn || !record.fn.body) return;
+        if (record.fn.generator) return false;
         const fn = record.fn;
         const argKey = argEntries
             ? (argEntries.unknownAll ? 'unknown' : '[' + argEntries.map(entry =>
@@ -6951,6 +7014,843 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return bodyResult === 'throw' ? 'throw' : false;
     };
+    const copyGeneratorVars = vars => {
+        const copy = Object.create(null);
+        for (const key of Object.keys(vars || {})) copy[key] = vars[key];
+        return copy;
+    };
+    const resolveDirectGeneratorCall = (callNode, scope) => {
+        if (!callNode || callNode.type !== 'CallExpression' || !callNode.callee) return null;
+        const callee = callNode.callee;
+        const args = Array.isArray(callNode.arguments) ? callNode.arguments : [];
+        if (callee.type === 'FunctionExpression' && callee.generator) {
+            return {fn: callee, recordScope: scope, callee, args};
+        }
+        if (callee.type === 'Identifier') {
+            const record = lookupFunction(scope, callee.name);
+            if (record && record.fn && record.fn.generator &&
+                bindingScopeFor(scope, callee.name) === record.scope) {
+                return {fn: record.fn, recordScope: record.scope, callee, args};
+            }
+        }
+        return null;
+    };
+    const buildPendingGeneratorCall = (direct, scope, varScope, cssFile) => {
+        const fn = direct.fn;
+        const calleeResult = scan(direct.callee, scope, varScope, cssFile);
+        if (calleeResult) return {result: calleeResult};
+        const generatorCallArgs = [];
+        let unknownSpread = false;
+        for (const argument of direct.args || []) {
+            if (!argument) {
+                generatorCallArgs.push({known: false});
+                continue;
+            }
+            const expression = argument.type === 'SpreadElement'
+                ? argument.argument : argument;
+            if (expression) {
+                const expressionResult = scan(expression, scope, varScope, cssFile);
+                if (expressionResult) return {result: expressionResult};
+            }
+            if (argument.type === 'SpreadElement') {
+                let handled = false;
+                if (!unknownSpread && expression) {
+                    try {
+                        const evaluated = tryEvaluate(expression, scope);
+                        if (evaluated && evaluated.known &&
+                            (Array.isArray(evaluated.value) ||
+                                typeof evaluated.value === 'string')) {
+                            const items = Array.isArray(evaluated.value)
+                                ? evaluated.value : Array.from(evaluated.value);
+                            for (const item of items) {
+                                generatorCallArgs.push({known: true, value: item});
+                            }
+                            handled = true;
+                        }
+                    } catch (error) {
+                        handled = false;
+                    }
+                }
+                if (!handled) {
+                    unknownSpread = true;
+                    generatorCallArgs.push({known: false});
+                }
+                continue;
+            }
+            if (unknownSpread) {
+                generatorCallArgs.push({known: false});
+                continue;
+            }
+            try {
+                const evaluated = tryEvaluate(argument, scope);
+                if (evaluated && evaluated.known) {
+                    generatorCallArgs.push({known: true, value: evaluated.value});
+                } else {
+                    generatorCallArgs.push({known: false});
+                }
+            } catch (error) {
+                generatorCallArgs.push({known: false});
+            }
+        }
+        const generatorStrict = Boolean((direct.recordScope && direct.recordScope.strict) ||
+            functionBodyHasUseStrict(fn));
+        const generatorUndefinedShadowed = Boolean(bindingScopeFor(scope, 'undefined'));
+        const bindingContext = {
+            localValues: new Map(),
+            localBindingNames: new Set(),
+            immutableNames: new Set(),
+            strict: generatorStrict,
+            undefinedShadowed: generatorUndefinedShadowed,
+        };
+        if (applyGeneratorParameters(fn, bindingContext, generatorCallArgs)) {
+            return {result: 'throw'};
+        }
+        return {
+            pending: {
+                fn,
+                args: generatorCallArgs,
+                bindings: bindingContext.localValues,
+                strict: generatorStrict,
+                undefinedShadowed: generatorUndefinedShadowed,
+                recordScope: direct.recordScope || scope,
+                bodyIndex: 0,
+                bodyVars: null,
+                done: false,
+                started: false,
+            },
+        };
+    };
+    const updatePendingGeneratorInfo = (owner, name, pending) => {
+        if (!owner || !owner.generatorCallInfo) return;
+        if (!owner.generatorCallInfo.has(name)) return;
+        owner.generatorCallInfo.set(name, pending);
+    };
+    const advanceGeneratorInvocation = (pending, fallbackScope, varScope, cssFile) => {
+        if (!pending || !pending.fn || !pending.fn.body ||
+            pending.fn.body.type !== 'BlockStatement') {
+            return {pending: {...pending, done: true}, result: false, suspended: false};
+        }
+        if (pending.done) return {pending, result: false, suspended: false};
+        const fn = pending.fn;
+        const statements = fn.body.body || [];
+        const fnScope = createScope(pending.recordScope || fallbackScope);
+        fnScope.strict = Boolean(pending.strict);
+        hoistVariables(fn.body, fnScope);
+        prepareStatements(statements, fnScope);
+        if (Array.isArray(pending.args)) bindParameters(fn, pending.args, fnScope);
+        if (pending.bindings && typeof pending.bindings.forEach === 'function') {
+            for (const [name, info] of pending.bindings) {
+                fnScope.vars[name] = info && info.valueKnown ? info.value : UNKNOWN;
+                fnScope.functions.delete(name);
+            }
+        }
+        if (pending.bodyVars) {
+            for (const key of Object.keys(pending.bodyVars)) {
+                fnScope.vars[key] = pending.bodyVars[key];
+            }
+        }
+        if (fn.type === 'FunctionExpression' && fn.id && fn.id.type === 'Identifier') {
+            const ownName = fn.id.name;
+            const hoisted = collectHoistedNames(fn);
+            let declared = hoisted.varNames.has(ownName) || hoisted.functionNames.has(ownName);
+            for (const param of fn.params || []) {
+                if (param && collectPatternNames(param).includes(ownName)) {
+                    declared = true;
+                    break;
+                }
+            }
+            if (!declared) {
+                for (const statement of statements) {
+                    if (!statement) continue;
+                    if (statement.type === 'VariableDeclaration' && statement.kind !== 'var') {
+                        for (const declaration of statement.declarations || []) {
+                            if (declaration && declaration.id &&
+                                collectPatternNames(declaration.id).includes(ownName)) {
+                                declared = true;
+                                break;
+                            }
+                        }
+                    } else if (statement.type === 'ClassDeclaration' && statement.id &&
+                        statement.id.name === ownName) {
+                        declared = true;
+                    } else if (statement.type === 'FunctionDeclaration' && statement.id &&
+                        statement.id.name === ownName) {
+                        declared = true;
+                    }
+                    if (declared) break;
+                }
+            }
+            if (!declared) {
+                fnScope.vars[ownName] = functionValueWithName(ownName);
+                fnScope.immutableBindings = new Set([ownName]);
+            }
+        }
+        const stack = Array.isArray(pending.frames)
+            ? pending.frames.map(frame => ({...frame}))
+            : [{kind: 'statements', statements, index: 0, root: true}];
+        const store = (result, suspended) => {
+            const done = stack.length === 0;
+            return {
+                pending: {
+                    ...pending,
+                    frames: stack.map(frame => ({...frame})),
+                    bodyIndex: Number.isInteger(pending.bodyIndex) ? pending.bodyIndex + 1 : 1,
+                    bodyVars: copyGeneratorVars(fnScope.vars),
+                    done,
+                    started: true,
+                },
+                result,
+                suspended,
+            };
+        };
+        const throwOutcome = () => ({result: 'throw', suspended: false});
+        const suspendedOutcome = () => ({result: false, suspended: true});
+        const invalidateBinding = name => {
+            const target = assignmentTargetScope(fnScope, name);
+            target.vars[name] = UNKNOWN;
+            target.functions.delete(name);
+        };
+        const assignBindingInfo = (id, init) => {
+            if (!id) return;
+            const names = id.type === 'Identifier' ? [id.name] : collectPatternNames(id);
+            if (id.type === 'Identifier' && init) {
+                const evaluated = tryEvaluate(init, fnScope);
+                const target = assignmentTargetScope(fnScope, id.name);
+                target.vars[id.name] = evaluated.known ? evaluated.value : UNKNOWN;
+                target.functions.delete(id.name);
+                return;
+            }
+            for (const name of names) invalidateBinding(name);
+        };
+        const pushStatementList = list => {
+            if (Array.isArray(list) && list.length > 0) {
+                stack.push({kind: 'statements', statements: list, index: 0});
+            }
+        };
+        const scanPlain = (node, targetStack) => {
+            if (!node) return {result: false, suspended: false};
+            const scanned = scan(node, fnScope, fnScope, cssFile);
+            if (scanned === 'throw') return throwOutcome();
+            return {result: false, suspended: false, scanned};
+        };
+        const processExpression = (expression, targetStack) => {
+            if (!expression) return {result: false, suspended: false};
+            if (!expressionContainsYield(expression)) {
+                const scanned = scan(expression, fnScope, fnScope, cssFile);
+                if (scanned === 'throw') return throwOutcome();
+                return {result: false, suspended: false};
+            }
+            switch (expression.type) {
+                case 'YieldExpression': {
+                    if (expression.argument) {
+                        if (expressionContainsYield(expression.argument)) {
+                            const inner = processExpression(expression.argument, targetStack);
+                            if (inner.result === 'throw' || inner.suspended) return inner;
+                        } else {
+                            const scanned = scan(expression.argument, fnScope, fnScope, cssFile);
+                            if (scanned === 'throw') return throwOutcome();
+                        }
+                    }
+                    return suspendedOutcome();
+                }
+                case 'SpreadElement':
+                    return expression.argument
+                        ? processExpression(expression.argument, targetStack)
+                        : {result: false, suspended: false};
+                case 'SequenceExpression': {
+                    const list = expression.expressions || [];
+                    for (let index = 0; index < list.length; index += 1) {
+                        const outcome = processExpression(list[index], targetStack);
+                        if (outcome.result === 'throw' || outcome.suspended) {
+                            if (outcome.suspended && index + 1 < list.length) {
+                                targetStack.push({
+                                    kind: 'expressions',
+                                    expressions: list.slice(index + 1),
+                                    index: 0,
+                                });
+                            }
+                            return outcome;
+                        }
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'AssignmentExpression': {
+                    const left = expression.left;
+                    if (left && left.type === 'MemberExpression') {
+                        const leftOutcome = processExpression(left, targetStack);
+                        if (leftOutcome.result === 'throw' || leftOutcome.suspended) {
+                            return leftOutcome;
+                        }
+                    } else if (left && expressionContainsYield(left)) {
+                        const leftOutcome = processExpression(left, targetStack);
+                        if (leftOutcome.result === 'throw' || leftOutcome.suspended) {
+                            return leftOutcome;
+                        }
+                    }
+                    if (expression.right) {
+                        const rightOutcome = processExpression(expression.right, targetStack);
+                        if (rightOutcome.result === 'throw' || rightOutcome.suspended) {
+                            if (rightOutcome.suspended && left) {
+                                const names = left.type === 'Identifier' ? [left.name] :
+                                    (['ObjectPattern', 'ArrayPattern'].includes(left.type)
+                                        ? collectPatternNames(left) : []);
+                                if (names.length > 0) {
+                                    targetStack.push({kind: 'invalidate', names});
+                                }
+                            }
+                            return rightOutcome;
+                        }
+                    }
+                    if (left && left.type === 'Identifier') {
+                        invalidateBinding(left.name);
+                    } else if (left && ['ObjectPattern', 'ArrayPattern'].includes(left.type)) {
+                        for (const name of collectPatternNames(left)) invalidateBinding(name);
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'ConditionalExpression': {
+                    if (expression.test && expressionContainsYield(expression.test)) {
+                        return processExpression(expression.test, targetStack);
+                    }
+                    if (expression.test) {
+                        const scanned = scan(expression.test, fnScope, fnScope, cssFile);
+                        if (scanned === 'throw') return throwOutcome();
+                        const evaluated = tryEvaluate(expression.test, fnScope);
+                        if (evaluated.known) {
+                            const branch = evaluated.value
+                                ? expression.consequent : expression.alternate;
+                            return processExpression(branch, targetStack);
+                        }
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'LogicalExpression': {
+                    if (expression.left && expressionContainsYield(expression.left)) {
+                        return processExpression(expression.left, targetStack);
+                    }
+                    if (expression.left) {
+                        const scanned = scan(expression.left, fnScope, fnScope, cssFile);
+                        if (scanned === 'throw') return throwOutcome();
+                        const evaluated = tryEvaluate(expression.left, fnScope);
+                        if (evaluated.known) {
+                            const shortCircuit = expression.operator === '&&' ? !evaluated.value :
+                                (expression.operator === '||' ? Boolean(evaluated.value) :
+                                    (evaluated.value !== null && evaluated.value !== undefined));
+                            if (shortCircuit) return {result: false, suspended: false};
+                        }
+                    }
+                    return expression.right
+                        ? processExpression(expression.right, targetStack)
+                        : {result: false, suspended: false};
+                }
+                case 'BinaryExpression': {
+                    const leftOutcome = processExpression(expression.left
+                        ? expression.left : null, targetStack);
+                    if (leftOutcome.result === 'throw' || leftOutcome.suspended) return leftOutcome;
+                    return expression.right
+                        ? processExpression(expression.right, targetStack)
+                        : {result: false, suspended: false};
+                }
+                case 'UnaryExpression':
+                case 'UpdateExpression':
+                case 'AwaitExpression':
+                    return expression.argument
+                        ? processExpression(expression.argument, targetStack)
+                        : {result: false, suspended: false};
+                case 'MemberExpression': {
+                    const objectOutcome = expression.object
+                        ? processExpression(expression.object, targetStack)
+                        : {result: false, suspended: false};
+                    if (objectOutcome.result === 'throw' || objectOutcome.suspended) {
+                        return objectOutcome;
+                    }
+                    if (expression.computed && expression.property) {
+                        return processExpression(expression.property, targetStack);
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'CallExpression':
+                case 'NewExpression': {
+                    const callee = expression.callee;
+                    if (callee && expressionContainsYield(callee)) {
+                        const calleeOutcome = processExpression(callee, targetStack);
+                        if (calleeOutcome.result === 'throw' || calleeOutcome.suspended) {
+                            return calleeOutcome;
+                        }
+                    } else if (callee && callee.type !== 'Identifier') {
+                        const calleeOutcome = scanPlain(callee, targetStack);
+                        if (calleeOutcome.result === 'throw') return calleeOutcome;
+                    }
+                    const args = expression.arguments || [];
+                    for (let index = 0; index < args.length; index += 1) {
+                        const argument = args[index];
+                        if (!argument) continue;
+                        if (!expressionContainsYield(argument)) {
+                            const scanned = scan(argument, fnScope, fnScope, cssFile);
+                            if (scanned === 'throw') return throwOutcome();
+                            continue;
+                        }
+                        const argOutcome = processExpression(argument, targetStack);
+                        if (argOutcome.result === 'throw' || argOutcome.suspended) {
+                            if (argOutcome.suspended && index + 1 < args.length) {
+                                targetStack.push({
+                                    kind: 'expressions',
+                                    expressions: args.slice(index + 1).map(item =>
+                                        item && item.type === 'SpreadElement' ? item.argument : item),
+                                    index: 0,
+                                });
+                            }
+                            return argOutcome;
+                        }
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'ArrayExpression': {
+                    const elements = expression.elements || [];
+                    for (let index = 0; index < elements.length; index += 1) {
+                        const element = elements[index];
+                        if (!element) continue;
+                        if (!expressionContainsYield(element)) {
+                            const scanned = scan(element, fnScope, fnScope, cssFile);
+                            if (scanned === 'throw') return throwOutcome();
+                            continue;
+                        }
+                        const elementOutcome = processExpression(element, targetStack);
+                        if (elementOutcome.result === 'throw' || elementOutcome.suspended) {
+                            if (elementOutcome.suspended && index + 1 < elements.length) {
+                                targetStack.push({
+                                    kind: 'expressions',
+                                    expressions: elements.slice(index + 1).filter(Boolean),
+                                    index: 0,
+                                });
+                            }
+                            return elementOutcome;
+                        }
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'ObjectExpression': {
+                    for (const property of expression.properties || []) {
+                        if (!property) continue;
+                        if (property.type === 'SpreadElement') {
+                            const argOutcome = property.argument
+                                ? processExpression(property.argument, targetStack)
+                                : {result: false, suspended: false};
+                            if (argOutcome.result === 'throw' || argOutcome.suspended) {
+                                return argOutcome;
+                            }
+                            continue;
+                        }
+                        if (property.computed && property.key) {
+                            const keyOutcome = processExpression(property.key, targetStack);
+                            if (keyOutcome.result === 'throw' || keyOutcome.suspended) {
+                                return keyOutcome;
+                            }
+                        }
+                        if (property.value) {
+                            const valueOutcome = processExpression(property.value, targetStack);
+                            if (valueOutcome.result === 'throw' || valueOutcome.suspended) {
+                                return valueOutcome;
+                            }
+                        }
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'TemplateLiteral': {
+                    const expressions = expression.expressions || [];
+                    for (let index = 0; index < expressions.length; index += 1) {
+                        const itemOutcome = processExpression(expressions[index], targetStack);
+                        if (itemOutcome.result === 'throw' || itemOutcome.suspended) {
+                            if (itemOutcome.suspended && index + 1 < expressions.length) {
+                                targetStack.push({
+                                    kind: 'expressions',
+                                    expressions: expressions.slice(index + 1),
+                                    index: 0,
+                                });
+                            }
+                            return itemOutcome;
+                        }
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'TaggedTemplateExpression': {
+                    if (expression.tag) {
+                        const tagOutcome = processExpression(expression.tag, targetStack);
+                        if (tagOutcome.result === 'throw' || tagOutcome.suspended) return tagOutcome;
+                    }
+                    if (expression.quasi) {
+                        return processExpression(expression.quasi, targetStack);
+                    }
+                    return {result: false, suspended: false};
+                }
+                default:
+                    return {result: false, suspended: false};
+            }
+        };
+        const processStatement = (statement, targetStack) => {
+            if (!statement) return {result: false, suspended: false};
+            if (!expressionContainsYield(statement)) {
+                const scanned = scan(statement, fnScope, fnScope, cssFile);
+                if (scanned === 'throw') return throwOutcome();
+                if (scanned === true || isTerminalResult(scanned)) {
+                    return {result: false, suspended: false, terminal: true};
+                }
+                if (isJumpResult(scanned)) {
+                    return {result: false, suspended: false, jump: scanned};
+                }
+                return {result: false, suspended: false};
+            }
+            switch (statement.type) {
+                case 'ExpressionStatement':
+                    return processExpression(statement.expression, targetStack);
+                case 'BlockStatement':
+                    pushStatementList(statement.body || []);
+                    return {result: false, suspended: false};
+                case 'VariableDeclaration': {
+                    for (const declaration of statement.declarations || []) {
+                        if (!declaration) continue;
+                        if (declaration.init && expressionContainsYield(declaration.init)) {
+                            const outcome = processExpression(declaration.init, targetStack);
+                            if (outcome.result === 'throw' || outcome.suspended) {
+                                if (outcome.suspended) {
+                                    const names = declaration.id
+                                        ? collectPatternNames(declaration.id) : [];
+                                    if (names.length > 0) {
+                                        targetStack.push({kind: 'invalidate', names});
+                                    }
+                                }
+                                return outcome;
+                            }
+                            assignBindingInfo(declaration.id, declaration.init);
+                        } else if (declaration.init) {
+                            const scanned = scan(declaration.init, fnScope, fnScope, cssFile);
+                            if (scanned === 'throw') return throwOutcome();
+                            assignBindingInfo(declaration.id, declaration.init);
+                        }
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'IfStatement': {
+                    if (expressionContainsYield(statement.test)) {
+                        const testOutcome = processExpression(statement.test, targetStack);
+                        if (testOutcome.result === 'throw' || testOutcome.suspended) {
+                            return testOutcome;
+                        }
+                        return {result: false, suspended: false};
+                    }
+                    const scanned = scan(statement.test, fnScope, fnScope, cssFile);
+                    if (scanned === 'throw') return throwOutcome();
+                    const condition = evaluateKnownCondition(statement.test, scopeEnv(fnScope));
+                    if (!condition.known) return {result: false, suspended: false};
+                    const branch = condition.value ? statement.consequent : statement.alternate;
+                    if (!branch) return {result: false, suspended: false};
+                    if (branch.type === 'BlockStatement') {
+                        pushStatementList(branch.body || []);
+                    } else {
+                        targetStack.push({kind: 'statements', statements: [branch], index: 0});
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'ReturnStatement':
+                case 'ThrowStatement': {
+                    if (statement.argument) {
+                        if (expressionContainsYield(statement.argument)) {
+                            const outcome = processExpression(statement.argument, targetStack);
+                            if (outcome.result === 'throw') return outcome;
+                            targetStack.length = 0;
+                            if (outcome.suspended) return suspendedOutcome();
+                            return statement.type === 'ThrowStatement'
+                                ? throwOutcome()
+                                : {result: false, suspended: false, terminal: true};
+                        }
+                        const scanned = scan(statement.argument, fnScope, fnScope, cssFile);
+                        if (scanned === 'throw') return throwOutcome();
+                    }
+                    targetStack.length = 0;
+                    return statement.type === 'ThrowStatement'
+                        ? throwOutcome()
+                        : {result: false, suspended: false, terminal: true};
+                }
+                case 'ForStatement': {
+                    if (statement.init) {
+                        if (statement.init.type === 'VariableDeclaration' ||
+                            !expressionContainsYield(statement.init)) {
+                            const initOutcome = statement.init.type === 'VariableDeclaration' &&
+                                expressionContainsYield(statement.init)
+                                ? processStatement(statement.init, targetStack)
+                                : scanPlain(statement.init, targetStack);
+                            if (initOutcome.result === 'throw' || initOutcome.suspended) {
+                                if (initOutcome.result === 'throw') return initOutcome;
+                                return initOutcome;
+                            }
+                        } else {
+                            const initOutcome = processExpression(statement.init, targetStack);
+                            if (initOutcome.result === 'throw' || initOutcome.suspended) {
+                                return initOutcome;
+                            }
+                        }
+                    }
+                    targetStack.push({
+                        kind: 'loop', loopType: 'for', node: statement,
+                        phase: 'test', iterations: 0,
+                    });
+                    return {result: false, suspended: false};
+                }
+                case 'WhileStatement': {
+                    targetStack.push({
+                        kind: 'loop', loopType: 'while', node: statement,
+                        phase: 'test', iterations: 0,
+                    });
+                    return {result: false, suspended: false};
+                }
+                case 'DoWhileStatement': {
+                    targetStack.push({
+                        kind: 'loop', loopType: 'do', node: statement,
+                        phase: 'body', iterations: 0,
+                    });
+                    return {result: false, suspended: false};
+                }
+                case 'BreakStatement':
+                    return {
+                        result: false, suspended: false,
+                        jump: statement.label ? 'break:' + statement.label.name : 'break',
+                    };
+                case 'ContinueStatement':
+                    return {
+                        result: false, suspended: false,
+                        jump: statement.label ? 'continue:' + statement.label.name : 'continue',
+                    };
+                case 'LabeledStatement': {
+                    if (statement.body) {
+                        targetStack.push({
+                            kind: 'statements', statements: [statement.body], index: 0,
+                        });
+                    }
+                    return {result: false, suspended: false};
+                }
+                case 'TryStatement': {
+                    if (statement.finalizer) {
+                        targetStack.push({
+                            kind: 'statements',
+                            statements: statement.finalizer.body || [],
+                            index: 0,
+                        });
+                    }
+                    if (statement.block) {
+                        targetStack.push({
+                            kind: 'statements',
+                            statements: statement.block.body || [],
+                            index: 0,
+                        });
+                    }
+                    return {result: false, suspended: false};
+                }
+                default:
+                    return {result: false, suspended: false};
+            }
+        };
+        const pushLoopBody = frame => {
+            const loopNode = frame.node;
+            frame.iterations = (frame.iterations || 0) + 1;
+            if (frame.iterations > MAX_STATIC_LOOP_ITERATIONS) {
+                return false;
+            }
+            if (!loopNode || !loopNode.body) return true;
+            if (loopNode.body.type === 'BlockStatement') {
+                pushStatementList(loopNode.body.body || []);
+            } else {
+                stack.push({kind: 'statements', statements: [loopNode.body], index: 0});
+            }
+            return true;
+        };
+        while (stack.length > 0) {
+            const frame = stack[stack.length - 1];
+            if (frame.kind === 'invalidate') {
+                stack.pop();
+                for (const name of frame.names || []) invalidateBinding(name);
+                continue;
+            }
+            if (frame.kind === 'expressions') {
+                if (!Array.isArray(frame.expressions) ||
+                    frame.index >= frame.expressions.length) {
+                    stack.pop();
+                    continue;
+                }
+                const expression = frame.expressions[frame.index];
+                frame.index += 1;
+                const outcome = processExpression(expression, stack);
+                if (outcome.result === 'throw') return store('throw', false);
+                if (outcome.suspended) return store(false, true);
+                continue;
+            }
+            if (frame.kind === 'statements') {
+                if (!Array.isArray(frame.statements) ||
+                    frame.index >= frame.statements.length) {
+                    stack.pop();
+                    continue;
+                }
+                const statement = frame.statements[frame.index];
+                frame.index += 1;
+                const outcome = processStatement(statement, stack);
+                if (outcome.result === 'throw') return store('throw', false);
+                if (outcome.suspended) return store(false, true);
+                if (outcome.terminal) {
+                    stack.length = 0;
+                    continue;
+                }
+                if (outcome.jump) {
+                    const jump = String(outcome.jump);
+                    if (jump.startsWith('break')) {
+                        while (stack.length > 0 && stack[stack.length - 1].kind !== 'loop') {
+                            stack.pop();
+                        }
+                        if (stack.length > 0 && stack[stack.length - 1].kind === 'loop') {
+                            stack.pop();
+                        }
+                    } else if (jump.startsWith('continue')) {
+                        while (stack.length > 0 && stack[stack.length - 1].kind !== 'loop') {
+                            stack.pop();
+                        }
+                        if (stack.length > 0 && stack[stack.length - 1].kind === 'loop') {
+                            const loopFrame = stack[stack.length - 1];
+                            if (loopFrame.loopType === 'for') loopFrame.phase = 'afterBody';
+                            else if (loopFrame.loopType === 'do') loopFrame.phase = 'afterBody';
+                            else loopFrame.phase = 'test';
+                        }
+                    }
+                }
+                continue;
+            }
+            if (frame.kind === 'loop') {
+                const loopNode = frame.node;
+                if (!loopNode) {
+                    stack.pop();
+                    continue;
+                }
+                if (frame.loopType === 'for') {
+                    if (frame.phase === 'afterBody') {
+                        if (loopNode.update) {
+                            if (expressionContainsYield(loopNode.update)) {
+                                const updateOutcome = processExpression(loopNode.update, stack);
+                                if (updateOutcome.result === 'throw') return store('throw', false);
+                                if (updateOutcome.suspended) return store(false, true);
+                            } else {
+                                const updateResult = scan(loopNode.update, fnScope, fnScope, cssFile);
+                                if (updateResult === 'throw') return store('throw', false);
+                            }
+                        }
+                        frame.phase = 'test';
+                        continue;
+                    }
+                    const testNode = loopNode.test;
+                    if (testNode) {
+                        if (expressionContainsYield(testNode)) {
+                            stack.pop();
+                            continue;
+                        }
+                        const testResult = scan(testNode, fnScope, fnScope, cssFile);
+                        if (testResult === 'throw') return store('throw', false);
+                        const condition = evaluateKnownCondition(testNode, scopeEnv(fnScope));
+                        if (!condition.known || !condition.value) {
+                            stack.pop();
+                            continue;
+                        }
+                    }
+                    frame.phase = 'afterBody';
+                    if (!pushLoopBody(frame)) {
+                        stack.pop();
+                    }
+                    continue;
+                }
+                if (frame.loopType === 'while') {
+                    if (frame.phase === 'afterBody') {
+                        frame.phase = 'test';
+                        continue;
+                    }
+                    const testNode = loopNode.test;
+                    if (testNode) {
+                        if (expressionContainsYield(testNode)) {
+                            stack.pop();
+                            continue;
+                        }
+                        const testResult = scan(testNode, fnScope, fnScope, cssFile);
+                        if (testResult === 'throw') return store('throw', false);
+                        const condition = evaluateKnownCondition(testNode, scopeEnv(fnScope));
+                        if (!condition.known || !condition.value) {
+                            stack.pop();
+                            continue;
+                        }
+                    }
+                    frame.phase = 'afterBody';
+                    if (!pushLoopBody(frame)) {
+                        stack.pop();
+                    }
+                    continue;
+                }
+                if (frame.loopType === 'do') {
+                    if (frame.phase === 'body') {
+                        frame.phase = 'afterBody';
+                        if (!pushLoopBody(frame)) {
+                            stack.pop();
+                        }
+                        continue;
+                    }
+                    const testNode = loopNode.test;
+                    if (testNode) {
+                        if (expressionContainsYield(testNode)) {
+                            stack.pop();
+                            continue;
+                        }
+                        const testResult = scan(testNode, fnScope, fnScope, cssFile);
+                        if (testResult === 'throw') return store('throw', false);
+                        const condition = evaluateKnownCondition(testNode, scopeEnv(fnScope));
+                        if (!condition.known || !condition.value) {
+                            stack.pop();
+                            continue;
+                        }
+                    }
+                    frame.phase = 'afterBody';
+                    if (!pushLoopBody(frame)) {
+                        stack.pop();
+                    }
+                    continue;
+                }
+                stack.pop();
+                continue;
+            }
+            stack.pop();
+        }
+        return store(false, false);
+    };
+    const drainGeneratorInvocation = (owner, name, pending, fallbackScope, varScope, cssFile) => {
+        let current = pending;
+        let result = false;
+        let guard = 0;
+        while (current && !current.done && guard < MAX_STATIC_LOOP_ITERATIONS) {
+            guard += 1;
+            const advance = advanceGeneratorInvocation(current, fallbackScope, varScope, cssFile);
+            current = advance.pending;
+            result = advance.result;
+            updatePendingGeneratorInfo(owner, name, current);
+            if (result === 'throw') break;
+            if (!advance.suspended) break;
+        }
+        return {pending: current, result};
+    };
+    const closePendingGenerator = (owner, name, pending) => {
+        if (!pending) return pending;
+        const statements = pending.fn && pending.fn.body && Array.isArray(pending.fn.body.body)
+            ? pending.fn.body.body.length : 0;
+        const closed = {
+            ...pending,
+            frames: [],
+            bodyIndex: Number.isInteger(pending.bodyIndex) ? pending.bodyIndex + 1 : 1,
+            done: true,
+            started: true,
+        };
+        updatePendingGeneratorInfo(owner, name, closed);
+        return closed;
+    };
     const scanCall = (node, scope, varScope, cssFile) => {
         const callee = node.callee;
         const args = Array.isArray(node.arguments) ? node.arguments : [];
@@ -6988,8 +7888,26 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             return false;
         }
+        if (callee && callee.type === 'MemberExpression' && !callee.computed &&
+            callee.object && callee.object.type === 'CallExpression' &&
+            callee.property && callee.property.type === 'Identifier' &&
+            callee.property.name === 'next') {
+            const direct = resolveDirectGeneratorCall(callee.object, scope);
+            if (direct) {
+                const created = buildPendingGeneratorCall(direct, scope, varScope, cssFile);
+                if (created.result) return created.result;
+                for (const arg of args) {
+                    const argResult = scan(arg, scope, varScope, cssFile);
+                    if (argResult) return argResult;
+                }
+                const advance = advanceGeneratorInvocation(created.pending, scope,
+                    varScope, cssFile);
+                if (advance.result === 'throw') return 'throw';
+                return false;
+            }
+        }
         let record = null;
-        let memberArgEntries = null;
+        let memberKind = null;
         if (callee && (callee.type === 'FunctionExpression' || callee.type === 'ArrowFunctionExpression')) {
             record = { fn: callee, scope };
         } else if (callee && callee.type === 'Identifier') {
@@ -6999,37 +7917,99 @@ function scanStaticStyleCalls(code, options = {}) {
             callee.property && callee.property.type === 'Identifier' &&
             (callee.property.name === 'call' || callee.property.name === 'apply')
         ) {
+            memberKind = callee.property.name;
             if (callee.object && (callee.object.type === 'FunctionExpression' || callee.object.type === 'ArrowFunctionExpression')) {
                 record = { fn: callee.object, scope };
             } else if (callee.object && callee.object.type === 'Identifier') {
                 record = lookupFunction(scope, callee.object.name);
             }
-            if (callee.property.name === 'call') {
-                memberArgEntries = evaluateArguments(args.slice(1), scope);
-            } else {
-                const applied = args.length > 1
-                    ? evaluateArguments([args[1]], scope)[0]
-                    : { known: true, value: [] };
-                if (applied.known && Array.isArray(applied.value)) {
-                    memberArgEntries = applied.value.map(entry => ({known: true, value: entry}));
-                } else {
-                    memberArgEntries = [];
-                    memberArgEntries.unknownAll = true;
-                }
+        }
+        let pendingNextInfo = null;
+        if (callee && callee.type === 'MemberExpression' && !callee.computed &&
+            callee.object && callee.object.type === 'Identifier' &&
+            callee.property && callee.property.type === 'Identifier' &&
+            callee.property.name === 'next') {
+            const owner = bindingScopeFor(scope, callee.object.name);
+            if (owner && owner.generatorCallInfo && owner.generatorCallInfo.has(callee.object.name)) {
+                pendingNextInfo = {
+                    owner,
+                    name: callee.object.name,
+                    pending: owner.generatorCallInfo.get(callee.object.name),
+                };
             }
         }
-        let callResult = false;
-        if (record) {
-            const argEntries = memberArgEntries || evaluateArguments(args, scope);
-            callResult = scanFunction(record, argEntries, cssFile) || false;
-        }
+        const evaluateScannedArgument = (argument, entries) => {
+            if (!argument) return;
+            if (argument.type === 'SpreadElement') {
+                if (entries.unknownSpread) {
+                    entries.push({known: false});
+                    return;
+                }
+                const spread = tryEvaluate(argument.argument, scope);
+                if (spread.known && Array.isArray(spread.value)) {
+                    for (const item of spread.value) entries.push({known: true, value: item});
+                } else {
+                    entries.unknownSpread = true;
+                    entries.push({known: false});
+                }
+                return;
+            }
+            if (entries.unknownSpread) {
+                entries.push({known: false});
+                return;
+            }
+            entries.push(tryEvaluate(argument, scope));
+        };
         const calleeResult = scan(callee, scope, varScope, cssFile);
         if (calleeResult) return calleeResult;
-        for (const arg of args) {
+        const collectedArgs = [];
+        const memberRawEntries = [];
+        for (let index = 0; index < args.length; index += 1) {
+            const arg = args[index];
             const argResult = scan(arg, scope, varScope, cssFile);
             if (argResult) return argResult;
+            if (!record) continue;
+            if (memberKind === 'call') {
+                if (index >= 1) evaluateScannedArgument(arg, memberRawEntries);
+            } else if (memberKind === 'apply') {
+                if (index === 1) {
+                    if (arg && arg.type === 'SpreadElement') {
+                        memberRawEntries.push({known: false});
+                    } else {
+                        memberRawEntries.push(tryEvaluate(arg, scope));
+                    }
+                }
+            } else {
+                evaluateScannedArgument(arg, collectedArgs);
+            }
         }
-        return callResult;
+        if (pendingNextInfo) {
+            const pending = pendingNextInfo.pending;
+            if (pending && !pending.done) {
+                const advance = advanceGeneratorInvocation(pending, scope, varScope, cssFile);
+                updatePendingGeneratorInfo(pendingNextInfo.owner, pendingNextInfo.name,
+                    advance.pending);
+                if (advance.result === 'throw') return 'throw';
+            }
+            return false;
+        }
+        if (!record) return false;
+        if (record.fn && record.fn.generator) return false;
+        let argEntries;
+        if (memberKind === 'call') {
+            argEntries = memberRawEntries;
+        } else if (memberKind === 'apply') {
+            const applied = args.length > 1 ? memberRawEntries[0] : {known: true, value: []};
+            if (applied && applied.known && Array.isArray(applied.value)) {
+                argEntries = applied.value.map(entry => ({known: true, value: entry}));
+            } else {
+                argEntries = [];
+                argEntries.unknownAll = true;
+            }
+        } else {
+            argEntries = collectedArgs;
+        }
+        return scanFunction(record, argEntries, cssFile) || false;
     };
     const scanDeclaration = (declaration, scope, targetScope, varScope, cssFile) => {
         const id = declaration.id;
@@ -7047,6 +8027,7 @@ function scanStaticStyleCalls(code, options = {}) {
             if (init.type === 'FunctionExpression' || init.type === 'ArrowFunctionExpression') {
                 targetScope.functions.set(id.name, { fn: init, scope });
                 delete targetScope.vars[id.name];
+                markBindingCertain(id.name);
                 return false;
             }
             let generatorCall = null;
@@ -7138,6 +8119,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     targetScope.vars[id.name] = UNKNOWN;
                     targetScope.functions.delete(id.name);
+                    markBindingCertain(id.name);
                     const owner = bindingScopeFor(scope, id.name) || targetScope;
                     if (!owner.generatorCallInfo) owner.generatorCallInfo = new Map();
                     owner.generatorCallInfo.set(id.name, {
@@ -7146,17 +8128,20 @@ function scanStaticStyleCalls(code, options = {}) {
                         bindings: bindingContext.localValues,
                         strict: generatorStrict,
                         undefinedShadowed: generatorUndefinedShadowed,
+                        recordScope: (generatorCallRecord && generatorCallRecord.scope) ||
+                            generatorCallScope || scope,
+                        bodyIndex: 0,
+                        bodyVars: null,
+                        done: false,
+                        started: false,
                     });
-                    if (generatorCallRecord) {
-                        const bodyResult = scanFunction(generatorCallRecord, generatorCallArgs, cssFile);
-                        if (bodyResult) return bodyResult;
-                    }
                     return false;
                 }
             }
             const result = tryEvaluate(init, scope);
             targetScope.vars[id.name] = result.known ? result.value : UNKNOWN;
             targetScope.functions.delete(id.name);
+            markBindingCertain(id.name);
             const initResult = scan(init, scope, varScope, cssFile);
             return initResult || false;
         }
@@ -7165,6 +8150,7 @@ function scanStaticStyleCalls(code, options = {}) {
             targetScope.vars[name] = UNKNOWN;
             targetScope.functions.delete(name);
             clearIteratorAugmented(scope, name);
+            markBindingCertain(name);
         }
         if (init) {
             const initResult = scan(init, scope, varScope, cssFile);
@@ -7804,6 +8790,38 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return false;
     }
+    function memberObjectDefinitelyNullish(object, scope) {
+        if (!object) return false;
+        if (object.type === 'UnaryExpression' && object.operator === 'void') return true;
+        if (object.type === 'Literal' &&
+            (object.value === null || object.value === undefined)) return true;
+        if (object.type === 'Identifier') {
+            if (uncertainValueNames.has(object.name)) return false;
+            if (object.name === 'undefined') {
+                if (!identifierIsBound(scope, 'undefined')) return true;
+                try {
+                    const env = scopeEnv(scope);
+                    if (Object.prototype.hasOwnProperty.call(env, 'undefined')) {
+                        const value = env.undefined;
+                        return value === null || value === undefined;
+                    }
+                } catch (error) {
+                    return false;
+                }
+                return false;
+            }
+            const evaluated = tryEvaluate(object, scope);
+            return evaluated.known &&
+                (evaluated.value === null || evaluated.value === undefined);
+        }
+        for (const name of collectExpressionIdentifiers(object, new Set())) {
+            if (uncertainValueNames.has(name)) return false;
+        }
+        const evaluated = tryEvaluate(object, scope);
+        return evaluated.known &&
+            (evaluated.value === null || evaluated.value === undefined);
+    }
+
     function scan(node, scope, varScope, cssFile) {
         if (!node || typeof node !== 'object') return false;
         if (Array.isArray(node)) {
@@ -7922,6 +8940,13 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             if (node.argument && node.argument.type === 'Identifier') {
                 const name = node.argument.name;
+                if (isImmutableScopeBinding(scope, name)) {
+                    if (scope.strict) {
+                        markThrowUpward();
+                        return 'throw';
+                    }
+                    return false;
+                }
                 const target = assignmentTargetScope(scope, name);
                 if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
                 const previous = tryEvaluate(node.argument, scope);
@@ -7930,6 +8955,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     : UNKNOWN;
                 target.functions.delete(name);
                 clearIteratorAugmented(scope, name);
+                markBindingCertain(name);
             }
             return false;
         }
@@ -7989,66 +9015,88 @@ function scanStaticStyleCalls(code, options = {}) {
                     (node.operator === '||=' || node.operator === '&&=' || node.operator === '??=')) {
                     return false;
                 }
+                const immutable = isImmutableScopeBinding(scope, name);
                 const target = assignmentTargetScope(scope, name);
-                if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
-                const previous = tryEvaluate(node.left, scope);
-                const right = tryEvaluate(node.right, scope);
-                let next = UNKNOWN;
-                if (previous.known && right.known) {
-                    const leftValue = previous.value;
-                    const rightValue = right.value;
-                    if (node.operator === '+=' &&
-                        (typeof leftValue === 'string' || typeof rightValue === 'string')) {
-                        next = String(leftValue) + String(rightValue);
-                    } else if ((node.operator === '+=' || node.operator === '-=' ||
-                        node.operator === '*=' || node.operator === '/=' ||
-                        node.operator === '%=' || node.operator === '**=') &&
-                        typeof leftValue === 'number' && typeof rightValue === 'number') {
-                        if (node.operator === '+=') next = leftValue + rightValue;
-                        else if (node.operator === '-=') next = leftValue - rightValue;
-                        else if (node.operator === '*=') next = leftValue * rightValue;
-                        else if (node.operator === '/=') next = leftValue / rightValue;
-                        else if (node.operator === '%=') next = leftValue % rightValue;
-                        else next = leftValue ** rightValue;
-                    }
+                if (!immutable && name === 'setCssToHead' && target === rootScope) {
+                    markerInvalidated = true;
                 }
-                target.vars[name] = next;
-                target.functions.delete(name);
-                clearIteratorAugmented(scope, name);
+                if (!immutable) {
+                    const previous = tryEvaluate(node.left, scope);
+                    const right = tryEvaluate(node.right, scope);
+                    let next = UNKNOWN;
+                    if (previous.known && right.known) {
+                        const leftValue = previous.value;
+                        const rightValue = right.value;
+                        if (node.operator === '+=' &&
+                            (typeof leftValue === 'string' || typeof rightValue === 'string')) {
+                            next = String(leftValue) + String(rightValue);
+                        } else if ((node.operator === '+=' || node.operator === '-=' ||
+                            node.operator === '*=' || node.operator === '/=' ||
+                            node.operator === '%=' || node.operator === '**=') &&
+                            typeof leftValue === 'number' && typeof rightValue === 'number') {
+                            if (node.operator === '+=') next = leftValue + rightValue;
+                            else if (node.operator === '-=') next = leftValue - rightValue;
+                            else if (node.operator === '*=') next = leftValue * rightValue;
+                            else if (node.operator === '/=') next = leftValue / rightValue;
+                            else if (node.operator === '%=') next = leftValue % rightValue;
+                            else next = leftValue ** rightValue;
+                        }
+                    }
+                    target.vars[name] = next;
+                    target.functions.delete(name);
+                    clearIteratorAugmented(scope, name);
+                    markBindingCertain(name);
+                }
                 const rightResult = scan(node.right, scope, varScope, cssFile);
-                return rightResult || false;
+                if (rightResult) return rightResult;
+                if (immutable && scope.strict) {
+                    markThrowUpward();
+                    return 'throw';
+                }
+                return false;
             }
             if (node.operator === '=' && node.left && node.left.type === 'Identifier') {
                 const name = node.left.name;
                 if (node.right && node.right.type === 'Identifier' && node.right.name === name) {
                     return false;
                 }
+                const immutable = isImmutableScopeBinding(scope, name);
                 const target = assignmentTargetScope(scope, name);
-                if (name === 'setCssToHead' && target === rootScope) {
+                if (!immutable && name === 'setCssToHead' && target === rootScope) {
                     markerInvalidated = true;
                 }
-                if (node.right && (node.right.type === 'FunctionExpression' || node.right.type === 'ArrowFunctionExpression')) {
-                    target.functions.set(name, { fn: node.right, scope });
-                    delete target.vars[name];
-                } else {
-                    const result = tryEvaluate(node.right, scope);
-                    target.vars[name] = result.known ? result.value : UNKNOWN;
-                    target.functions.delete(name);
+                if (!immutable) {
+                    if (node.right && (node.right.type === 'FunctionExpression' || node.right.type === 'ArrowFunctionExpression')) {
+                        target.functions.set(name, { fn: node.right, scope });
+                        delete target.vars[name];
+                    } else {
+                        const result = tryEvaluate(node.right, scope);
+                        target.vars[name] = result.known ? result.value : UNKNOWN;
+                        target.functions.delete(name);
+                    }
+                    clearIteratorAugmented(scope, name);
+                    markBindingCertain(name);
                 }
-                clearIteratorAugmented(scope, name);
                 const rightResult = scan(node.right, scope, varScope, cssFile);
-                return rightResult || false;
+                if (rightResult) return rightResult;
+                if (immutable && scope.strict) {
+                    markThrowUpward();
+                    return 'throw';
+                }
+                return false;
             }
             if (
                 node.operator === '=' && node.left &&
                 (node.left.type === 'ObjectPattern' || node.left.type === 'ArrayPattern')
             ) {
                 for (const name of collectPatternNames(node.left)) {
+                    if (isImmutableScopeBinding(scope, name)) continue;
                     const target = assignmentTargetScope(scope, name);
                     if (name === 'setCssToHead' && target === rootScope) markerInvalidated = true;
                     target.vars[name] = UNKNOWN;
                     target.functions.delete(name);
                     clearIteratorAugmented(scope, name);
+                    markBindingCertain(name);
                 }
                 const rightResult = scan(node.right, scope, varScope, cssFile);
                 return rightResult || false;
@@ -8101,6 +9149,28 @@ function scanStaticStyleCalls(code, options = {}) {
                 } catch (error) {
                     // Dynamic member assignments cannot update static state safely.
                 }
+            }
+            if (node.operator === '=' && node.left &&
+                node.left.type === 'MemberExpression') {
+                const left = node.left;
+                if (left.object) {
+                    const objectResult = scan(left.object, scope, varScope, cssFile);
+                    if (objectResult) return objectResult;
+                }
+                if (left.computed && left.property) {
+                    const propertyResult = scan(left.property, scope, varScope, cssFile);
+                    if (propertyResult) return propertyResult;
+                }
+                const deferredThrow = !left.optional &&
+                    memberObjectDefinitelyNullish(left.object, scope);
+                const rightResult = node.right
+                    ? scan(node.right, scope, varScope, cssFile) : false;
+                if (rightResult) return rightResult;
+                if (deferredThrow) {
+                    markThrowUpward();
+                    return 'throw';
+                }
+                return false;
             }
             const leftResult = scan(node.left, scope, varScope, cssFile);
             if (leftResult) return leftResult;
@@ -8546,6 +9616,9 @@ function scanStaticStyleCalls(code, options = {}) {
             let augmentedIteratorKind = null;
             let augmentedIteratorFunction = null;
             let augmentedIteratorThrowsAfterBody = false;
+            let pendingGeneratorOwner = null;
+            let pendingGeneratorName = null;
+            let pendingGenerator = null;
             if (node.type === 'ForOfStatement' && node.right) {
                 const right = node.right;
                 if (right.type === 'NewExpression' && right.callee && right.callee.type === 'Identifier' &&
@@ -8567,6 +9640,9 @@ function scanStaticStyleCalls(code, options = {}) {
                 })()) {
                     const owner = bindingScopeFor(scope, right.name);
                     const pending = owner.generatorCallInfo.get(right.name);
+                    pendingGeneratorOwner = owner;
+                    pendingGeneratorName = right.name;
+                    pendingGenerator = pending;
                     augmentedIteratorKind = classifyIteratorFunction(pending.fn, {
                         undefinedShadowed: pending.undefinedShadowed,
                         strict: pending.strict,
@@ -8630,7 +9706,33 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                 }
             }
-            if (augmentedIteratorKind && node.right && node.right.type === 'Identifier') {
+            let directGeneratorCall = null;
+            let builtDirectGenerator = null;
+            if (node.type === 'ForOfStatement' && !pendingGenerator && node.right &&
+                node.right.type === 'CallExpression') {
+                const direct = resolveDirectGeneratorCall(node.right, scope);
+                if (direct) {
+                    builtDirectGenerator = buildPendingGeneratorCall(direct, scope,
+                        varScope, cssFile);
+                    if (builtDirectGenerator.result) {
+                        if (builtDirectGenerator.result === 'throw' ||
+                            builtDirectGenerator.result === true) {
+                            markThrowUpward();
+                            return 'throw';
+                        }
+                        return builtDirectGenerator.result;
+                    }
+                    directGeneratorCall = direct;
+                    pendingGenerator = builtDirectGenerator.pending;
+                    augmentedIteratorKind = classifyIteratorFunction(pendingGenerator.fn, {
+                        undefinedShadowed: pendingGenerator.undefinedShadowed,
+                        strict: pendingGenerator.strict,
+                    }, pendingGenerator.args, pendingGenerator.bindings || null);
+                    augmentedIteratorFunction = pendingGenerator.fn;
+                }
+            }
+            if (augmentedIteratorKind && node.right &&
+                (node.right.type === 'Identifier' || directGeneratorCall)) {
                 if (augmentedIteratorKind === 'incompatible') {
                     knownItems = null;
                     definitelyEmpty = false;
@@ -8688,7 +9790,47 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (isTerminalResult(result)) return classifyTerminalLoopResult(result, loopLabels, false);
                 return 'propagate';
             };
-            if (node.right) scan(node.right, scope, varScope, cssFile);
+            if (node.right && !directGeneratorCall) {
+                scan(node.right, scope, varScope, cssFile);
+            }
+            if (pendingGenerator) {
+                if (pendingGenerator.done && pendingGenerator.started) {
+                    augmentedIteratorThrowsAfterBody = false;
+                    definitelyThrows = false;
+                    maybeThrows = false;
+                    knownItems = [];
+                    definitelyEmpty = true;
+                    definitelyNonEmpty = false;
+                } else if (!pendingGenerator.done) {
+                    const advance = advanceGeneratorInvocation(pendingGenerator, scope,
+                        varScope, cssFile);
+                    pendingGenerator = advance.pending;
+                    updatePendingGeneratorInfo(pendingGeneratorOwner, pendingGeneratorName,
+                        pendingGenerator);
+                    if (advance.result === 'throw') {
+                        markThrowUpward();
+                        return 'throw';
+                    }
+                    if (!advance.suspended && pendingGenerator.done &&
+                        augmentedIteratorKind !== 'incompatible') {
+                        augmentedIteratorThrowsAfterBody = false;
+                        definitelyThrows = false;
+                        maybeThrows = false;
+                        knownItems = [];
+                        definitelyEmpty = true;
+                        definitelyNonEmpty = false;
+                    }
+                }
+                if (augmentedIteratorKind === 'empty' && !pendingGenerator.done) {
+                    const drained = drainGeneratorInvocation(pendingGeneratorOwner,
+                        pendingGeneratorName, pendingGenerator, scope, varScope, cssFile);
+                    pendingGenerator = drained.pending;
+                    if (drained.result === 'throw') {
+                        markThrowUpward();
+                        return 'throw';
+                    }
+                }
+            }
             if (definitelyThrows) {
                 markThrowUpward();
                 return 'throw';
@@ -8726,8 +9868,29 @@ function scanStaticStyleCalls(code, options = {}) {
                     restoreScopeState(itemState, {preserveIteratorPrototypeState: true});
                     invalidateSpeculativeWrites(node.body, loopScope);
                     const action = handleBody(bodyResult);
-                    if (action === 'exit') return false;
-                    if (action === 'propagate') return bodyResult;
+                    if (action === 'exit') {
+                        if (pendingGenerator) {
+                            pendingGenerator = closePendingGenerator(pendingGeneratorOwner,
+                                pendingGeneratorName, pendingGenerator);
+                        }
+                        return false;
+                    }
+                    if (action === 'propagate') {
+                        if (pendingGenerator) {
+                            pendingGenerator = closePendingGenerator(pendingGeneratorOwner,
+                                pendingGeneratorName, pendingGenerator);
+                        }
+                        return bodyResult;
+                    }
+                    if (pendingGenerator) {
+                        const drained = drainGeneratorInvocation(pendingGeneratorOwner,
+                            pendingGeneratorName, pendingGenerator, scope, varScope, cssFile);
+                        pendingGenerator = drained.pending;
+                        if (drained.result === 'throw') {
+                            markThrowUpward();
+                            return 'throw';
+                        }
+                    }
                     if (augmentedIteratorThrowsAfterBody) {
                         markThrowUpward();
                         return 'throw';
@@ -8790,8 +9953,29 @@ function scanStaticStyleCalls(code, options = {}) {
                     const bodyResult = scanLoopIteration(node, () =>
                         scan(node.body, loopScope, varScope, cssFile));
                     const action = handleBody(bodyResult);
-                    if (action === 'exit') return false;
-                    if (action === 'propagate') return bodyResult;
+                    if (action === 'exit') {
+                        if (pendingGenerator) {
+                            pendingGenerator = closePendingGenerator(pendingGeneratorOwner,
+                                pendingGeneratorName, pendingGenerator);
+                        }
+                        return false;
+                    }
+                    if (action === 'propagate') {
+                        if (pendingGenerator) {
+                            pendingGenerator = closePendingGenerator(pendingGeneratorOwner,
+                                pendingGeneratorName, pendingGenerator);
+                        }
+                        return bodyResult;
+                    }
+                }
+                if (pendingGenerator) {
+                    const drained = drainGeneratorInvocation(pendingGeneratorOwner,
+                        pendingGeneratorName, pendingGenerator, scope, varScope, cssFile);
+                    pendingGenerator = drained.pending;
+                    if (drained.result === 'throw') {
+                        markThrowUpward();
+                        return 'throw';
+                    }
                 }
                 return false;
             }
@@ -8819,6 +10003,21 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 return false;
             }
+        }
+        if (node.type === 'MemberExpression') {
+            if (node.object) {
+                const objectResult = scan(node.object, scope, varScope, cssFile);
+                if (objectResult) return objectResult;
+            }
+            if (node.computed && node.property) {
+                const propertyResult = scan(node.property, scope, varScope, cssFile);
+                if (propertyResult) return propertyResult;
+            }
+            if (!node.optional && memberObjectDefinitelyNullish(node.object, scope)) {
+                markThrowUpward();
+                return 'throw';
+            }
+            return false;
         }
         if (node.type === 'SequenceExpression') {
             const handled = scanSanitizedLogicalMemberAssignment(node, scope, varScope, cssFile);

@@ -1958,6 +1958,26 @@ function sanitizeModernScript(code, reservedCode = '') {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return null;
             const piece = code.slice(node.start, node.end);
             if (canParseExpression(piece)) return piece;
+            if (node.type === 'NumericLiteral' ||
+                (node.type === 'Literal' && typeof node.value === 'number')) {
+                const raw = node.extra && typeof node.extra.raw === 'string'
+                    ? node.extra.raw : (typeof node.raw === 'string' ? node.raw : '');
+                const normalized = raw.replace(/_/g, '');
+                if (normalized && canParseExpression(normalized)) return normalized;
+                if (Number.isFinite(node.value)) return String(node.value);
+                if (node.value === Infinity) return '1e400';
+                if (node.value === -Infinity) return '-1e400';
+                return modernPlaceholder;
+            }
+            if (node.type === 'BigIntLiteral' ||
+                (node.type === 'Literal' && typeof node.value === 'bigint')) {
+                const raw = node.extra && typeof node.extra.raw === 'string'
+                    ? node.extra.raw : (typeof node.raw === 'string' ? node.raw : '');
+                let digits = typeof node.value === 'string'
+                    ? node.value : raw.replace(/_/g, '').replace(/n$/i, '');
+                if (!digits) digits = raw.replace(/_/g, '').replace(/n$/i, '');
+                return 'BigInt(' + quoteString(String(digits)) + ')';
+            }
             if (node.type === 'ArrowFunctionExpression' && node.body) {
                 if (node.body.type === 'BlockStatement') return sanitizeFunctionBody(node);
                 const body = sanitizeExpression(node.body);
@@ -2167,9 +2187,17 @@ function sanitizeModernScript(code, reservedCode = '') {
                         property.value.type === 'Identifier') {
                         return property.key && property.key.name ? property.key.name : code.slice(property.key.start, property.key.end);
                     }
-                    const key = property.computed
-                        ? '[' + wrapExpression(sanitizeExpression(property.key) || modernPlaceholder) + ']'
-                        : code.slice(property.key.start, property.key.end);
+                    let key;
+                    if (property.computed) {
+                        key = '[' + wrapExpression(sanitizeExpression(property.key) || modernPlaceholder) + ']';
+                    } else if (property.key && property.key.type === 'BigIntLiteral') {
+                        key = '[' + (sanitizeExpression(property.key) || modernPlaceholder) + ']';
+                    } else if (property.key && property.key.type === 'NumericLiteral') {
+                        key = sanitizeExpression(property.key) ||
+                            code.slice(property.key.start, property.key.end);
+                    } else {
+                        key = code.slice(property.key.start, property.key.end);
+                    }
                     const value = sanitizeExpression(property.value);
                     if (value === null) return null;
                     return key + ':' + wrapExpression(value);
@@ -2332,6 +2360,75 @@ function sanitizeModernScript(code, reservedCode = '') {
                     return wrapExpression(
                         '(' + tempName + ' = ' + wrapExpression(left) + '), ' + wrapExpression(condition)
                     );
+                }
+                if (node.operator === '**' && node.left &&
+                    node.left.type === 'UnaryExpression') {
+                    const unary = node.left;
+                    const argument = unary.argument;
+                    const right = sanitizeExpression(node.right) || modernPlaceholder;
+                    let leftText = null;
+                    const isNumericLiteral = Boolean(argument) && (
+                        argument.type === 'NumericLiteral' ||
+                        (argument.type === 'Literal' &&
+                            (typeof argument.value === 'number' ||
+                                typeof argument.value === 'string' ||
+                                typeof argument.value === 'boolean' ||
+                                argument.value === null)));
+                    const isBigIntLiteral = Boolean(argument) && (
+                        argument.type === 'BigIntLiteral' ||
+                        (argument.type === 'Literal' && typeof argument.value === 'bigint'));
+                    if ((unary.operator === '-' || unary.operator === '+') &&
+                        isNumericLiteral) {
+                        const inner = sanitizeExpression(argument) || modernPlaceholder;
+                        leftText = wrapExpression('0 ' + unary.operator + ' ' + wrapExpression(inner));
+                    } else if (unary.operator === '-' && isBigIntLiteral) {
+                        const raw = argument.extra && typeof argument.extra.raw === 'string'
+                            ? argument.extra.raw
+                            : (typeof argument.raw === 'string' ? argument.raw : '');
+                        const source = typeof argument.value === 'string'
+                            ? argument.value : raw.replace(/_/g, '').replace(/n$/i, '');
+                        try {
+                            const negated = -BigInt(source);
+                            leftText = 'BigInt(' + quoteString(String(negated)) + ')';
+                        } catch (error) {
+                            leftText = null;
+                        }
+                    } else if ((unary.operator === '-' || unary.operator === '+') &&
+                        argument && argument.type === 'Identifier') {
+                        const inner = wrapExpression(
+                            sanitizeExpression(argument) || modernPlaceholder);
+                        if (unary.operator === '+') {
+                            leftText = wrapExpression(inner + ' * 1');
+                        } else {
+                            leftText = wrapExpression(
+                                '(typeof ' + inner + " === 'bigint') ? " +
+                                inner + ' * BigInt(-1) : (0 - ' + inner + ')');
+                        }
+                    } else if (unary.operator === '!' && argument) {
+                        const inner = wrapExpression(
+                            sanitizeExpression(argument) || modernPlaceholder);
+                        leftText = wrapExpression(inner + ' ? 0 : 1');
+                    } else if (unary.operator === '~' && argument &&
+                        argument.type === 'Identifier') {
+                        const inner = wrapExpression(
+                            sanitizeExpression(argument) || modernPlaceholder);
+                        leftText = wrapExpression(
+                            '(typeof ' + inner + " === 'bigint') ? " +
+                            inner + ' ^ BigInt(-1) : ' + inner + ' ^ -1');
+                    }
+                    if (leftText === null) {
+                        const inner = argument
+                            ? (sanitizeExpression(argument) || modernPlaceholder)
+                            : modernPlaceholder;
+                        const gap = unary.operator === 'typeof' || unary.operator === 'void' ||
+                            unary.operator === 'delete' ? ' ' : '';
+                        const unaryText = wrapExpression(unary.operator + gap +
+                            wrapExpression(inner));
+                        leftText = '(function(__seewx_exp){return __seewx_exp;})(' +
+                            unaryText + ')';
+                    }
+                    return wrapExpression(wrapExpression(leftText) + ' ** ' +
+                        wrapExpression(right));
                 }
                 const left = sanitizeExpression(node.left) || modernPlaceholder;
                 const right = sanitizeExpression(node.right) || modernPlaceholder;
@@ -3492,6 +3589,22 @@ function staticEvaluate(node, env = Object.create(null)) {
             let result;
             for (const expression of node.expressions) result = staticEvaluate(expression, localEnv);
             return result;
+        }
+        case 'CallExpression': {
+            if (node.optional) throw new Error('Unsupported optional call');
+            const args = node.arguments || [];
+            if (node.callee && node.callee.type === 'Identifier' &&
+                node.callee.name === 'BigInt' &&
+                !Object.prototype.hasOwnProperty.call(env, 'BigInt') &&
+                args.length === 1 && args[0] && args[0].type !== 'SpreadElement') {
+                const argument = staticEvaluate(args[0], env);
+                try {
+                    return BigInt(argument);
+                } catch (error) {
+                    throw new Error('Invalid BigInt conversion');
+                }
+            }
+            throw new Error(`Unsupported static expression: ${node.type}`);
         }
         default:
             throw new Error(`Unsupported static expression: ${node.type}`);
