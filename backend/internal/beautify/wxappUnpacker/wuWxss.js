@@ -4729,6 +4729,7 @@ function scanStaticStyleCalls(code, options = {}) {
         let callee = expression.callee;
         let calleeClosure = null;
         let calleeClosureShared = null;
+        let calleeClosureLayers = null;
         if (!callee) return null;
         if (callee.type === 'Identifier' && context.localValues) {
             const calleeInfo = context.localValues.get(callee.name);
@@ -4736,6 +4737,8 @@ function scanStaticStyleCalls(code, options = {}) {
             calleeClosure = calleeInfo && calleeInfo.closure ? calleeInfo.closure : null;
             calleeClosureShared = calleeInfo && calleeInfo.closureShared
                 ? calleeInfo.closureShared : null;
+            calleeClosureLayers = calleeInfo && calleeInfo.closureLayers
+                ? calleeInfo.closureLayers : null;
         }
         if (!callee || !['FunctionExpression', 'ArrowFunctionExpression'].includes(callee.type)) {
             return null;
@@ -4747,6 +4750,8 @@ function scanStaticStyleCalls(code, options = {}) {
         activeIifeCalls.add(callee);
         try {
             const outerValues = context && context.localValues ? context.localValues : null;
+            const baseOuterValues = context && context.isIifeScope
+                ? (context.baseOuterValues || null) : outerValues;
             const capturedKeys = calleeClosure ? new Set(calleeClosureShared || []) : null;
             const fnContext = functionContext(callee, context);
             const hoistedLocalValues = new Map(fnContext.localValues);
@@ -4774,13 +4779,50 @@ function scanStaticStyleCalls(code, options = {}) {
                 ...localNames,
             ]);
             fnContext.isIifeScope = true;
+            fnContext.baseOuterValues = baseOuterValues;
             fnContext.localValues = new Map(calleeClosure || outerValues || []);
+            if (calleeClosureLayers && calleeClosureLayers.length > 0) {
+                const allKeys = new Set();
+                for (const layer of calleeClosureLayers) {
+                    if (layer && layer.map) {
+                        for (const key of layer.map.keys()) allKeys.add(key);
+                    }
+                }
+                for (const key of allKeys) {
+                    let assigned = false;
+                    for (const layer of calleeClosureLayers) {
+                        if (!layer || !layer.locals || !layer.locals.has(key)) continue;
+                        if (layer.map && layer.map.has(key)) {
+                            fnContext.localValues.set(key, layer.map.get(key));
+                        } else {
+                            fnContext.localValues.delete(key);
+                        }
+                        assigned = true;
+                        break;
+                    }
+                    if (assigned) continue;
+                    for (const layer of calleeClosureLayers) {
+                        if (layer && layer.map && layer.map.has(key)) {
+                            fnContext.localValues.set(key, layer.map.get(key));
+                            break;
+                        }
+                    }
+                }
+            }
             if (calleeClosure && calleeClosureShared && outerValues) {
                 for (const name of calleeClosureShared) {
                     if (outerValues.has(name)) fnContext.localValues.set(name, outerValues.get(name));
                     else fnContext.localValues.delete(name);
                 }
             }
+            const inheritedIifeScopes = calleeClosureLayers && calleeClosureLayers.length > 0
+                ? calleeClosureLayers
+                : (context && context.isIifeScope && context.iifeScopes
+                    ? context.iifeScopes : []);
+            fnContext.iifeScopes = [{
+                map: fnContext.localValues,
+                locals: fnContext.localBindingNames,
+            }, ...inheritedIifeScopes];
             for (const name of fnContext.hoistedNames || []) {
                 const info = hoistedLocalValues.get(name);
                 if (info) fnContext.localValues.set(name, info);
@@ -4802,23 +4844,48 @@ function scanStaticStyleCalls(code, options = {}) {
                     else outerValues.delete(name);
                 }
             };
+            const mergeCapturedLayers = () => {
+                const scopes = fnContext.iifeScopes || [];
+                if (scopes.length <= 1) return;
+                const handledNames = new Set();
+                for (let index = 1; index < scopes.length; index += 1) {
+                    const layer = scopes[index];
+                    if (!layer || !layer.map || !layer.locals) continue;
+                    for (const name of layer.locals) {
+                        if (handledNames.has(name)) continue;
+                        handledNames.add(name);
+                        if (isLocalName(name)) continue;
+                        if (fnContext.localValues.has(name)) {
+                            layer.map.set(name, fnContext.localValues.get(name));
+                        } else {
+                            layer.map.delete(name);
+                        }
+                    }
+                }
+            };
+            const mergeAll = () => {
+                mergeCapturedLayers();
+                mergeOuterValues();
+            };
             const attachClosure = info => {
                 if (info && info.fn && !info.closure) {
                     info.closure = new Map(fnContext.localValues);
                     const shared = new Set();
-                    if (outerValues) {
-                        const scopedNames = new Set(fnContext.localBindingNames || []);
-                        if (context && context.isIifeScope && context.localBindingNames) {
-                            for (const name of context.localBindingNames) scopedNames.add(name);
-                        }
-                        for (const name of outerValues.keys()) {
-                            if (!isLocalName(name) && !scopedNames.has(name) &&
-                                fnContext.localValues.has(name)) {
+                    const scopes = fnContext.iifeScopes || [];
+                    const scopedNames = new Set();
+                    for (const layer of scopes) {
+                        if (!layer || !layer.locals) continue;
+                        for (const name of layer.locals) scopedNames.add(name);
+                    }
+                    if (baseOuterValues) {
+                        for (const name of baseOuterValues.keys()) {
+                            if (!scopedNames.has(name) && fnContext.localValues.has(name)) {
                                 shared.add(name);
                             }
                         }
                     }
                     info.closureShared = shared;
+                    info.closureLayers = scopes.slice();
                 }
                 return info;
             };
@@ -4827,7 +4894,7 @@ function scanStaticStyleCalls(code, options = {}) {
             if (callee.body.type !== 'BlockStatement') {
                 const info = scanGeneratorExpression(callee.body, fnContext, state);
                 attachClosure(info);
-                mergeOuterValues();
+                mergeAll();
                 if (state.throws) return {throws: true, info: null};
                 return {throws: false, info};
             }
@@ -4837,7 +4904,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (statement.argument) {
                         scanGeneratorExpression(statement.argument, fnContext, state);
                     }
-                    mergeOuterValues();
+                    mergeAll();
                     return {throws: true, info: null};
                 }
                 if (statement.type === 'ReturnStatement') {
@@ -4845,14 +4912,14 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (!statement.argument) info = infoFromConstantValue(undefined);
                     else info = scanGeneratorExpression(statement.argument, fnContext, state);
                     attachClosure(info);
-                    mergeOuterValues();
+                    mergeAll();
                     if (state.throws) return {throws: true, info: null};
                     return {throws: false, info};
                 }
                 if (statement.type === 'ExpressionStatement') {
                     scanGeneratorExpression(statement.expression, fnContext, state);
                     if (state.throws) {
-                        mergeOuterValues();
+                        mergeAll();
                         return {throws: true, info: null};
                     }
                     continue;
@@ -4863,7 +4930,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         const initInfo = declaration.init
                             ? scanGeneratorExpression(declaration.init, fnContext, state) : null;
                         if (state.throws) {
-                            mergeOuterValues();
+                            mergeAll();
                             return {throws: true, info: null};
                         }
                         if (declaration.id && declaration.id.type === 'Identifier') {
@@ -4882,17 +4949,17 @@ function scanStaticStyleCalls(code, options = {}) {
                             processPattern(declaration.id, declaration.init ? initInfo : null,
                                 fnContext, patternState);
                             if (patternState.throws) {
-                                mergeOuterValues();
+                                mergeAll();
                                 return {throws: true, info: null};
                             }
                         }
                     }
                     continue;
                 }
-                mergeOuterValues();
+                mergeAll();
                 return null;
             }
-            mergeOuterValues();
+            mergeAll();
             return {throws: false, info: infoFromConstantValue(undefined)};
         } finally {
             activeIifeCalls.delete(callee);
