@@ -3879,7 +3879,7 @@ test('round53: rest shadowing, template terminators, statement preservation, and
     '(function({a, ..._C}) { _C["./evil.wxss"] = [".",[1],"evil{}"]; })({a:1});',
   ].join('\n');
   const restSanitized = combineParseableScripts([restSource]);
-  assert.match(restSanitized, /function\(__seewx_nc_\d+\) \{var \{a\} = __seewx_nc_\d+, _C = __seewx_rest\(/);
+  assert.match(restSanitized, /function\(__seewx_nc_\d+\) \{var __seewx_nc_\d+ = __seewx_nc_\d+\["a"\], a = __seewx_nc_\d+, _C = __seewx_rest\(/);
   assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(restSanitized)).sort(), ['./page.wxss']);
 
   for (const terminator of ['\u2028', '\u2029']) {
@@ -5229,6 +5229,60 @@ test('round79: generator branch/mutation/TDZ semantics and object rest lowering'
     'try { throw {a:1,b:2}; } catch ({a,...r}) { return [a,r]; }',
     'var out=[]; for (const {a,...r} of [{a:1,b:2}]) out.push([a,r]); return out;',
     'var out=[],a,r; for ({a,...r} of [{a:1,b:2}]) out.push([a,r]); return out;',
+    'var [{a,...r}] = [{a:1,b:2}]; return [a,r];',
+    'var [{a,...r} = {a:1,b:2}] = []; return [a,r];',
+    'function f([{a,...r}]){ return [a,r]; } return f([{a:1,b:2}]);',
+  ];
+  for (const source of restCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+});
+
+test('round80: object rest scoping/coercion/order/defaults and remaining generator edge cases', async () => {
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const catchLoop = body => `var x={};x[Symbol.iterator]=function*(){${body}};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('var a=[];a[String.fromCharCode(112,117,115,104)](1);return a.length && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var k=0,o={};[o[k]=(k=1,5)]=[];return o[1] && (yield 1);'), /^\.after\{\}$/],
+    [loop('var k=0,o={};[o[k]=(k=1,5)]=[];return o[0] && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('return (delete [].length) && (yield 1);'), /^\.after\{\}$/],
+    [loop('var o={};return (delete o.x) && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [catchLoop("return (function(){return (function(){throw new Error('x');})();})() && (yield 1);"), /^\.caught\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round80-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const restCases = [
+    "var a='outer'; try { throw {a:'inner',b:2}; } catch ({a,...r}) {} return a;",
+    'var calls=0; var key={toString(){calls++;return calls===1?"a":"b";}}; var {[key]:v,...r}={a:1,b:2}; return [v,r,calls];',
+    'var log=[]; var src={x:{get a(){log.push("inner-a");return 1;},b:2},get y(){log.push("outer-y");return 3;}}; var {x:{a,...r},y}=src; return [log,a,r,y];',
+    'function f({a,...r}=(0,{a:1,b:2}), x=1){ return [a,r,x]; } return f();',
   ];
   for (const source of restCases) {
     assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);

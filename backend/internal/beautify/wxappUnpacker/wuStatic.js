@@ -53,8 +53,8 @@ function sanitizeModernScript(code) {
         };
         const sanitizePattern = (pattern, options = {}) => {
             if (!pattern || typeof pattern.start !== 'number' || typeof pattern.end !== 'number') return null;
-            if (pattern.type === 'ObjectPattern' && patternHasObjectRest(pattern) &&
-                !options.restCollector) return null;
+            if (['ObjectPattern', 'ArrayPattern'].includes(pattern.type) &&
+                patternHasObjectRest(pattern) && !options.restCollector) return null;
             const piece = code.slice(pattern.start, pattern.end);
             if (canParse('function __seewx__(' + piece + '){}')) return piece;
             if (pattern.type === 'AssignmentPattern') {
@@ -68,9 +68,48 @@ function sanitizeModernScript(code) {
                 return argument === null ? null : '...' + argument;
             }
             if (pattern.type === 'ArrayPattern') {
-                const elements = (pattern.elements || []).map(element =>
-                    element === null ? '' : sanitizePattern(element));
-                if (elements.some(element => element === null)) return null;
+                const collector = options.restCollector || null;
+                const elements = [];
+                for (const element of pattern.elements || []) {
+                    if (element === null) {
+                        elements.push('');
+                        continue;
+                    }
+                    let elementText = null;
+                    if (patternHasObjectRest(element)) {
+                        if (!collector) return null;
+                        let nestedPattern = element;
+                        let prefix = '';
+                        let defaultText = null;
+                        if (nestedPattern.type === 'RestElement' &&
+                            patternHasObjectRest(nestedPattern.argument)) {
+                            prefix = '...';
+                            nestedPattern = nestedPattern.argument;
+                        }
+                        if (nestedPattern.type === 'AssignmentPattern' &&
+                            patternHasObjectRest(nestedPattern.left)) {
+                            defaultText = sanitizeExpression(nestedPattern.right);
+                            if (defaultText === null) return null;
+                            nestedPattern = nestedPattern.left;
+                        }
+                        if (!nestedPattern ||
+                            !['ObjectPattern', 'ArrayPattern'].includes(nestedPattern.type)) {
+                            return null;
+                        }
+                        const nestedTemp = allocateTempName();
+                        if (options.requirePrefixTemps) nullishTempNames.push(nestedTemp);
+                        collector.nested.push({pattern: nestedPattern, source: nestedTemp});
+                        elementText = prefix + nestedTemp +
+                            (defaultText !== null ? ' = ' + defaultText : '');
+                    } else {
+                        elementText = sanitizePattern(element);
+                    }
+                    if (elementText === null) return null;
+                    elements.push(elementText);
+                }
+                if (collector && elements.some(element => element !== '')) {
+                    collector.hasProperties = true;
+                }
                 return '[' + elements.join(', ') + ']';
             }
             if (pattern.type === 'ObjectPattern') {
@@ -92,7 +131,8 @@ function sanitizeModernScript(code) {
                         if (keyExpression === null) return null;
                         if (collector) {
                             const keyTemp = allocateNullishTemp();
-                            keyText = '[(' + keyTemp + ' = ' + wrapExpression(keyExpression) + ')]';
+                            keyText = '[(' + keyTemp + ' = ' + allocateKeyHelper() + '(' +
+                                wrapExpression(keyExpression) + '))]';
                             collector.exclusions.push(keyTemp);
                         } else {
                             keyText = '[' + keyExpression + ']';
@@ -178,15 +218,19 @@ function sanitizeModernScript(code) {
                         defaultText = sanitizeExpression(param.right);
                         if (defaultText === null) target = null;
                     }
-                    if (target && target.type === 'ObjectPattern') {
-                        const lowered = lowerObjectRestPattern(target);
-                        if (lowered) {
-                            const synthetic = allocateTempName();
-                            const declarations = buildLoweredObjectRestParts(lowered, synthetic, {});
-                            if (declarations) {
-                                preludes[index] = 'var ' + declarations.join(', ') + ';';
-                                replacement = synthetic + (defaultText ? ' = ' + defaultText : '');
-                            }
+                    if (target && ['ObjectPattern', 'ArrayPattern'].includes(target.type)) {
+                        const synthetic = allocateTempName();
+                        const declarations = target.type === 'ObjectPattern'
+                            ? buildObjectPatternRestParts(target, synthetic, {})
+                            : (() => {
+                                const lowered = lowerObjectRestPattern(target);
+                                return lowered
+                                    ? buildLoweredObjectRestParts(lowered, synthetic, {}) : null;
+                            })();
+                        if (declarations) {
+                            preludes[index] = 'var ' + declarations.join(', ') + ';';
+                            replacement = synthetic +
+                                (defaultText !== null ? ' = ' + wrapExpression(defaultText) : '');
                         }
                     }
                 }
@@ -289,6 +333,29 @@ function sanitizeModernScript(code) {
             }
             return restHelperTemp;
         };
+        let keyHelperTemp = null;
+        const allocateKeyHelper = () => {
+            if (!keyHelperTemp) {
+                let name = '__seewx_key';
+                let suffix = 0;
+                while (code.includes(name) || allocatedTempNames.has(name)) {
+                    suffix += 1;
+                    name = '__seewx_key_' + suffix;
+                }
+                allocatedTempNames.add(name);
+                nullishTempNames.push(name);
+                keyHelperTemp = name;
+                prefixInitializers.set(keyHelperTemp,
+                    'function(__k){' +
+                    'var __O=({}).constructor,__t={},__ks;' +
+                    '__O.defineProperty(__t,__k,{value:1,enumerable:true});' +
+                    '__ks=__O.keys(__t);if(__ks.length)return __ks[0];' +
+                    'if(__O.getOwnPropertySymbols){__ks=__O.getOwnPropertySymbols(__t);if(__ks.length)return __ks[0];}' +
+                    'return String(__k);' +
+                    '}');
+            }
+            return keyHelperTemp;
+        };
         const patternHasObjectRest = pattern => {
             if (!pattern || typeof pattern !== 'object') return false;
             if (pattern.type === 'ObjectPattern') {
@@ -372,14 +439,20 @@ function sanitizeModernScript(code) {
                     (node.left && node.left.type === 'ObjectPattern')) {
                     if (node.operator !== '=') return null;
                     if (patternHasObjectRest(node.left)) {
-                        const lowered = lowerObjectRestPattern(node.left,
-                            {requirePrefixTemps: true});
-                        if (!lowered) return null;
                         const right = sanitizeExpression(node.right);
                         if (right === null) return null;
                         const srcTemp = allocateNullishTemp();
-                        const boundParts = buildLoweredObjectRestParts(lowered, srcTemp,
-                            {requirePrefixTemps: true});
+                        let boundParts = null;
+                        if (node.left.type === 'ObjectPattern') {
+                            boundParts = buildObjectPatternRestParts(node.left, srcTemp,
+                                {requirePrefixTemps: true});
+                        } else {
+                            const lowered = lowerObjectRestPattern(node.left,
+                                {requirePrefixTemps: true});
+                            boundParts = lowered
+                                ? buildLoweredObjectRestParts(lowered, srcTemp,
+                                    {requirePrefixTemps: true}) : null;
+                        }
                         if (!boundParts) return null;
                         const parts = [srcTemp + ' = ' + wrapExpression(right)];
                         for (const part of boundParts) parts.push(wrapExpression(part));
@@ -645,8 +718,110 @@ function sanitizeModernScript(code) {
             }
             return null;
         };
+        const allocatePatternTemp = options =>
+            options && options.requirePrefixTemps ? allocateNullishTemp() : allocateTempName();
+        const objectPatternPropertyKeyName = property => {
+            if (!property || property.computed || !property.key) return null;
+            if (property.key.type === 'Identifier') return property.key.name;
+            if (['Literal', 'StringLiteral', 'NumericLiteral', 'BooleanLiteral',
+                'BigIntLiteral'].includes(property.key.type) && property.key.value !== undefined) {
+                return String(property.key.value);
+            }
+            return null;
+        };
+        const appendPatternTargetParts = (parts, target, valueRef, options) => {
+            if (!target) return false;
+            if (target.type === 'Identifier') {
+                parts.push(target.name + ' = ' + valueRef);
+                return true;
+            }
+            if (target.type === 'AssignmentPattern') {
+                const right = sanitizeExpression(target.right);
+                if (right === null) return false;
+                parts.push(valueRef + ' = (' + valueRef + ' === void 0 ? ' +
+                    wrapExpression(right) + ' : ' + valueRef + ')');
+                return appendPatternTargetParts(parts, target.left, valueRef, options);
+            }
+            if (target.type === 'ObjectPattern') {
+                if (patternHasObjectRest(target)) {
+                    return compileObjectPatternParts(target, valueRef, options, parts);
+                }
+                const patternText = sanitizePattern(target);
+                if (patternText === null) return false;
+                parts.push(patternText + ' = ' + valueRef);
+                return true;
+            }
+            if (target.type === 'ArrayPattern') {
+                if (patternHasObjectRest(target)) {
+                    const lowered = lowerObjectRestPattern(target, options);
+                    if (!lowered) return false;
+                    const nestedParts = buildLoweredObjectRestParts(lowered, valueRef, options);
+                    if (!nestedParts) return false;
+                    parts.push(...nestedParts);
+                    return true;
+                }
+                const patternText = sanitizePattern(target);
+                if (patternText === null) return false;
+                parts.push(patternText + ' = ' + valueRef);
+                return true;
+            }
+            if (target.type === 'MemberExpression') {
+                const targetText = sanitizeExpression(target);
+                if (targetText === null) return false;
+                parts.push(targetText + ' = ' + valueRef);
+                return true;
+            }
+            if (target.type === 'RestElement') {
+                return appendPatternTargetParts(parts, target.argument, valueRef, options);
+            }
+            return false;
+        };
+        const compileObjectPatternParts = (pattern, sourceText, options, parts) => {
+            if (!pattern || pattern.type !== 'ObjectPattern') return false;
+            const exclusions = [];
+            for (const property of pattern.properties || []) {
+                if (!property) return false;
+                if (property.type === 'RestElement') {
+                    const helper = allocateRestHelper();
+                    const restExpr = helper + '(' + sourceText + ', [' +
+                        exclusions.join(', ') + '])';
+                    if (!appendPatternTargetParts(parts, property.argument, restExpr, options)) {
+                        return false;
+                    }
+                    continue;
+                }
+                let keyExprText;
+                if (property.computed) {
+                    const keyExpression = sanitizeExpression(property.key);
+                    if (keyExpression === null) return false;
+                    const keyTemp = allocatePatternTemp(options);
+                    parts.push(keyTemp + ' = ' + allocateKeyHelper() + '(' +
+                        wrapExpression(keyExpression) + ')');
+                    keyExprText = keyTemp;
+                } else {
+                    const keyName = objectPatternPropertyKeyName(property);
+                    if (keyName === null) return false;
+                    keyExprText = quoteString(keyName);
+                }
+                exclusions.push(keyExprText);
+                const valueTemp = allocatePatternTemp(options);
+                parts.push(valueTemp + ' = ' + sourceText + '[' + keyExprText + ']');
+                if (!appendPatternTargetParts(parts, property.value, valueTemp, options)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const buildObjectPatternRestParts = (pattern, sourceText, options = {}) => {
+            if (!pattern || pattern.type !== 'ObjectPattern' ||
+                !patternHasObjectRest(pattern)) return null;
+            const parts = [];
+            if (!compileObjectPatternParts(pattern, sourceText, options, parts)) return null;
+            return parts;
+        };
         const lowerObjectRestPattern = (pattern, options = {}) => {
-            if (!pattern || pattern.type !== 'ObjectPattern' || !patternHasObjectRest(pattern)) {
+            if (!pattern || !['ObjectPattern', 'ArrayPattern'].includes(pattern.type) ||
+                !patternHasObjectRest(pattern)) {
                 return null;
             }
             const collector = {
@@ -680,6 +855,13 @@ function sanitizeModernScript(code) {
                 parts.push(lowered.patternText + ' = ' + sourceText);
             }
             for (const nested of lowered.nested || []) {
+                if (nested.pattern && nested.pattern.type === 'ObjectPattern') {
+                    const nestedParts = buildObjectPatternRestParts(nested.pattern,
+                        nested.source, options);
+                    if (!nestedParts) return null;
+                    parts.push(...nestedParts);
+                    continue;
+                }
                 const nestedLowered = lowerObjectRestPattern(nested.pattern, options);
                 if (!nestedLowered) return null;
                 const nestedParts = buildLoweredObjectRestParts(nestedLowered, nested.source, options);
@@ -707,12 +889,17 @@ function sanitizeModernScript(code) {
             }
             if (patternHasObjectRest(declaration.id)) {
                 if (!declaration.init) return null;
-                const lowered = lowerObjectRestPattern(declaration.id);
-                if (!lowered) return null;
                 const init = sanitizeExpression(declaration.init);
                 if (init === null) return null;
                 const srcTemp = allocateTempName();
-                const boundParts = buildLoweredObjectRestParts(lowered, srcTemp, {});
+                let boundParts = null;
+                if (declaration.id.type === 'ObjectPattern') {
+                    boundParts = buildObjectPatternRestParts(declaration.id, srcTemp, {});
+                } else {
+                    const lowered = lowerObjectRestPattern(declaration.id);
+                    boundParts = lowered
+                        ? buildLoweredObjectRestParts(lowered, srcTemp, {}) : null;
+                }
                 if (!boundParts) return null;
                 return [srcTemp + ' = ' + init, ...boundParts].join(', ');
             }
@@ -839,14 +1026,18 @@ function sanitizeModernScript(code) {
                     const declarations = node.left.declarations || [];
                     if (declarations.length === 1 && declarations[0] &&
                         patternHasObjectRest(declarations[0].id) && !declarations[0].init) {
-                        const lowered = lowerObjectRestPattern(declarations[0].id);
-                        if (lowered) {
-                            const synthetic = allocateTempName();
-                            const parts = buildLoweredObjectRestParts(lowered, synthetic, {});
-                            if (parts) {
-                                leftText = node.left.kind + ' ' + synthetic;
-                                restPrelude = node.left.kind + ' ' + parts.join(', ') + ';';
-                            }
+                        const synthetic = allocateTempName();
+                        let parts = null;
+                        if (declarations[0].id.type === 'ObjectPattern') {
+                            parts = buildObjectPatternRestParts(declarations[0].id, synthetic, {});
+                        } else {
+                            const lowered = lowerObjectRestPattern(declarations[0].id);
+                            parts = lowered
+                                ? buildLoweredObjectRestParts(lowered, synthetic, {}) : null;
+                        }
+                        if (parts) {
+                            leftText = node.left.kind + ' ' + synthetic;
+                            restPrelude = node.left.kind + ' ' + parts.join(', ') + ';';
                         }
                     } else if (declarations.length === 1) {
                         const sanitizedDeclaration = sanitizeDeclarator(declarations[0]);
@@ -856,16 +1047,21 @@ function sanitizeModernScript(code) {
                     }
                 } else if (node.left && node.left.type !== 'Identifier') {
                     if (patternHasObjectRest(node.left)) {
-                        const lowered = lowerObjectRestPattern(node.left,
-                            {requirePrefixTemps: true});
-                        if (lowered) {
-                            const synthetic = allocateNullishTemp();
-                            const parts = buildLoweredObjectRestParts(lowered, synthetic,
+                        const synthetic = allocateNullishTemp();
+                        let parts = null;
+                        if (node.left.type === 'ObjectPattern') {
+                            parts = buildObjectPatternRestParts(node.left, synthetic,
                                 {requirePrefixTemps: true});
-                            if (parts) {
-                                leftText = synthetic;
-                                restPrelude = parts.map(part => wrapExpression(part)).join(', ') + ';';
-                            }
+                        } else {
+                            const lowered = lowerObjectRestPattern(node.left,
+                                {requirePrefixTemps: true});
+                            parts = lowered
+                                ? buildLoweredObjectRestParts(lowered, synthetic,
+                                    {requirePrefixTemps: true}) : null;
+                        }
+                        if (parts) {
+                            leftText = synthetic;
+                            restPrelude = parts.map(part => wrapExpression(part)).join(', ') + ';';
                         }
                     } else {
                         const pattern = sanitizePattern(node.left);
@@ -898,15 +1094,18 @@ function sanitizeModernScript(code) {
                         typeof node.handler.start === 'number') {
                         let replacement = null;
                         if (patternHasObjectRest(node.handler.param) &&
-                            node.handler.param.type === 'ObjectPattern') {
-                            const lowered = lowerObjectRestPattern(node.handler.param);
-                            if (lowered) {
-                                const synthetic = allocateTempName();
-                                const declarations = buildLoweredObjectRestParts(lowered, synthetic, {});
-                                if (declarations) {
-                                    catchPrelude = 'var ' + declarations.join(', ') + ';';
-                                    replacement = synthetic;
-                                }
+                            ['ObjectPattern', 'ArrayPattern'].includes(node.handler.param.type)) {
+                            const synthetic = allocateTempName();
+                            const declarations = node.handler.param.type === 'ObjectPattern'
+                                ? buildObjectPatternRestParts(node.handler.param, synthetic, {})
+                                : (() => {
+                                    const lowered = lowerObjectRestPattern(node.handler.param);
+                                    return lowered
+                                        ? buildLoweredObjectRestParts(lowered, synthetic, {}) : null;
+                                })();
+                            if (declarations) {
+                                catchPrelude = 'let ' + declarations.join(', ') + ';';
+                                replacement = synthetic;
                             }
                         }
                         if (replacement === null) replacement = sanitizePattern(node.handler.param);

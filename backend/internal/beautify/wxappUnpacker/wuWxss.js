@@ -4129,9 +4129,23 @@ function scanStaticStyleCalls(code, options = {}) {
             invalidateObjectLocals(context, target.objectValue, target.baseName);
         }
     };
+    const memberDeleteResult = ref => {
+        const target = normalizeMemberReference(ref);
+        if (!target) return null;
+        if (target.kind === 'immutable') return infoFromConstantValue(true);
+        if (target.kind === 'unknownKey') return null;
+        const descriptor = Object.getOwnPropertyDescriptor(target.objectValue, target.key);
+        if (descriptor) return infoFromConstantValue(Boolean(descriptor.configurable));
+        return infoFromConstantValue(true);
+    };
     const applyMemberCallMutation = (ref, argumentInfos, context) => {
         const target = normalizeMemberReference(ref);
-        if (!target || target.kind !== 'target') return null;
+        if (!target) return null;
+        if (target.kind === 'unknownKey') {
+            invalidateObjectLocals(context, target.objectValue, target.baseName);
+            return null;
+        }
+        if (target.kind !== 'target') return null;
         const objectValue = target.objectValue;
         const key = target.key;
         if (typeof key !== 'string') return null;
@@ -4216,10 +4230,22 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         if (pattern.type === 'AssignmentPattern') {
             let info = initInfo;
+            const assignmentMember = options.assignment && pattern.left &&
+                pattern.left.type === 'MemberExpression';
+            let memberReference = null;
+            if (assignmentMember) {
+                scanGeneratorExpression(pattern.left, context, state);
+                if (state.throws) return;
+                memberReference = state.lastMemberReference;
+            }
             if (info && info.valueKnown && info.value === undefined) {
                 const fallback = scanGeneratorExpression(pattern.right, context, state);
                 if (state.throws) return;
                 info = fallback || null;
+            }
+            if (assignmentMember) {
+                mutateMemberReference(memberReference, info, context);
+                return;
             }
             processPattern(pattern.left, info, context, state, options);
             return;
@@ -4519,7 +4545,10 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         if (expression.type === 'CallExpression') {
             const result = evaluateIifeCall(expression, context);
-            return result && !result.throws ? result.info : null;
+            if (result) return result.throws ? null : result.info;
+            const argumentInfos = (expression.arguments || []).map(argument =>
+                constantLocalInfo(argument, context));
+            return evaluateBuiltinCallValue(expression.callee, argumentInfos, context);
         }
         return null;
     };
@@ -4569,6 +4598,24 @@ function scanStaticStyleCalls(code, options = {}) {
         return makeConstantInfo(true, value, Boolean(value),
             value === null || value === undefined);
     };
+    const evaluateBuiltinCallValue = (callee, argumentInfos, context) => {
+        if (!callee || callee.type !== 'MemberExpression' || callee.computed ||
+            !callee.object || callee.object.type !== 'Identifier' ||
+            !callee.property || callee.property.type !== 'Identifier') return null;
+        if (context && context.localValues && context.localValues.has(callee.object.name)) {
+            return null;
+        }
+        if (callee.object.name !== 'String') return null;
+        const name = callee.property.name;
+        if (name !== 'fromCharCode' && name !== 'fromCodePoint') return null;
+        if (!argumentInfos || argumentInfos.some(info => !info || !info.valueKnown)) return null;
+        try {
+            const value = String[name](...argumentInfos.map(info => info.value));
+            return infoFromConstantValue(value);
+        } catch (error) {
+            return null;
+        }
+    };
     const evaluateIifeCall = (expression, context) => {
         if (!expression || expression.type !== 'CallExpression') return null;
         let callee = expression.callee;
@@ -4588,8 +4635,10 @@ function scanStaticStyleCalls(code, options = {}) {
         if (analysis.throws) return {throws: true, info: null};
         if (analysis.unknown || analysis.returns.length !== 1) return null;
         const returned = analysis.returns[0];
-        const info = returned
-            ? constantLocalInfo(returned, fnContext) : infoFromConstantValue(undefined);
+        if (!returned) return {throws: false, info: infoFromConstantValue(undefined)};
+        const returnedState = {yielded: false, throws: false};
+        const info = scanGeneratorExpression(returned, fnContext, returnedState);
+        if (returnedState.throws) return {throws: true, info: null};
         return {throws: false, info};
     };
     const scanGeneratorExpression = (expression, context, state) => {
@@ -4792,6 +4841,9 @@ function scanStaticStyleCalls(code, options = {}) {
                         if (iife.throws) state.throws = true;
                         return iife.info;
                     }
+                    const builtinValue = evaluateBuiltinCallValue(expression.callee,
+                        argumentInfos, context);
+                    if (builtinValue) return builtinValue;
                     if (expression.callee && expression.callee.type === 'Identifier' &&
                         /^__seewx_rest(?:_\d+)?$/.test(expression.callee.name) &&
                         argumentInfos.length >= 2) {
@@ -4938,7 +4990,9 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (state.throws) return null;
                 if (expression.operator === 'delete') {
                     if (expression.argument && expression.argument.type === 'MemberExpression') {
+                        const deleteResult = memberDeleteResult(state.lastMemberReference);
                         deleteMemberReference(state.lastMemberReference, context);
+                        return deleteResult;
                     }
                     return infoFromConstantValue(true);
                 }
