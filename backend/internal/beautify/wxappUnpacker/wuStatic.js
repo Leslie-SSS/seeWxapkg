@@ -7,6 +7,8 @@ const esprima = require('esprima');
 const babelParser = require('@babel/parser');
 const path = require('path');
 
+let scriptTempCounter = 0;
+
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function parseScript(code) {
@@ -429,21 +431,42 @@ function sanitizeModernScript(code) {
             };
             scanRoot(wrapper.body);
             if (rootShadowed) return content;
-            const blockShadowsArguments = block => {
-                for (const statement of block.body || []) {
-                    if (!statement) continue;
-                    if (statement.type === 'VariableDeclaration' && statement.kind !== 'var') {
-                        for (const declaration of statement.declarations || []) {
-                            if (declaration && declaration.id &&
-                                collectBoundPatternNames(declaration.id).has('arguments')) {
-                                return true;
-                            }
+            const statementShadowsArguments = statement => {
+                if (!statement) return false;
+                if (statement.type === 'VariableDeclaration' && statement.kind !== 'var') {
+                    for (const declaration of statement.declarations || []) {
+                        if (declaration && declaration.id &&
+                            collectBoundPatternNames(declaration.id).has('arguments')) {
+                            return true;
                         }
                     }
-                    if ((statement.type === 'ClassDeclaration' ||
-                        statement.type === 'FunctionDeclaration') &&
-                        statement.id && statement.id.type === 'Identifier' &&
-                        statement.id.name === 'arguments') return true;
+                }
+                if ((statement.type === 'ClassDeclaration' ||
+                    statement.type === 'FunctionDeclaration') &&
+                    statement.id && statement.id.type === 'Identifier' &&
+                    statement.id.name === 'arguments') return true;
+                return false;
+            };
+            const blockShadowsArguments = block => {
+                for (const statement of block.body || []) {
+                    if (statementShadowsArguments(statement)) return true;
+                }
+                return false;
+            };
+            const switchShadowsArguments = node => {
+                for (const switchCase of node.cases || []) {
+                    for (const statement of switchCase.consequent || []) {
+                        if (statementShadowsArguments(statement)) return true;
+                    }
+                }
+                return false;
+            };
+            const forHeadShadowsArguments = node => {
+                const left = node.type === 'ForStatement' ? node.init : node.left;
+                if (!left || left.type !== 'VariableDeclaration' || left.kind === 'var') return false;
+                for (const declaration of left.declarations || []) {
+                    if (declaration && declaration.id &&
+                        collectBoundPatternNames(declaration.id).has('arguments')) return true;
                 }
                 return false;
             };
@@ -451,7 +474,34 @@ function sanitizeModernScript(code) {
                 for (const param of node.params || []) {
                     if (param && collectBoundPatternNames(param).has('arguments')) return true;
                 }
-                return false;
+                const scan = current => {
+                    if (!current || typeof current !== 'object') return false;
+                    if (Array.isArray(current)) return current.some(scan);
+                    if (current.type === 'FunctionDeclaration') {
+                        return Boolean(current.id && current.id.type === 'Identifier' &&
+                            current.id.name === 'arguments');
+                    }
+                    if (current.type === 'FunctionExpression' ||
+                        current.type === 'ArrowFunctionExpression' ||
+                        current.type === 'ObjectMethod' || current.type === 'ClassMethod' ||
+                        current.type === 'ClassPrivateMethod' || current.type === 'ClassDeclaration' ||
+                        current.type === 'ClassExpression') return false;
+                    if (current.type === 'VariableDeclaration' && current.kind === 'var') {
+                        for (const declaration of current.declarations || []) {
+                            if (declaration && declaration.id &&
+                                collectBoundPatternNames(declaration.id).has('arguments')) {
+                                return true;
+                            }
+                        }
+                    }
+                    for (const childKey of Object.keys(current)) {
+                        if (childKey === 'loc' || childKey === 'range' || childKey === 'start' ||
+                            childKey === 'end' || childKey === 'type') continue;
+                        if (scan(current[childKey])) return true;
+                    }
+                    return false;
+                };
+                return scan(node.body);
             };
             const replacements = new Map();
             const visit = (node, parent, key, shadowed) => {
@@ -462,19 +512,58 @@ function sanitizeModernScript(code) {
                 }
                 const type = node.type;
                 if (type === 'FunctionDeclaration' || type === 'FunctionExpression' ||
-                    type === 'ObjectMethod' || type === 'ClassMethod' ||
-                    type === 'ClassPrivateMethod' || type === 'ClassDeclaration' ||
-                    type === 'ClassExpression') return;
+                    type === 'ClassMethod' || type === 'ClassPrivateMethod') return;
                 if (type === 'ArrowFunctionExpression') {
                     if (arrowBindsArguments(node)) return;
                     for (const param of node.params || []) visit(param, node, 'params', shadowed);
                     if (node.body) visit(node.body, node, 'body', shadowed);
                     return;
                 }
+                if (type === 'ObjectMethod') {
+                    if (node.computed && node.key) visit(node.key, node, 'key', shadowed);
+                    return;
+                }
+                if (type === 'ClassDeclaration' || type === 'ClassExpression') {
+                    if (node.superClass) visit(node.superClass, node, 'superClass', shadowed);
+                    if (node.body) {
+                        for (const element of node.body.body || []) {
+                            if (element && element.computed && element.key) {
+                                visit(element.key, element, 'key', shadowed);
+                            }
+                        }
+                    }
+                    return;
+                }
                 if (type === 'BlockStatement') {
                     const nextShadowed = shadowed || blockShadowsArguments(node);
                     for (const statement of node.body || []) {
                         visit(statement, node, 'body', nextShadowed);
+                    }
+                    return;
+                }
+                if (type === 'ForStatement') {
+                    const nextShadowed = shadowed || forHeadShadowsArguments(node);
+                    if (node.init) visit(node.init, node, 'init', nextShadowed);
+                    if (node.test) visit(node.test, node, 'test', nextShadowed);
+                    if (node.update) visit(node.update, node, 'update', nextShadowed);
+                    if (node.body) visit(node.body, node, 'body', nextShadowed);
+                    return;
+                }
+                if (type === 'ForInStatement' || type === 'ForOfStatement') {
+                    const nextShadowed = shadowed || forHeadShadowsArguments(node);
+                    if (node.right) visit(node.right, node, 'right', shadowed);
+                    if (node.left) visit(node.left, node, 'left', nextShadowed);
+                    if (node.body) visit(node.body, node, 'body', nextShadowed);
+                    return;
+                }
+                if (type === 'SwitchStatement') {
+                    if (node.discriminant) visit(node.discriminant, node, 'discriminant', shadowed);
+                    const nextShadowed = shadowed || switchShadowsArguments(node);
+                    for (const switchCase of node.cases || []) {
+                        if (switchCase.test) visit(switchCase.test, switchCase, 'test', nextShadowed);
+                        for (const statement of switchCase.consequent || []) {
+                            visit(statement, switchCase, 'consequent', nextShadowed);
+                        }
                     }
                     return;
                 }
@@ -576,8 +665,7 @@ function sanitizeModernScript(code) {
                     aliasDeclarations.push('var ' + argsAlias + ' = arguments;');
                     const generatorContent = rewriteArgumentsReferences(content, argsAlias);
                     const prefix = (isAsync ? 'async ' : '') + 'function*()';
-                    const call = '(' + prefix + '{' + generatorContent +
-                        '}).apply(this, arguments)';
+                    const call = '(' + prefix + '{' + generatorContent + '}).call(this)';
                     invocation = 'yield* ' + call;
                 } else {
                     const prefix = isAsync ? 'async ' : '';
@@ -594,15 +682,14 @@ function sanitizeModernScript(code) {
         const quoteString = text => JSON.stringify(text)
             .replace(/\u2028/g, '\\u2028')
             .replace(/\u2029/g, '\\u2029');
-        let nullishTempCounter = 0;
         const nullishTempNames = [];
         const allocatedTempNames = new Set();
         const prefixInitializers = new Map();
         const allocateTempName = () => {
             let name;
             do {
-                name = '__seewx_nc_' + nullishTempCounter;
-                nullishTempCounter += 1;
+                name = '__seewx_nc_' + scriptTempCounter;
+                scriptTempCounter += 1;
             } while (code.includes(name) || allocatedTempNames.has(name));
             allocatedTempNames.add(name);
             return name;
@@ -842,6 +929,36 @@ function sanitizeModernScript(code) {
                     const right = sanitizeExpression(node.right);
                     if (pattern === null || right === null) return null;
                     return wrapExpression(pattern + ' = ' + wrapExpression(right));
+                }
+                if ((node.operator === '||=' || node.operator === '&&=' || node.operator === '??=') &&
+                    node.left && node.left.type === 'MemberExpression' &&
+                    node.left.object && node.left.object.type === 'Super') {
+                    const valueTemp = allocateNullishTemp();
+                    let keySetup = null;
+                    let access;
+                    if (node.left.computed) {
+                        const keyTemp = allocateNullishTemp();
+                        const keyExpression = sanitizeExpression(node.left.property) || modernPlaceholder;
+                        keySetup = '(' + keyTemp + ' = ' + wrapExpression(keyExpression) + ')';
+                        access = 'super[' + keyTemp + ']';
+                    } else {
+                        access = 'super.' + code.slice(node.left.property.start, node.left.property.end);
+                    }
+                    const right = sanitizeExpression(node.right) || modernPlaceholder;
+                    let result;
+                    if (node.operator === '||=') {
+                        result = '((' + valueTemp + ' = ' + access + ') || (' +
+                            access + ' = ' + wrapExpression(right) + '))';
+                    } else if (node.operator === '&&=') {
+                        result = '((' + valueTemp + ' = ' + access + ') && (' +
+                            access + ' = ' + wrapExpression(right) + '))';
+                    } else {
+                        result = '(((' + valueTemp + ' = ' + access + ') !== null && ' +
+                            valueTemp + ' !== void 0) ? ' + valueTemp + ' : (' +
+                            access + ' = ' + wrapExpression(right) + '))';
+                    }
+                    if (keySetup) result = '(' + keySetup + ', ' + result + ')';
+                    return wrapExpression(result);
                 }
                 if ((node.operator === '||=' || node.operator === '&&=' || node.operator === '??=') &&
                     node.left && node.left.type === 'MemberExpression') {

@@ -5745,3 +5745,62 @@ test('round90: arguments shadowing in arrows/blocks, template semantics, class s
     }
   }
 });
+
+test('round91: arguments shadowing in loop/switch/arrow scope, computed outer keys, wrapper arguments, cross-script temps, and closure layer sync', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    "function* f({x,...r}) { var out=[]; for (let arguments = 0; arguments < 2; arguments++) out.push(arguments); yield out.join(','); } return f({x:1}).next().value;",
+    "function* f({x,...r}) { switch (1) { case 1: let arguments = 7; yield arguments; } } return f({x:1}).next().value;",
+    "function* f({x,...r}) { var g = () => { var arguments = 5; return arguments; }; yield g(); } return f({x:1}).next().value;",
+    "function* f({x,...r}) { var g = () => { if (true) { function arguments(){return 9;} } return arguments(); }; yield g(); } return f({x:1}).next().value;",
+    "function* f({x,...r}) { var a=arguments; var o = { [arguments===a?'same':'diff'](){return 1;} }; yield Object.keys(o).join(','); } return f({x:1}).next().value;",
+    "class Base{constructor(){this.k=1;}} class Other{constructor(){this.k=2;}} function* f({x,...r}) { var a=arguments; class C extends (arguments===a?Base:Other) {} yield new C().k; } return f({x:1}).next().value;",
+    "function* f({x,...r}) { var a=arguments; class C { [arguments===a?'same':'diff'](){return 1;} } yield Object.getOwnPropertyNames(C.prototype).join(','); } return f({x:1}).next().value;",
+    "function* f({a,...r}, arguments) { yield 1; } return f({a:1}, 9).next().value;",
+    "function* f({a,...r}, arguments) { yield arguments; } return f({a:1}, 9).next().value;",
+    "function* f({arguments,...r}) { yield arguments; } return f({arguments:8,r:1}).next().value;",
+    "class B{}; class A extends B{ m(){ this.x=0; super.x ??= 4; return this.x; } } return new A().m();",
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const combined = combineParseableScripts([
+    "globalThis.f = function(){ return tag`one${1 ?? 2}`; };",
+    "globalThis.tag = function(s){ return s[0]; }; globalThis.g = function(){ return tag`two${3 ?? 4}`; };",
+  ]);
+  assert.deepEqual(new Function(combined + '; return [f(), g()];')(), ['one', 'two']);
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('var g=1;var D=function(){return 0;};var r=(function(){var g=2;D();return g;})();return r===2?1:(yield 1);'), /^\.after\{\}$/],
+    [loop('var C=(function(){var g=1;return function(){g=(window.unknown ? 0 : 0);var D=function(){};D();return g;};})();var R=C();return R?1:(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var C=(function(){var g=1;var D=function(){};return function(){(function(){g=(window.unknown ? 0 : 0);})();D();return g;};})();var R=C();return R?1:(yield 1);'), /^\.body\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round91-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

@@ -4760,6 +4760,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 handled.add(name);
                 if (ownLocals.has(name)) continue;
                 if (frame.localValues.has(name)) layer.map.set(name, frame.localValues.get(name));
+                else layer.map.delete(name);
             }
         }
         const base = frame.baseOuterValues;
@@ -4877,6 +4878,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (layer && layer.map) {
                         for (const key of layer.map.keys()) allKeys.add(key);
                     }
+                    if (layer && layer.locals) {
+                        for (const key of layer.locals) allKeys.add(key);
+                    }
                 }
                 for (const key of allKeys) {
                     let assigned = false;
@@ -4910,7 +4914,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                 }
             }
-            const inheritedIifeScopes = calleeClosureLayers && calleeClosureLayers.length > 0
+            const inheritedIifeScopes = calleeClosureLayers
                 ? calleeClosureLayers
                 : (context && context.isIifeScope && context.iifeScopes
                     ? context.iifeScopes : []);
