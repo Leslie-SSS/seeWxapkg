@@ -4963,6 +4963,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!targetValues) return;
                 const mergeNames = new Set(targetValues.keys());
                 for (const name of fnContext.baseBindingNames || []) mergeNames.add(name);
+                for (const name of fnContext.localValues.keys()) mergeNames.add(name);
                 for (const name of mergeNames) {
                     if (isLocalName(name)) continue;
                     if (capturedKeys && !capturedKeys.has(name)) continue;
@@ -5690,7 +5691,23 @@ function scanStaticStyleCalls(code, options = {}) {
         const generatorContext = {
             ...context,
             localValues: new Map(context.localValues || []),
+            localBindingNames: new Set(context.localBindingNames || []),
         };
+        for (const statement of fn.body && fn.body.type === 'BlockStatement'
+            ? fn.body.body || [] : []) {
+            if (!statement) continue;
+            if (statement.type === 'VariableDeclaration' && statement.kind !== 'var') {
+                for (const declaration of statement.declarations || []) {
+                    if (!declaration || !declaration.id) continue;
+                    for (const name of collectPatternNames(declaration.id, [])) {
+                        generatorContext.localBindingNames.add(name);
+                    }
+                }
+            } else if (statement.type === 'ClassDeclaration' && statement.id &&
+                statement.id.type === 'Identifier') {
+                generatorContext.localBindingNames.add(statement.id.name);
+            }
+        }
         for (const param of fn.params || []) {
             if (!param) continue;
             if (param.type === 'Identifier') {

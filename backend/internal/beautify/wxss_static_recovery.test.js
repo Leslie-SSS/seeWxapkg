@@ -3879,7 +3879,7 @@ test('round53: rest shadowing, template terminators, statement preservation, and
     '(function({a, ..._C}) { _C["./evil.wxss"] = [".",[1],"evil{}"]; })({a:1});',
   ].join('\n');
   const restSanitized = combineParseableScripts([restSource]);
-  assert.match(restSanitized, /function\(__seewx_nc_\d+\) \{var __seewx_nc_\d+ = __seewx_nc_\d+\["a"\], a = __seewx_nc_\d+, _C = __seewx_rest\(/);
+  assert.match(restSanitized, /function\(__seewx_nc_\d+(?:, \.\.\.__seewx_nc_\d+)?\) \{var __seewx_nc_\d+ = __seewx_nc_\d+\["a"\], a = __seewx_nc_\d+, _C = __seewx_rest\(/);
   assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(restSanitized)).sort(), ['./page.wxss']);
 
   for (const terminator of ['\u2028', '\u2029']) {
@@ -5827,6 +5827,75 @@ test('round92: generator arguments fallback, super methods, loop-head TDZ, short
   ];
   for (const [body, expect] of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round92-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
+
+test('round93: generator lexical ambient names, frame sync, body/param separation with super, arguments semantics, and cross-script names', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    'class B { m(){ return 1; } } class A extends B { *m({x,...r}) { yield typeof x + ":" + super.m(); function x(){ return 5; } } } return new A().m({x:1}).next().value;',
+    'class B { m(){ return 1; } } class A extends B { *m({x,...r}, y) { yield typeof x + ":" + super.m(); function x(){ return 5; } } } return new A().m({x:1}, 2).next().value;',
+    'class B { m(){ return 1; } } function* f({x,...r}) { class C extends B { m(){ return super.m(); } } yield typeof x + ":" + new C().m(); function x(){ return 5; } } return f({x:1}).next().value;',
+    'function* f({a,...r}) { yield eval("arguments") === arguments; } return f({a:1}).next().value;',
+    'function* f({a,...r}, arguments) { yield eval("arguments"); } return f({a:1}, 9).next().value;',
+    'function* f({x = (arguments[0] = 5, 1), ...r}) { yield [x, r.y].join(","); } return f({y:2}).next().value;',
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const throwCases = [
+    'class B { m(){ return 1; } } function* f({x,...r}, z = y) { class C extends B { m(){ return super.m(); } } yield [typeof z, z === undefined, new C().m()].join(","); var y = 5; } return f({x:1}).next().value;',
+  ];
+  for (const source of throwCases) {
+    assert.throws(() => new Function(combineParseableScripts([source]))(), /y is not defined/);
+    assert.throws(() => new Function(source)(), /y is not defined/);
+  }
+  const calleeSource = "function* f({x,...r}) { yield arguments.callee === f; } return f({x:1}).next().value;";
+  assert.throws(() => new Function(combineParseableScripts([calleeSource]))(), /callee/);
+  assert.throws(() => new Function(calleeSource)(), /callee/);
+  const combinedTemp = combineParseableScripts([
+    'globalThis.f = function(){ return tag`one${1 ?? 2}`; }; globalThis.tag = function(s){ return s[0]; };',
+    'var __seewx_nc_0 = "boom";',
+  ]);
+  assert.equal(new Function(combinedTemp + '; return f();')(), 'one');
+  const combinedHelper = combineParseableScripts([
+    'globalThis.f2 = function({a,...r}){ return r.b; };',
+    'var __seewx_rest = 5;',
+  ]);
+  assert.equal(new Function(combinedHelper + '; return f2({b:2});')(), 2);
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('let g=1; g=window.unknown; var f=function(){ g=0; }; f(); return g ? (yield 1) : 0;'), /^\.after\{\}$/],
+    [loop('var r=(function(){ var g=1; (function(){ g=window.unknown; (function(){ g=0; })(); })(); return g; })(); return r ? (yield 1) : 0;'), /^\.after\{\}$/],
+    [loop('var r=(function(){ let g=1; (function(){ g=window.unknown; (function(){ g=0; })(); })(); return g; })(); return r ? (yield 1) : 0;'), /^\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round93-'));
     fs.writeFileSync(path.join(directory, 'page-frame.html'), [
       '<html><head><script>',
       'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
