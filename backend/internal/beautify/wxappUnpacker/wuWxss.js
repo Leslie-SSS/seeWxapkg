@@ -3953,8 +3953,15 @@ function scanStaticStyleCalls(code, options = {}) {
     const functionContext = (fn, inherited) => {
         const lexical = functionTopLevelLexicalUndefined(fn);
         const parameterNames = new Set();
+        const localValues = new Map();
         for (const param of fn.params || []) {
             for (const name of collectPatternNames(param, [])) parameterNames.add(name);
+            if (param && param.type === 'Identifier') {
+                localValues.set(param.name, makeConstantInfo(true, undefined, false, true));
+            } else if (param && param.type === 'RestElement' && param.argument &&
+                param.argument.type === 'Identifier') {
+                localValues.set(param.argument.name, makeConstantInfo(true, [], true, false));
+            }
         }
         return {
             undefinedShadowed: Boolean((inherited && inherited.undefinedShadowed) ||
@@ -3962,15 +3969,16 @@ function scanStaticStyleCalls(code, options = {}) {
             undefinedLexical: lexical,
             undefinedLexicalInitialized: false,
             parameterNames,
-            localValues: new Map(),
+            localValues,
         };
     };
     const isDefinitelyNullishExpression = (expression, context = {}) => {
         if (!expression) return false;
-        if (expression.type === 'Identifier' && expression.name === 'undefined') {
-            if (context.localValues && context.localValues.has('undefined')) {
-                return Boolean(context.localValues.get('undefined').nullish);
+        if (expression.type === 'Identifier') {
+            if (context.localValues && context.localValues.has(expression.name)) {
+                return Boolean(context.localValues.get(expression.name).nullish);
             }
+            if (expression.name !== 'undefined') return false;
             if (context.undefinedShadowed) return false;
             if (context.undefinedLexical) return false;
             return true;
@@ -4283,19 +4291,6 @@ function scanStaticStyleCalls(code, options = {}) {
             const explicitKeys = new Set();
             let explicitKeysComplete = true;
             for (const property of pattern.properties || []) {
-                if (!property || property.type === 'RestElement') continue;
-                if (property.computed) {
-                    const keyInfo = constantLocalInfo(property.key, context);
-                    const key = normalizeConstantPropertyKey(keyInfo);
-                    if (key === null) explicitKeysComplete = false;
-                    else explicitKeys.add(key);
-                } else if (property.key) {
-                    if (property.key.type === 'Identifier') explicitKeys.add(property.key.name);
-                    else if (property.key.type === 'Literal') explicitKeys.add(String(property.key.value));
-                    else explicitKeysComplete = false;
-                }
-            }
-            for (const property of pattern.properties || []) {
                 if (!property) continue;
                 if (property.type === 'RestElement') {
                     let restInfo = null;
@@ -4317,9 +4312,15 @@ function scanStaticStyleCalls(code, options = {}) {
                     const keyInfo = scanGeneratorExpression(property.key, context, state);
                     if (state.throws) return;
                     key = normalizeConstantPropertyKey(keyInfo);
+                    if (key === null) explicitKeysComplete = false;
+                    else explicitKeys.add(key);
                 } else if (property.key) {
                     if (property.key.type === 'Identifier') key = property.key.name;
                     else if (property.key.type === 'Literal') key = String(property.key.value);
+                    if (key === null) explicitKeysComplete = false;
+                    else explicitKeys.add(key);
+                } else {
+                    explicitKeysComplete = false;
                 }
                 let valueInfo = null;
                 if (initInfo && initInfo.valueKnown) {
@@ -4374,6 +4375,9 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const constantLocalInfo = (expression, context = {}) => {
         if (!expression) return null;
+        if (expression.type === 'SpreadElement') {
+            return constantLocalInfo(expression.argument, context);
+        }
         if (expression.type === 'Literal') {
             const value = expression.value;
             return makeConstantInfo(true, value, Boolean(value), value === null || value === undefined);
@@ -4573,7 +4577,10 @@ function scanStaticStyleCalls(code, options = {}) {
             if (result) return result.throws ? null : result.info;
             const argumentInfos = (expression.arguments || []).map(argument =>
                 constantLocalInfo(argument, context));
-            return evaluateBuiltinCallValue(expression.callee, argumentInfos, context);
+            const expanded = expandCallArguments(expression.arguments || [], argumentInfos);
+            if (expanded === null) return null;
+            const builtin = evaluateBuiltinCallValue(expression.callee, expanded, context);
+            return builtin ? (builtin.throws ? null : builtin.info) : null;
         }
         return null;
     };
@@ -4637,19 +4644,44 @@ function scanStaticStyleCalls(code, options = {}) {
         if (!argumentInfos || argumentInfos.some(info => !info || !info.valueKnown)) return null;
         try {
             const value = String[name](...argumentInfos.map(info => info.value));
-            return infoFromConstantValue(value);
+            return {throws: false, info: infoFromConstantValue(value)};
         } catch (error) {
-            return null;
+            return {throws: true, info: null};
         }
+    };
+    const expandCallArguments = (argumentNodes, argumentInfos) => {
+        if (!Array.isArray(argumentNodes) || !Array.isArray(argumentInfos)) return [];
+        const expanded = [];
+        for (let index = 0; index < argumentNodes.length; index += 1) {
+            const node = argumentNodes[index];
+            const info = argumentInfos[index];
+            if (node && node.type === 'SpreadElement') {
+                if (!info || !info.valueKnown) return null;
+                if (Array.isArray(info.value)) {
+                    for (const value of info.value) expanded.push(infoFromConstantValue(value));
+                } else if (typeof info.value === 'string') {
+                    for (const value of Array.from(info.value)) {
+                        expanded.push(infoFromConstantValue(value));
+                    }
+                } else {
+                    return null;
+                }
+            } else {
+                expanded.push(info);
+            }
+        }
+        return expanded;
     };
     const activeIifeCalls = new Set();
     const evaluateIifeCall = (expression, context) => {
         if (!expression || expression.type !== 'CallExpression') return null;
         let callee = expression.callee;
+        let calleeClosure = null;
         if (!callee) return null;
         if (callee.type === 'Identifier' && context.localValues) {
             const calleeInfo = context.localValues.get(callee.name);
             callee = calleeInfo && calleeInfo.fn ? calleeInfo.fn : null;
+            calleeClosure = calleeInfo && calleeInfo.closure ? calleeInfo.closure : null;
         }
         if (!callee || !['FunctionExpression', 'ArrowFunctionExpression'].includes(callee.type)) {
             return null;
@@ -4662,7 +4694,7 @@ function scanStaticStyleCalls(code, options = {}) {
         try {
             const outerValues = context && context.localValues ? context.localValues : null;
             const fnContext = functionContext(callee, context);
-            fnContext.localValues = new Map(outerValues || []);
+            fnContext.localValues = new Map(calleeClosure || outerValues || []);
             const localNames = new Set();
             if (callee.body && callee.body.type === 'BlockStatement') {
                 for (const statement of callee.body.body || []) {
@@ -4677,6 +4709,9 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                 }
             }
+            for (const name of localNames) {
+                fnContext.localValues.set(name, infoFromConstantValue(undefined));
+            }
             const mergeOuterValues = () => {
                 if (!outerValues) return;
                 for (const name of Array.from(outerValues.keys())) {
@@ -4686,10 +4721,17 @@ function scanStaticStyleCalls(code, options = {}) {
                     else outerValues.delete(name);
                 }
             };
+            const attachClosure = info => {
+                if (info && info.fn && !info.closure) {
+                    info.closure = new Map(fnContext.localValues);
+                }
+                return info;
+            };
             const state = {yielded: false, throws: false};
             if (!callee.body) return null;
             if (callee.body.type !== 'BlockStatement') {
                 const info = scanGeneratorExpression(callee.body, fnContext, state);
+                attachClosure(info);
                 mergeOuterValues();
                 if (state.throws) return {throws: true, info: null};
                 return {throws: false, info};
@@ -4707,6 +4749,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     let info;
                     if (!statement.argument) info = infoFromConstantValue(undefined);
                     else info = scanGeneratorExpression(statement.argument, fnContext, state);
+                    attachClosure(info);
                     mergeOuterValues();
                     if (state.throws) return {throws: true, info: null};
                     return {throws: false, info};
@@ -4861,14 +4904,23 @@ function scanStaticStyleCalls(code, options = {}) {
                     ? state.lastMemberReference : null;
                 const rightInfo = scanGeneratorExpression(expression.right, context, state);
                 if (state.throws) return null;
+                const compoundOperator = ['||=', '&&=', '??='].includes(expression.operator)
+                    ? null : (expression.operator.length > 1
+                        ? expression.operator.slice(0, -1) : null);
                 if (context.localValues && expression.left && expression.left.type === 'MemberExpression') {
-                    const operator = expression.operator.length > 1 ? expression.operator.slice(0, -1) : null;
-                    const updated = operator
-                        ? binaryConstantInfo(operator, leftInfo, rightInfo) : null;
+                    const updated = compoundOperator
+                        ? binaryConstantInfo(compoundOperator, leftInfo, rightInfo) : null;
                     mutateMemberReference(leftReference, updated, context);
+                    return updated;
                 }
                 if (!state.throws && context.localValues && expression.left &&
                     expression.left.type === 'Identifier') {
+                    const updated = compoundOperator
+                        ? binaryConstantInfo(compoundOperator, leftInfo, rightInfo) : null;
+                    if (updated) {
+                        context.localValues.set(expression.left.name, updated);
+                        return updated;
+                    }
                     context.localValues.delete(expression.left.name);
                 }
                 return null;
@@ -4960,9 +5012,14 @@ function scanStaticStyleCalls(code, options = {}) {
                         if (iife.throws) state.throws = true;
                         return iife.info;
                     }
-                    const builtinValue = evaluateBuiltinCallValue(expression.callee,
-                        argumentInfos, context);
-                    if (builtinValue) return builtinValue;
+                    const expandedArguments = expandCallArguments(
+                        expression.arguments || [], argumentInfos);
+                    const builtinResult = expandedArguments === null ? null
+                        : evaluateBuiltinCallValue(expression.callee, expandedArguments, context);
+                    if (builtinResult) {
+                        if (builtinResult.throws) state.throws = true;
+                        return builtinResult.info;
+                    }
                     if (expression.callee && expression.callee.type === 'Identifier' &&
                         /^__seewx_rest(?:_\d+)?$/.test(expression.callee.name) &&
                         argumentInfos.length >= 2) {
@@ -5013,7 +5070,11 @@ function scanStaticStyleCalls(code, options = {}) {
                         return infoFromConstantValue(rest);
                     }
                     if (expression.callee && expression.callee.type === 'MemberExpression') {
-                        return applyMemberCallMutation(calleeReference, argumentInfos, context);
+                        if (expandedArguments === null) {
+                            mutateMemberReference(calleeReference, null, context);
+                            return null;
+                        }
+                        return applyMemberCallMutation(calleeReference, expandedArguments, context);
                     }
                 }
                 return null;

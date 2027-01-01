@@ -243,7 +243,7 @@ function sanitizeModernScript(code) {
                             valid = false;
                             break;
                         }
-                        statements.push('var ' + bindParts.join(', ') + ';');
+                        statements.push('let ' + bindParts.join(', ') + ';');
                         continue;
                     }
                     let target = param;
@@ -265,7 +265,7 @@ function sanitizeModernScript(code) {
                         valid = false;
                         break;
                     }
-                    statements.push('var ' + bindParts.join(', ') + ';');
+                    statements.push('let ' + bindParts.join(', ') + ';');
                     let paramText = synthetic;
                     if (index === lengthCount && defaultText !== null) {
                         paramText += ' = void 0';
@@ -281,6 +281,7 @@ function sanitizeModernScript(code) {
                         header: splice(header),
                         blockHeader: blockHeader !== null ? splice(blockHeader) : null,
                         prelude: statements.join(''),
+                        wrapBody: true,
                     };
                 }
             }
@@ -290,7 +291,21 @@ function sanitizeModernScript(code) {
                 if (!param || typeof param.start !== 'number' || typeof param.end !== 'number') continue;
                 const piece = code.slice(param.start, param.end);
                 let replacement = null;
-                if (patternHasObjectRest(param)) {
+                if (param.type === 'RestElement' && patternHasObjectRest(param.argument)) {
+                    const synthetic = allocateTempName();
+                    const target = param.argument;
+                    const declarations = target.type === 'ObjectPattern'
+                        ? buildObjectPatternRestParts(target, synthetic, {})
+                        : (() => {
+                            const lowered = lowerObjectRestPattern(target);
+                            return lowered
+                                ? buildLoweredObjectRestParts(lowered, synthetic, {}) : null;
+                        })();
+                    if (declarations) {
+                        preludes[index] = 'var ' + declarations.join(', ') + ';';
+                        replacement = '...' + synthetic;
+                    }
+                } else if (patternHasObjectRest(param)) {
                     let target = param;
                     let defaultText = null;
                     if (param.type === 'AssignmentPattern') {
@@ -324,10 +339,20 @@ function sanitizeModernScript(code) {
                         blockHeader.slice(relativeEnd);
                 }
             }
-            return {header, blockHeader, prelude: preludes.filter(Boolean).join('')};
+            const prelude = preludes.filter(Boolean).join('');
+            return {header, blockHeader, prelude, wrapBody: Boolean(prelude)};
         };
         const sanitizeFunctionBody = node => {
             const prepared = prepareFunctionHeader(node);
+            if (prepared.wrapBody) {
+                const innerBody = sanitizeBlockBody(node.body);
+                const content = innerBody.endsWith('}')
+                    ? innerBody.slice(0, -1) : innerBody;
+                const invocation = node.type === 'ArrowFunctionExpression'
+                    ? '(() => {' + content + '})()'
+                    : '(function(){' + content + '}).apply(this, arguments)';
+                return prepared.header + '{' + prepared.prelude + 'return ' + invocation + ';}';
+            }
             return prepared.header + '{' + prepared.prelude + sanitizeBlockBody(node.body);
         };
         const modernPlaceholder = '__seewx_modern__';
@@ -471,6 +496,10 @@ function sanitizeModernScript(code) {
                 if (prepared.prelude) {
                     const arrowHeader = prepared.blockHeader !== null
                         ? prepared.blockHeader : prepared.header;
+                    if (prepared.wrapBody) {
+                        return arrowHeader + '{' + prepared.prelude +
+                            'return (() => ' + wrapExpression(body) + ')();}';
+                    }
                     return arrowHeader + '{' + prepared.prelude +
                         'return ' + wrapExpression(body) + ';}';
                 }
