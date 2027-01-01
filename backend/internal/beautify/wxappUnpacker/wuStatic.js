@@ -986,6 +986,85 @@ function sanitizeModernScript(code) {
             if (!compileObjectPatternParts(pattern, sourceText, options, parts)) return null;
             return parts;
         };
+        const splitBindingAssignmentPart = part => {
+            if (typeof part !== 'string') return null;
+            let depth = 0;
+            let quote = null;
+            for (let index = 0; index < part.length; index += 1) {
+                const ch = part[index];
+                if (quote) {
+                    if (ch === '\\') {
+                        index += 1;
+                        continue;
+                    }
+                    if (ch === quote) quote = null;
+                    continue;
+                }
+                if (ch === '"' || ch === "'" || ch === '`') {
+                    quote = ch;
+                    continue;
+                }
+                if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+                else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+                else if (depth === 0 && ch === ' ' && part.slice(index, index + 3) === ' = ') {
+                    return {
+                        left: part.slice(0, index).trim(),
+                        right: part.slice(index + 3).trim(),
+                    };
+                }
+            }
+            return null;
+        };
+        const parseBindingTargetNames = left => {
+            const trimmed = left.trim();
+            if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) return [trimmed];
+            try {
+                const ast = babelParser.parse('(' + trimmed + ' = null);', {
+                    sourceType: 'script',
+                });
+                const statement = ast.program && ast.program.body && ast.program.body[0];
+                if (statement && statement.type === 'ExpressionStatement' &&
+                    statement.expression && statement.expression.type === 'AssignmentExpression' &&
+                    statement.expression.left) {
+                    return Array.from(collectBoundPatternNames(statement.expression.left));
+                }
+            } catch (error) {
+                return null;
+            }
+            return null;
+        };
+        const transformBindingPartsToVarDeclarators = (parts, bindings) => {
+            const declarators = [];
+            for (const part of parts) {
+                const split = splitBindingAssignmentPart(part);
+                if (!split) {
+                    declarators.push(part);
+                    continue;
+                }
+                const names = parseBindingTargetNames(split.left);
+                if (!names) {
+                    declarators.push(part);
+                    continue;
+                }
+                const bound = names.filter(name => bindings.has(name));
+                const fresh = names.filter(name => !bindings.has(name));
+                if (bound.length === 0) {
+                    declarators.push(split.left + ' = ' + split.right);
+                } else {
+                    for (const name of fresh) declarators.push(name);
+                    const temp = allocateTempName();
+                    declarators.push(temp + ' = (' + split.left + ' = ' + split.right + ')');
+                }
+            }
+            return declarators;
+        };
+        const lowerPatternBindingParts = (pattern, sourceText, options = {}) => {
+            if (pattern.type === 'ObjectPattern') {
+                return buildObjectPatternRestParts(pattern, sourceText, options);
+            }
+            const lowered = lowerObjectRestPattern(pattern, options);
+            return lowered ? buildLoweredObjectRestParts(lowered, sourceText, options) : null;
+        };
         const lowerObjectRestPattern = (pattern, options = {}) => {
             if (!pattern || !['ObjectPattern', 'ArrayPattern'].includes(pattern.type) ||
                 !patternHasObjectRest(pattern)) {
@@ -1128,6 +1207,30 @@ function sanitizeModernScript(code) {
                             }
                         } else if (declaration && declaration.id &&
                             ['ObjectPattern', 'ArrayPattern'].includes(declaration.id.type) &&
+                            patternHasObjectRest(declaration.id) &&
+                            Array.from(collectBoundPatternNames(declaration.id))
+                                .some(name => bindings.has(name))) {
+                            if (!declaration.init) {
+                                valid = false;
+                                break;
+                            }
+                            const init = sanitizeExpression(declaration.init);
+                            if (init === null) {
+                                valid = false;
+                                break;
+                            }
+                            const sourceTemp = allocateTempName();
+                            const parts = lowerPatternBindingParts(declaration.id,
+                                sourceTemp, {});
+                            if (!parts) {
+                                valid = false;
+                                break;
+                            }
+                            const declarators = transformBindingPartsToVarDeclarators(
+                                [sourceTemp + ' = ' + init, ...parts], bindings);
+                            statements.push('var ' + declarators.join(', ') + ';');
+                        } else if (declaration && declaration.id &&
+                            ['ObjectPattern', 'ArrayPattern'].includes(declaration.id.type) &&
                             !patternHasObjectRest(declaration.id) &&
                             Array.from(collectBoundPatternNames(declaration.id))
                                 .some(name => bindings.has(name))) {
@@ -1265,10 +1368,25 @@ function sanitizeModernScript(code) {
                                 }
                                 continue;
                             }
-                            if (!['ObjectPattern', 'ArrayPattern'].includes(id.type) ||
-                                patternHasObjectRest(id)) {
+                            if (!['ObjectPattern', 'ArrayPattern'].includes(id.type)) {
                                 valid = false;
                                 break;
+                            }
+                            if (patternHasObjectRest(id)) {
+                                if (initExpr === null) {
+                                    valid = false;
+                                    break;
+                                }
+                                const sourceTemp = allocateTempName();
+                                const parts = lowerPatternBindingParts(id, sourceTemp, {});
+                                if (!parts) {
+                                    valid = false;
+                                    break;
+                                }
+                                entries.push({kind: 'varParts', parts:
+                                    transformBindingPartsToVarDeclarators(
+                                        [sourceTemp + ' = ' + initExpr, ...parts], bindings)});
+                                continue;
                             }
                             const patternText = sanitizePattern(id);
                             if (patternText === null) {
@@ -1302,7 +1420,8 @@ function sanitizeModernScript(code) {
                         }
                         if (valid) {
                             const needsVarList = entries.some(entry =>
-                                entry.kind === 'varDecl' || entry.kind === 'mixedPattern');
+                                entry.kind === 'varDecl' || entry.kind === 'mixedPattern' ||
+                                entry.kind === 'varParts');
                             if (needsVarList) {
                                 const varParts = [];
                                 for (const entry of entries) {
@@ -1320,6 +1439,8 @@ function sanitizeModernScript(code) {
                                         const temp = allocateTempName();
                                         varParts.push(temp + ' = (' + entry.patternText +
                                             ' = ' + wrapExpression(entry.initExpr) + ')');
+                                    } else if (entry.kind === 'varParts') {
+                                        varParts.push(...entry.parts);
                                     }
                                 }
                                 init = varParts.length > 0 ? 'var ' + varParts.join(', ') : '';
@@ -1393,24 +1514,10 @@ function sanitizeModernScript(code) {
                         }
                         if (parts) {
                             leftText = node.left.kind + ' ' + synthetic;
-                            let transformedParts = parts;
-                            if (node.left.kind === 'var' && bindings && bindings.size > 0) {
-                                transformedParts = [];
-                                for (const part of parts) {
-                                    const eqIndex = part.indexOf(' = ');
-                                    if (eqIndex > 0) {
-                                        const left = part.slice(0, eqIndex).trim();
-                                        if (/^[A-Za-z_$][\w$]*$/.test(left) &&
-                                            bindings.has(left)) {
-                                            const temp = allocateTempName();
-                                            transformedParts.push(temp + ' = (' + left + ' = ' +
-                                                part.slice(eqIndex + 3) + ')');
-                                            continue;
-                                        }
-                                    }
-                                    transformedParts.push(part);
-                                }
-                            }
+                            const transformedParts = node.left.kind === 'var' &&
+                                bindings && bindings.size > 0
+                                ? transformBindingPartsToVarDeclarators(parts, bindings)
+                                : parts;
                             restPrelude = node.left.kind + ' ' +
                                 transformedParts.join(', ') + ';';
                         }
@@ -1445,11 +1552,7 @@ function sanitizeModernScript(code) {
                 }
                 let bodyText = sanitizeNode(node.body, bindings);
                 if (restPrelude) {
-                    if (bodyText.startsWith('{')) {
-                        bodyText = '{' + restPrelude + bodyText.slice(1);
-                    } else {
-                        bodyText = '{' + restPrelude + bodyText + '}';
-                    }
+                    bodyText = '{' + restPrelude + bodyText + '}';
                 }
                 const prefix = node.left
                     ? code.slice(node.start, node.left.start) + leftText + code.slice(node.left.end, node.right.start)

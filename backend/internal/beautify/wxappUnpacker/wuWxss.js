@@ -4010,6 +4010,7 @@ function scanStaticStyleCalls(code, options = {}) {
             localValues.set(name, makeConstantInfo(true, function(){}, true, false));
         }
         const hoistedNames = new Set([...hoisted.varNames, ...hoisted.functionNames]);
+        const localBindingNames = new Set([...parameterNames, ...hoistedNames]);
         return {
             undefinedShadowed: Boolean((inherited && inherited.undefinedShadowed) ||
                 functionVarShadowsUndefined(fn)),
@@ -4017,6 +4018,7 @@ function scanStaticStyleCalls(code, options = {}) {
             undefinedLexicalInitialized: false,
             parameterNames,
             hoistedNames,
+            localBindingNames,
             localValues,
         };
     };
@@ -4767,6 +4769,11 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                 }
             }
+            fnContext.localBindingNames = new Set([
+                ...(fnContext.localBindingNames || []),
+                ...localNames,
+            ]);
+            fnContext.isIifeScope = true;
             fnContext.localValues = new Map(calleeClosure || outerValues || []);
             if (calleeClosure && calleeClosureShared && outerValues) {
                 for (const name of calleeClosureShared) {
@@ -4800,8 +4807,13 @@ function scanStaticStyleCalls(code, options = {}) {
                     info.closure = new Map(fnContext.localValues);
                     const shared = new Set();
                     if (outerValues) {
+                        const scopedNames = new Set(fnContext.localBindingNames || []);
+                        if (context && context.isIifeScope && context.localBindingNames) {
+                            for (const name of context.localBindingNames) scopedNames.add(name);
+                        }
                         for (const name of outerValues.keys()) {
-                            if (!isLocalName(name) && fnContext.localValues.has(name)) {
+                            if (!isLocalName(name) && !scopedNames.has(name) &&
+                                fnContext.localValues.has(name)) {
                                 shared.add(name);
                             }
                         }
@@ -5301,7 +5313,6 @@ function scanStaticStyleCalls(code, options = {}) {
                 const rightState = {yielded: false, throws: false};
                 scanGeneratorExpression(expression.right, rightContext, rightState);
                 if (rightState.yielded) state.yielded = true;
-                if (rightState.throws) state.throws = true;
                 if (context.localValues) {
                     const original = new Map(context.localValues);
                     context.localValues.clear();
@@ -5332,7 +5343,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 scanGeneratorExpression(expression.consequent, consequentContext, consequentState);
                 scanGeneratorExpression(expression.alternate, alternateContext, alternateState);
                 if (consequentState.yielded || alternateState.yielded) state.yielded = true;
-                if (consequentState.throws || alternateState.throws) state.throws = true;
+                if (consequentState.throws && alternateState.throws) state.throws = true;
                 if (context.localValues) {
                     context.localValues.clear();
                     for (const key of new Set([
