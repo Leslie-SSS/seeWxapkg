@@ -6161,3 +6161,103 @@ test('round96: super call ordering, destructuring holders, eval scopes, numeric 
     fs.rmSync(directory, {recursive: true, force: true});
   }
 });
+
+test('round97: super call typing order, destructuring key timing, labels, coercion errors, strict closures, and generator call args', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    'var log=[];class B{};Object.setPrototypeOf(B.prototype,{get m(){log.push("get");return 1;}});class A extends B{*g({a,...r}){try{yield super.m((log.push("arg"),1));}catch(e){return log.join(",")+"|"+e.name;}}}return new A().g({a:1}).next().value;',
+    'var log=[];class B{};class A extends B{*g({a,...r}){try{yield delete super[(log.push("key"),"x")];}catch(e){return log.join(",")+"|"+e.name;}}}return new A().g({a:1}).next().value;',
+    'class B{};class A extends B{*g({a,...r}){try{yield delete super[(function(){throw new RangeError("boom")})()];}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'var log=[];class B{set x(v){log.push("set"+v);}}class A extends B{*g({a,...r}){[super[(log.push("key"),"x")]=(log.push("def"),5)]=[undefined];yield log.join(",");}}return new A().g({a:1}).next().value;',
+    'var log=[];class B{set x(v){log.push("set"+v);}}class A extends B{*g({a,...r}){var it={[Symbol.iterator](){log.push("iter");var d=false;return{next(){log.push("next");if(d)return{done:true};d=true;return{value:7,done:false};}};}};[super[(log.push("key"),"x")]]=it;yield log.join(",");}}return new A().g({a:1}).next().value;',
+    'class B{}class A extends B{*g({a,...r}){yield [super[yield 1]]=[2];yield 3;}}var it=new A().g({a:1});var a=it.next();var b=it.next("x");return [a.value,b.value];',
+    'class B{set x(v){this._x=v;}}class A extends B{constructor(){super();this._x=0;}*g({a,...r}){outer:for([super.x]of[[1]]){continue outer;}yield this._x;}}return new A().g({a:1}).next().value;',
+    'class B{get v(){return{[Symbol.toPrimitive](){return{};},valueOf(){return 5;}};}set v(n){this._n=n;}}class A extends B{constructor(){super();this._n=0;}*g({a,...r}){try{var old=super.v++;yield[old,this._n];}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{get v(){return{valueOf(){return{};},toString(){return{valueOf(){return 7;}};}};}set v(n){this._n=n;}}class A extends B{constructor(){super();this._n=0;}*g({a,...r}){try{var old=super.v++;yield[old,this._n];}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{get k(){return "a";}}class A extends B{*g({a,...r}){try{yield super[super.k]();}catch(e){return e.name+":"+e.message;}}}Object.defineProperty(B.prototype,"a",{value:3});return new A().g({a:1}).next().value;',
+    'class B{}class A extends B{*g({a,...r}){try{yield super[(0,"a-b")]();}catch(e){return e.message;}}}return new A().g({a:1}).next().value;',
+    'var __seewx_missing_9__ = 1; class B { get x(){return 1;} } class A extends B { *g({a,...r}){ yield delete super.x; } } return new A().g({a:1}).next().value;',
+  ];
+  for (const source of staticCases) {
+    let expected;
+    let expectedError = null;
+    let actual;
+    let actualError = null;
+    try { expected = new Function(source)(); } catch (error) { expectedError = error; }
+    try { actual = new Function(combineParseableScripts([source]))(); } catch (error) { actualError = error; }
+    if (expectedError || actualError) {
+      assert.ok(expectedError && actualError, source);
+      assert.equal(actualError.name, expectedError.name, source);
+      assert.equal(actualError.message, expectedError.message, source);
+    } else {
+      assert.deepEqual(actual, expected, source);
+    }
+  }
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const expectBodyAfter = /^\.body\{\}\.after\{\}$/;
+  const expectAfterOnly = /^\.after\{\}$/;
+  const cases = [
+    [loop('var g=(function foo(){ ("use strict"); foo=0; return 1; })(); return g ? (yield 1) : 0;'), expectBodyAfter],
+    [loop('var g=(function foo(){ "use\\x20strict"; foo=0; return 1; })(); return g ? (yield 1) : 0;'), expectBodyAfter],
+    [loop('var g=(function foo(){ var h=function(){ foo=0; return foo; }; return (function strictCaller(){ "use strict"; return h(); })(); })(); return g ? (yield 1) : 0;'), expectBodyAfter],
+    [`var x = function* foo(...[foo]){ return foo ? (yield 1) : 0; }(0); for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);`, expectAfterOnly],
+    [`var x = function* foo({foo} = {foo:0}){ return foo ? (yield 1) : 0; }(); for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);`, expectAfterOnly],
+    [`function* g(a){ return a ? (yield 1) : 0; } var x = g(1); for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);`, expectBodyAfter],
+    [`function* g([foo]){ return foo ? (yield 1) : 0; } var x = g([0]); for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);`, expectAfterOnly],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round97-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+  const strictClosureBody = loop('var g=(function foo(){ var h=(function(){ "use strict"; return function(){ foo=0; return 1; }; })(); return (function sloppyCaller(){ return h(); })(); })(); return g ? (yield 1) : 0;');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round97-strict-'));
+  fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+    '<html><head><script>',
+    'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+    strictClosureBody,
+    '</script><script src="app-wxss.js"></script></head></html>',
+  ].join(''));
+  fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+      const full = path.join(dir, entry.name);
+      return entry.isDirectory() ? walk(full) : [full];
+    });
+    const css = walk(directory)
+      .filter(file => file.endsWith('.wxss'))
+      .map(file => fs.readFileSync(file, 'utf8'))
+      .join('\n')
+      .replace(/\s+/g, '');
+    assert.doesNotMatch(css, /body\{\}|after\{\}/, strictClosureBody);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});

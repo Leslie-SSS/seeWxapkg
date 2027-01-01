@@ -1012,6 +1012,11 @@ function sanitizeModernScript(code, reservedCode = '') {
                 if (!symbolTemp) symbolTemp = allocateIntrinsicCapture('Symbol');
                 return symbolTemp;
             };
+            let proxyTemp = null;
+            const getProxyTemp = () => {
+                if (!proxyTemp) proxyTemp = allocateIntrinsicCapture('Proxy');
+                return proxyTemp;
+            };
             const rewriteSuperRange = (source, rangeOptions = {}) => {
                 if (!/\bsuper\b/.test(source)) return {content: source, changed: false};
                 const prefix = 'class __G extends __B { *__m(){';
@@ -1066,6 +1071,37 @@ function sanitizeModernScript(code, reservedCode = '') {
                     if (prop && prop.type === 'Identifier') return quoteString(prop.name);
                     return JSON.stringify(source.slice(toStart(prop), toEnd(prop)));
                 };
+                const formatDisplayExpression = target => {
+                    if (!target) return '';
+                    if (isSuperMember(target)) {
+                        if (target.computed) {
+                            return '(intermediate value)[' +
+                                formatDisplayExpression(target.property) + ']';
+                        }
+                        const name = target.property && target.property.type === 'Identifier'
+                            ? target.property.name
+                            : source.slice(toStart(target.property), toEnd(target.property));
+                        return '(intermediate value).' + name;
+                    }
+                    if (target.type === 'SequenceExpression') {
+                        return '(' + (target.expressions || [])
+                            .map(formatDisplayExpression).join(' , ') + ')';
+                    }
+                    if (target.type === 'StringLiteral' ||
+                        (target.type === 'Literal' && typeof target.value === 'string')) {
+                        return JSON.stringify(target.value);
+                    }
+                    if (target.type === 'NumericLiteral' ||
+                        (target.type === 'Literal' && typeof target.value === 'number')) {
+                        return String(target.value);
+                    }
+                    if (target.type === 'Identifier') return target.name;
+                    if (target.type === 'MemberExpression' && !target.computed &&
+                        target.property && target.property.type === 'Identifier') {
+                        return formatDisplayExpression(target.object) + '.' + target.property.name;
+                    }
+                    return source.slice(toStart(target), toEnd(target));
+                };
                 const renderExpression = expression => {
                     const text = renderRange(toStart(expression), toEnd(expression));
                     return expression && expression.type === 'SequenceExpression'
@@ -1098,13 +1134,11 @@ function sanitizeModernScript(code, reservedCode = '') {
                     if (isSuperMember(pattern)) {
                         if (pattern.computed) visitPropertyOnly(pattern.property);
                         const keyExpr = propertyKeyText(pattern);
-                        const keyThunk = newTemp();
                         const holder = newTemp();
-                        const setterParam = allocateTempName();
-                        holderInits.push(keyThunk + ' = () => (' + keyExpr + ')');
-                        holderInits.push(holder + ' = { set v(' + setterParam + ') { ' +
-                            setHelper + '(' + keyThunk + '(), ' + setterParam + '); } }');
-                        return holder + '.v';
+                        holderInits.push(holder + ' = new ' + getProxyTemp() +
+                            '({}, { set: function(__t, __k, __v) { ' + setHelper +
+                            '(__k, __v); return true; } })');
+                        return holder + '[' + keyExpr + ']';
                     }
                     if (type === 'AssignmentPattern') {
                         const leftText = renderPatternTarget(pattern.left, holderInits);
@@ -1145,6 +1179,21 @@ function sanitizeModernScript(code, reservedCode = '') {
                     }
                     return renderExpression(pattern);
                 };
+                const buildSuperIteration = (loopNode, labels) => {
+                    const left = loopNode.left;
+                    if (isSuperMember(left) && left.computed) visit(left.property);
+                    if (loopNode.right) visit(loopNode.right);
+                    if (loopNode.body) visit(loopNode.body);
+                    const holderInits = [];
+                    const leftText = renderPatternTarget(left, holderInits);
+                    const rightText = loopNode.right ? renderExpression(loopNode.right) : '';
+                    const bodyText = loopNode.body ? renderExpression(loopNode.body) : ';';
+                    const keyword = loopNode.type === 'ForOfStatement' ? ' of ' : ' in ';
+                    const inits = holderInits.map(item => '(' + item + ')').join(', ');
+                    const labelPrefix = (labels || []).map(name => name + ': ').join('');
+                    return '{ ' + (inits ? inits + '; ' : '') + labelPrefix +
+                        'for (' + leftText + keyword + rightText + ') ' + bodyText + ' }';
+                };
                 const visit = node => {
                     if (!node || typeof node !== 'object') return;
                     if (Array.isArray(node)) {
@@ -1183,29 +1232,42 @@ function sanitizeModernScript(code, reservedCode = '') {
                     if (type === 'UnaryExpression' && node.operator === 'delete' &&
                         isSuperMember(node.argument)) {
                         useFlags.delete = true;
+                        const member = node.argument;
+                        if (member.computed) visit(member.property);
                         const start = toStart(node);
                         const end = toEnd(node);
-                        const replacement = '(function(){throw new ' + getRefErrorTemp() +
-                            '(' + JSON.stringify("Unsupported reference to 'super'") + ');})()';
+                        const thrower = 'function(){throw new ' + getRefErrorTemp() +
+                            '(' + JSON.stringify("Unsupported reference to 'super'") + ');}()';
+                        const replacement = member.computed
+                            ? '(' + renderExpression(member.property) + ', ' + thrower + ')'
+                            : thrower;
                         replaceRange(start, end, replacement);
                         return;
                     }
+                    if (type === 'LabeledStatement') {
+                        const labels = [];
+                        let current = node;
+                        while (current && current.type === 'LabeledStatement' &&
+                            current.label && current.label.type === 'Identifier') {
+                            labels.push(current.label.name);
+                            current = current.body;
+                        }
+                        if (current && (current.type === 'ForOfStatement' ||
+                            current.type === 'ForInStatement') && current.left &&
+                            patternHasSuper(current.left)) {
+                            const start = toStart(node);
+                            const end = toEnd(node);
+                            const replacement = buildSuperIteration(current, labels);
+                            removeEditsInRange(start, end);
+                            addEdit(start, end, replacement);
+                            return;
+                        }
+                    }
                     if ((type === 'ForOfStatement' || type === 'ForInStatement') &&
                         node.left && patternHasSuper(node.left)) {
-                        const left = node.left;
-                        if (isSuperMember(left) && left.computed) visit(left.property);
-                        if (node.right) visit(node.right);
-                        if (node.body) visit(node.body);
                         const start = toStart(node);
                         const end = toEnd(node);
-                        const holderInits = [];
-                        const leftText = renderPatternTarget(left, holderInits);
-                        const rightText = node.right ? renderExpression(node.right) : '';
-                        const bodyText = node.body ? renderExpression(node.body) : ';';
-                        const keyword = type === 'ForOfStatement' ? ' of ' : ' in ';
-                        const inits = holderInits.map(item => '(' + item + ')').join(', ');
-                        const replacement = '{ ' + (inits ? inits + '; ' : '') +
-                            'for (' + leftText + keyword + rightText + ') ' + bodyText + ' }';
+                        const replacement = buildSuperIteration(node, []);
                         removeEditsInRange(start, end);
                         addEdit(start, end, replacement);
                         return;
@@ -1226,8 +1288,7 @@ function sanitizeModernScript(code, reservedCode = '') {
                             member.property.type === 'StringLiteral') {
                             suffix = '.' + member.property.value;
                         } else if (member.computed && member.property) {
-                            suffix = '[' + source.slice(toStart(member.property),
-                                toEnd(member.property)) + ']';
+                            suffix = '[' + formatDisplayExpression(member.property) + ']';
                         } else {
                             suffix = '.';
                         }
@@ -1454,10 +1515,11 @@ function sanitizeModernScript(code, reservedCode = '') {
                         if (superResult.callHelper) {
                             helperParts.push('var ' + superResult.callHelper +
                                 ' = (__k, __t, __s) => {var __f = super[__k];' +
+                                'var __a = __t();' +
                                 'if (typeof __f !== "function") throw new ' +
                                 superResult.typeErrTemp +
                                 '("(intermediate value)" + __s + " is not a function");' +
-                                'var __a = __t();var __R = ' + superResult.reflectTemp + ';' +
+                                'var __R = ' + superResult.reflectTemp + ';' +
                                 'return __R ? __R.apply(__f, this, __a) : ' +
                                 '__f.apply(this, __a);};');
                         }
@@ -1482,6 +1544,10 @@ function sanitizeModernScript(code, reservedCode = '') {
                                 'typeof __p === "function")) {var __ts = __v.toString;' +
                                 '__p = typeof __ts === "function" ? (__R ? ' +
                                 '__R.apply(__ts, __v, []) : __ts.call(__v)) : __p;}}' +
+                                'if (__p !== null && (typeof __p === "object" || ' +
+                                'typeof __p === "function")) throw new ' +
+                                superResult.typeErrTemp +
+                                '("Cannot convert object to primitive value");' +
                                 'return typeof __p === "bigint" ? __p : +__p;};');
                         }
                         aliasDeclarations.push(helperParts.join(''));
@@ -1555,15 +1621,18 @@ function sanitizeModernScript(code, reservedCode = '') {
         const allocateIntrinsicCapture = name => {
             if (!intrinsicCaptures.has(name)) {
                 let expression;
-                if (name === 'BigInt' || name === 'Symbol') {
+                if (name === 'BigInt' || name === 'Symbol' || name === 'Proxy') {
                     expression = "(function(){try{return (function(){}).constructor('return " +
                         name + "')();}catch(__e){return typeof " + name + " === 'function' ? " +
                         name + ' : void 0;}})()';
                 } else if (name === 'TypeError') {
                     expression = "(function(){try{(null).__seewx_intrinsic__}catch(__e){return __e.constructor}})()";
                 } else {
-                    const missing = '__seewx_missing_' + scriptTempCounter + '__';
-                    scriptTempCounter += 1;
+                    let missing;
+                    do {
+                        missing = '__seewx_missing_' + scriptTempCounter + '__';
+                        scriptTempCounter += 1;
+                    } while (nameConflicts(missing));
                     expression = "(function(){try{(function(){'use strict';" + missing +
                         ';})()}catch(__e){return __e.constructor}})()';
                 }
