@@ -7,11 +7,13 @@ status of the requested ablation. It is not automatically loaded.
 
 | File | Bytes | Classification | Action |
 | --- | ---: | --- | --- |
-| `README.md` | 17,092 | Human onboarding, privacy and deployment judgment | Retained |
+| `README.md` | 15,594 | Human onboarding, privacy and deployment judgment | Retained |
+| `CONTRIBUTING.md` | 1,395 | Contribution guide and quality gates | Retained |
 | `docs/architecture.md` | 1,675 | Architecture | Restored pending valid evaluation |
 | `docs/fixture-spec.md` | 562 | Fixture specification | Restored pending valid evaluation |
 | `docs/recovery-report-spec.md` | 1,323 | Report specification | Restored pending valid evaluation |
 | `docs/task-state-machine.md` | 826 | State machine | Restored pending valid evaluation |
+| `docs/security.md` | 2,724 | Security and deployment model | Retained |
 | `.zcode/plans/plan-sess_cf48f77c-5be1-4780-9f54-bccd57dcec77.md` | 5,587 | Historical plan | Restored pending valid evaluation |
 | `CODE_REVIEW_REPORT.md` | 18,517 | Historical review report | Retained |
 | `PRODUCTION_TRAFFIC_REPORT.md` | 6,218 | Historical operations report | Retained |
@@ -23,7 +25,7 @@ status of the requested ablation. It is not automatically loaded.
 | `.github/ISSUE_TEMPLATE/bug_report.md` | 675 | User-facing template | Retained |
 | `.github/ISSUE_TEMPLATE/feature_request.md` | 427 | User-facing template | Retained |
 | `.github/PULL_REQUEST_TEMPLATE.md` | 960 | User-facing template | Retained |
-| `docs/agent-text-audit.md` | 40,898 | Audit report and evidence status | Retained; not an agent instruction |
+| `docs/agent-text-audit.md` | 41,052 | Audit report and evidence status | Retained; not an agent instruction |
 
 No repository `AGENTS.md`, `SKILL.md`, or Cursor rule files were present. The
 conversation-provided root instructions are external and cannot be removed by a

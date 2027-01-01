@@ -225,6 +225,20 @@ curl -fsS -X POST http://localhost:9090/api/compile \
 
 Issue 和 Pull Request 都欢迎。较大的功能变化请先提交 [Feature Request](https://github.com/Leslie-SSS/seeWxapkg/issues/new?template=feature_request.md)；Bug 请使用 [Bug Report](https://github.com/Leslie-SSS/seeWxapkg/issues/new?template=bug_report.md)，并提供最小复现和已脱敏日志。不要提交无权分发的真实包；反编译逻辑和第三方代码变更必须补充测试、来源及许可证信息。测试门禁与授权样本验证见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
+## Star 增长趋势
+
+<p align="center">
+  <a href="https://github.com/Leslie-SSS/seeWxapkg/stargazers">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/star-history-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./docs/assets/star-history-light.svg" />
+      <img src="./docs/assets/star-history-light.svg" alt="See Wxapkg GitHub Star 增长趋势" width="800" />
+    </picture>
+  </a>
+</p>
+
+趋势图由[仓库自动化](./.github/workflows/update-star-history.yml)通过 GitHub API 更新，只保存按 UTC 日期聚合的数量，不保存 Stargazer 用户名。
+
 ## 许可证
 
 项目自主代码以 [MIT License](./LICENSE) 发布。兼容 fallback 位于 `backend/internal/beautify/wxappUnpacker/`，源自 wxappUnpacker，并按 **GPL-3.0-or-later** 发布；其源码、修改和许可证随仓库一同提供。再分发或修改前请阅读 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) 及该目录内的许可证。
