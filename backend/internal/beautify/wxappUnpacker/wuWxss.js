@@ -4481,7 +4481,10 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         if (['FunctionExpression', 'ArrowFunctionExpression', 'ClassExpression'].includes(expression.type)) {
             const info = makeConstantInfo(false, undefined, true, false);
-            if (expression.type !== 'ClassExpression') info.fn = expression;
+            if (expression.type !== 'ClassExpression') {
+                info.fn = expression;
+                attachExpressionClosure(info, context);
+            }
             return info;
         }
         if (expression.type === 'UnaryExpression' && expression.operator === 'void') {
@@ -4724,6 +4727,74 @@ function scanStaticStyleCalls(code, options = {}) {
         return expanded;
     };
     const activeIifeCalls = new Set();
+    const attachExpressionClosure = (info, context) => {
+        if (!info || !info.fn || info.closure) return info;
+        const localValues = context && context.localValues ? context.localValues : null;
+        info.closure = new Map(localValues || []);
+        info.closureLayers = context && context.isIifeScope && context.iifeScopes
+            ? context.iifeScopes.slice() : [];
+        const shared = new Set();
+        const base = context && context.isIifeScope ? context.baseOuterValues : localValues;
+        if (base) {
+            const scopedNames = new Set();
+            for (const layer of info.closureLayers) {
+                if (!layer || !layer.locals) continue;
+                for (const name of layer.locals) scopedNames.add(name);
+            }
+            for (const name of base.keys()) {
+                if (!scopedNames.has(name)) shared.add(name);
+            }
+        }
+        info.closureShared = shared;
+        return info;
+    };
+    const flushFrameInherited = frame => {
+        if (!frame || !frame.isIifeScope || !Array.isArray(frame.iifeScopes) ||
+            frame.iifeScopes.length <= 1) return;
+        const ownLocals = frame.localBindingNames || new Set();
+        const handled = new Set();
+        for (let index = 1; index < frame.iifeScopes.length; index += 1) {
+            const layer = frame.iifeScopes[index];
+            if (!layer || !layer.map || !layer.locals) continue;
+            for (const name of layer.locals) {
+                if (handled.has(name)) continue;
+                handled.add(name);
+                if (ownLocals.has(name)) continue;
+                if (frame.localValues.has(name)) layer.map.set(name, frame.localValues.get(name));
+            }
+        }
+        const base = frame.baseOuterValues;
+        if (base) {
+            for (const name of base.keys()) {
+                if (ownLocals.has(name) || handled.has(name)) continue;
+                if (frame.localValues.has(name)) base.set(name, frame.localValues.get(name));
+            }
+        }
+    };
+    const refreshFrameInherited = frame => {
+        if (!frame || !frame.isIifeScope || !Array.isArray(frame.iifeScopes)) return;
+        const ownLocals = frame.localBindingNames || new Set();
+        const handled = new Set();
+        for (let index = 1; index < frame.iifeScopes.length; index += 1) {
+            const layer = frame.iifeScopes[index];
+            if (!layer || !layer.map || !layer.locals) continue;
+            for (const name of layer.locals) {
+                if (handled.has(name)) continue;
+                handled.add(name);
+                if (ownLocals.has(name)) continue;
+                if (layer.map.has(name)) frame.localValues.set(name, layer.map.get(name));
+                else frame.localValues.delete(name);
+            }
+        }
+        const base = frame.baseOuterValues;
+        if (base) {
+            for (const name of base.keys()) {
+                if (ownLocals.has(name) || handled.has(name)) continue;
+                if (base.has(name)) frame.localValues.set(name, base.get(name));
+                else frame.localValues.delete(name);
+            }
+        }
+    };
     const evaluateIifeCall = (expression, context) => {
         if (!expression || expression.type !== 'CallExpression') return null;
         let callee = expression.callee;
@@ -4749,10 +4820,25 @@ function scanStaticStyleCalls(code, options = {}) {
         if (activeIifeCalls.has(callee)) return null;
         activeIifeCalls.add(callee);
         try {
+            flushFrameInherited(context);
             const outerValues = context && context.localValues ? context.localValues : null;
             const baseOuterValues = context && context.isIifeScope
                 ? (context.baseOuterValues || null) : outerValues;
             const capturedKeys = calleeClosure ? new Set(calleeClosureShared || []) : null;
+            if (capturedKeys && baseOuterValues) {
+                for (const name of baseOuterValues.keys()) {
+                    let ownedByLayer = false;
+                    if (calleeClosureLayers) {
+                        for (const layer of calleeClosureLayers) {
+                            if (layer && layer.locals && layer.locals.has(name)) {
+                                ownedByLayer = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ownedByLayer) capturedKeys.add(name);
+                }
+            }
             const fnContext = functionContext(callee, context);
             const hoistedLocalValues = new Map(fnContext.localValues);
             const localNames = new Set();
@@ -4809,10 +4895,15 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                 }
             }
-            if (calleeClosure && calleeClosureShared && outerValues) {
-                for (const name of calleeClosureShared) {
-                    if (outerValues.has(name)) fnContext.localValues.set(name, outerValues.get(name));
-                    else fnContext.localValues.delete(name);
+            const overlayBaseValues = calleeClosure
+                ? (baseOuterValues || outerValues) : outerValues;
+            if (calleeClosure && capturedKeys && overlayBaseValues) {
+                for (const name of capturedKeys) {
+                    if (overlayBaseValues.has(name)) {
+                        fnContext.localValues.set(name, overlayBaseValues.get(name));
+                    } else {
+                        fnContext.localValues.delete(name);
+                    }
                 }
             }
             const inheritedIifeScopes = calleeClosureLayers && calleeClosureLayers.length > 0
@@ -4835,13 +4926,14 @@ function scanStaticStyleCalls(code, options = {}) {
             const isLocalName = name => localNames.has(name) ||
                 Boolean(fnContext.hoistedNames && fnContext.hoistedNames.has(name));
             const mergeOuterValues = () => {
-                if (!outerValues) return;
-                for (const name of Array.from(outerValues.keys())) {
+                const targetValues = calleeClosure ? (baseOuterValues || outerValues) : outerValues;
+                if (!targetValues) return;
+                for (const name of Array.from(targetValues.keys())) {
                     if (isLocalName(name)) continue;
                     if (capturedKeys && !capturedKeys.has(name)) continue;
                     const after = fnContext.localValues.get(name);
-                    if (after) outerValues.set(name, after);
-                    else outerValues.delete(name);
+                    if (after) targetValues.set(name, after);
+                    else targetValues.delete(name);
                 }
             };
             const mergeCapturedLayers = () => {
@@ -4866,6 +4958,7 @@ function scanStaticStyleCalls(code, options = {}) {
             const mergeAll = () => {
                 mergeCapturedLayers();
                 mergeOuterValues();
+                refreshFrameInherited(context);
             };
             const attachClosure = info => {
                 if (info && info.fn && !info.closure) {
@@ -4972,7 +5065,7 @@ function scanStaticStyleCalls(code, options = {}) {
             return null;
         }
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression') {
-            return constantLocalInfo(expression, context);
+            return attachExpressionClosure(constantLocalInfo(expression, context), context);
         }
         if (expression.type === 'FunctionDeclaration' || expression.type === 'ClassExpression') return null;
         switch (expression.type) {

@@ -5637,3 +5637,59 @@ test('round88: sequence precedence, pattern splitting, parameter environments, a
     }
   }
 });
+
+test('round89: nested method binding scope, block functions, arguments identity, modern forms, and closure scope chains', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    "'use strict'; function f({x,...r}, g=()=>x){ var o={m(){ var x; return x; }}; x=7; return [g(),x]; } return f({x:1});",
+    "'use strict'; function f({x,...r}){ var x; if (1) { function x(){} } return [typeof x, x]; } return f({x:1});",
+    "'use strict'; function f({x,...r}, g=()=>x){ var x; if (1) { function x(){} } return g()===x; } return f({x:1});",
+    "function f({x,...r}, g=()=>arguments){ return g() === arguments; } return f({x:1});",
+    "function* f({x,...r}, g=()=>arguments){ yield g() === arguments; } return f({x:1}).next().value;",
+    "function* f({x,...r}){ var inner=function(){return arguments;}; yield inner(1)[0] + arguments[0].x; } return f({x:2}).next().value;",
+    "var x = new Array(1 ?? 2); return x.length;",
+    "var tag=function(s,v){return s[0]+v+s[1];}; var x=tag`a${1 ?? 2}b`; return x;",
+    "var A=class{m(){return window?.x;}}; return typeof A;",
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('var g=0;var f=(function(){return function(){return g;};})();var r=(function(){var g=9;return f();})();return r&&(yield 1);'), /^\.after\{\}$/],
+    [loop('var g=0;var s=(function(){return function(){g=7;return 1;};})();var r=(function(){var g=9;s();return g;})();return (r===9)&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var f=(function(){var u=0;var set=(function(){return function(){u=1;};})();return function(){set();return u;};})();return f()&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var f=(function(){var u=1;var set=(function(){return function(){u=2;};})();return function(){set();return function(){return u;};};})();var g=f();return (g()===2)&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var f=(function(){return function(){g=7;return 1;};})();let g=0;f();return g&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var g=1;var get=function(){return g;};var r=(function(){var g=0;return get();})();return r&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var r=(function(){var g=0;var get=function(){return g;};return (function(){var g=5;return get();})();})();return r&&(yield 1);'), /^\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round89-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

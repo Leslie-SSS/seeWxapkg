@@ -352,17 +352,20 @@ function sanitizeModernScript(code) {
         const collectBodyVarBindings = bodyNode => {
             const varNames = new Set();
             const functionNames = new Set();
-            const visit = node => {
+            const visit = (node, nested) => {
                 if (!node || typeof node !== 'object') return;
                 if (Array.isArray(node)) {
-                    for (const item of node) visit(item);
+                    for (const item of node) visit(item, nested);
                     return;
                 }
                 if (node.type === 'FunctionDeclaration') {
-                    if (node.id && node.id.type === 'Identifier') functionNames.add(node.id.name);
+                    if (!nested && node.id && node.id.type === 'Identifier') {
+                        functionNames.add(node.id.name);
+                    }
                     return;
                 }
                 if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' ||
+                    node.type === 'ObjectMethod' ||
                     node.type === 'ClassDeclaration' || node.type === 'ClassExpression') return;
                 if (node.type === 'VariableDeclaration' && node.kind === 'var') {
                     for (const declaration of node.declarations || []) {
@@ -373,13 +376,96 @@ function sanitizeModernScript(code) {
                 for (const key of Object.keys(node)) {
                     if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' ||
                         key === 'type') continue;
-                    visit(node[key]);
+                    visit(node[key], true);
                 }
             };
             if (bodyNode && bodyNode.type === 'BlockStatement') {
-                for (const statement of bodyNode.body || []) visit(statement);
+                for (const statement of bodyNode.body || []) visit(statement, false);
             }
             return {varNames, functionNames};
+        };
+        const rewriteArgumentsReferences = (content, alias) => {
+            const prefix = 'function* __seewx_gen__(){';
+            let parsed;
+            try {
+                parsed = babelParser.parse(prefix + content + '}', {
+                    sourceType: 'script',
+                    allowReturnOutsideFunction: true,
+                });
+            } catch (error) {
+                return content;
+            }
+            const replacements = new Map();
+            const visit = (node, parent, key) => {
+                if (!node || typeof node !== 'object') return;
+                if (Array.isArray(node)) {
+                    for (const item of node) visit(item, parent, key);
+                    return;
+                }
+                const type = node.type;
+                if (type === 'FunctionDeclaration' || type === 'FunctionExpression' ||
+                    type === 'ObjectMethod' || type === 'ClassMethod' ||
+                    type === 'ClassPrivateMethod' || type === 'ClassDeclaration' ||
+                    type === 'ClassExpression') return;
+                if (type === 'Identifier' && node.name === 'arguments') {
+                    let skip = false;
+                    let shorthandValue = false;
+                    if (parent) {
+                        if (parent.type === 'MemberExpression' && key === 'property' &&
+                            !parent.computed) skip = true;
+                        else if (parent.type === 'ObjectProperty' && key === 'key' &&
+                            !parent.computed) skip = true;
+                        else if ((parent.type === 'ObjectMethod' || parent.type === 'ClassMethod' ||
+                            parent.type === 'ClassPrivateMethod' || parent.type === 'ClassProperty' ||
+                            parent.type === 'ClassPrivateProperty') && key === 'key' &&
+                            !parent.computed) skip = true;
+                        else if (parent.type === 'LabeledStatement' && key === 'label') skip = true;
+                        else if ((parent.type === 'BreakStatement' || parent.type === 'ContinueStatement') &&
+                            key === 'label') skip = true;
+                        else if ((parent.type === 'FunctionDeclaration' ||
+                            parent.type === 'FunctionExpression') && key === 'id') skip = true;
+                        else if (parent.type === 'VariableDeclarator' && key === 'id') skip = true;
+                        else if (parent.type === 'PropertyDefinition' && key === 'key' &&
+                            !parent.computed) skip = true;
+                        else if (parent.type === 'ObjectProperty' && parent.shorthand && key === 'value') {
+                            shorthandValue = true;
+                        }
+                    }
+                    if (!skip) {
+                        const start = node.start - prefix.length;
+                        const end = node.end - prefix.length;
+                        if (start >= 0 && end <= content.length &&
+                            content.slice(start, end) === 'arguments') {
+                            replacements.set(start + ':' + end, {
+                                start,
+                                end,
+                                text: shorthandValue ? 'arguments: ' + alias : alias,
+                            });
+                        }
+                    }
+                }
+                for (const childKey of Object.keys(node)) {
+                    if (childKey === 'loc' || childKey === 'range' || childKey === 'start' ||
+                        childKey === 'end' || childKey === 'type') continue;
+                    if (type === 'ArrowFunctionExpression' && childKey === 'params') continue;
+                    visit(node[childKey], node, childKey);
+                }
+            };
+            const wrapper = parsed.program && parsed.program.body && parsed.program.body[0];
+            if (!wrapper || !wrapper.body) return content;
+            visit(wrapper.body, wrapper, 'body');
+            if (replacements.size === 0) return content;
+            const ordered = Array.from(replacements.values())
+                .sort((left, right) => left.start - right.start);
+            let output = '';
+            let cursor = 0;
+            for (const replacement of ordered) {
+                if (replacement.start < cursor) continue;
+                output += content.slice(cursor, replacement.start) + replacement.text;
+                cursor = replacement.end;
+            }
+            output += content.slice(cursor);
+            return output;
         };
         const sanitizeFunctionBody = node => {
             const prepared = prepareFunctionHeader(node);
@@ -408,13 +494,18 @@ function sanitizeModernScript(code) {
                     const prefix = isAsync ? 'async ' : '';
                     const call = '(' + prefix + '() => {' + content + '})()';
                     invocation = isAsync ? 'await ' + call : call;
+                } else if (isGenerator) {
+                    const argsAlias = allocateTempName();
+                    aliasDeclarations.push('var ' + argsAlias + ' = arguments;');
+                    const generatorContent = rewriteArgumentsReferences(content, argsAlias);
+                    const prefix = (isAsync ? 'async ' : '') + 'function*()';
+                    const call = '(' + prefix + '{' + generatorContent +
+                        '}).apply(this, arguments)';
+                    invocation = 'yield* ' + call;
                 } else {
-                    const prefix = (isAsync ? 'async ' : '') + 'function' +
-                        (isGenerator ? '*' : '') + '()';
-                    const call = '(' + prefix + '{' + content + '}).apply(this, arguments)';
-                    if (isGenerator) invocation = 'yield* ' + call;
-                    else if (isAsync) invocation = 'await ' + call;
-                    else invocation = call;
+                    const prefix = isAsync ? 'async ' : '';
+                    const call = '(' + prefix + '() => {' + content + '})()';
+                    invocation = isAsync ? 'await ' + call : call;
                 }
                 return prepared.header + '{' + prepared.prelude + aliasDeclarations.join('') +
                     'return ' + invocation + ';}';
@@ -926,6 +1017,43 @@ function sanitizeModernScript(code) {
                     .map(expression => wrapExpression(sanitizeExpression(expression) || modernPlaceholder));
                 return wrapExpression(expressions.join(', '));
             }
+            if (node.type === 'NewExpression') {
+                const callee = sanitizeExpression(node.callee);
+                const calleeText = callee === null ? modernPlaceholder : wrapExpression(callee);
+                const args = (node.arguments || []).map(argument => {
+                    if (!argument) return '';
+                    if (argument.type === 'SpreadElement') {
+                        return '...' + wrapExpression(sanitizeExpression(argument.argument) || modernPlaceholder);
+                    }
+                    return wrapExpression(sanitizeExpression(argument) || modernPlaceholder);
+                });
+                return 'new ' + calleeText + '(' + args.join(',') + ')';
+            }
+            if (node.type === 'TaggedTemplateExpression' && node.quasi &&
+                node.quasi.type === 'TemplateLiteral') {
+                const tag = sanitizeExpression(node.tag);
+                if (tag === null) return modernPlaceholder;
+                const quasis = node.quasi.quasis || [];
+                const cookedParts = [];
+                const rawParts = [];
+                for (const quasi of quasis) {
+                    const value = quasi && quasi.value ? quasi.value : {};
+                    cookedParts.push(value.cooked === undefined ? 'void 0' : quoteString(String(value.cooked)));
+                    rawParts.push(quoteString(String(value.raw === undefined ? '' : value.raw)));
+                }
+                const args = [];
+                args.push('(function(){var __c=[' + cookedParts.join(',') +
+                    '],__r=[' + rawParts.join(',') + '];__c.raw=__r;' +
+                    'var __O=({}).constructor;if(__O.freeze){__O.freeze(__r);__O.freeze(__c);}' +
+                    'return __c;})()');
+                for (const expression of node.quasi.expressions || []) {
+                    args.push(wrapExpression(sanitizeExpression(expression) || modernPlaceholder));
+                }
+                return wrapExpression(tag) + '(' + args.join(',') + ')';
+            }
+            if (node.type === 'ClassExpression') {
+                return sanitizeClass(node);
+            }
             return null;
         };
         const allocatePatternTemp = options =>
@@ -1190,6 +1318,34 @@ function sanitizeModernScript(code) {
             return prefix + code.slice(declaration.id.end, declaration.init.start) + init +
                 code.slice(declaration.init.end, declaration.end);
         };
+        const sanitizeClass = node => {
+            if (!node || !node.body || typeof node.start !== 'number' ||
+                typeof node.body.start !== 'number') return null;
+            let header = code.slice(node.start, node.body.start);
+            if (node.superClass) {
+                const superText = sanitizeExpression(node.superClass);
+                if (superText === null) return null;
+                const relStart = node.superClass.start - node.start;
+                const relEnd = node.superClass.end - node.start;
+                header = header.slice(0, relStart) + superText + header.slice(relEnd);
+            }
+            let body = '';
+            let cursor = node.body.start + 1;
+            for (const element of node.body.body || []) {
+                if (!element || typeof element.start !== 'number' ||
+                    typeof element.end !== 'number') return null;
+                body += code.slice(cursor, element.start);
+                if (element.type === 'ClassMethod' && element.body &&
+                    element.body.type === 'BlockStatement') {
+                    body += sanitizeFunctionBody(element);
+                } else {
+                    return null;
+                }
+                cursor = element.end;
+            }
+            body += code.slice(cursor, node.body.end);
+            return header + '{' + body;
+        };
         const sanitizeNode = (node, bindings = null) => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return '';
             const piece = code.slice(node.start, node.end);
@@ -1217,6 +1373,12 @@ function sanitizeModernScript(code) {
                 return ';';
             }
             if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') return piece;
+            if (node.type === 'ClassDeclaration') {
+                const sanitized = sanitizeClass(node);
+                if (sanitized !== null) return sanitized;
+                const name = node.id && node.id.type === 'Identifier' ? node.id.name : '';
+                return name ? 'var ' + name + ' = ' + modernPlaceholder + ';' : ';';
+            }
             if (node.type === 'VariableDeclaration') {
                 if (rewriteVarBindings) {
                     const statements = [];
