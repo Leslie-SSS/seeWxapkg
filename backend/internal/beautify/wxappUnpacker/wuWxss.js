@@ -4022,6 +4022,8 @@ function scanStaticStyleCalls(code, options = {}) {
             localValues,
         };
     };
+    const isImmutableBinding = (context, name) => Boolean(context &&
+        context.immutableNames && context.immutableNames.has(name));
     const isDefinitelyNullishExpression = (expression, context = {}) => {
         if (!expression) return false;
         if (expression.type === 'Identifier') {
@@ -4297,6 +4299,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 state.throws = true;
                 return;
             }
+            if (isImmutableBinding(context, pattern.name)) return;
             if (initInfo) context.localValues.set(pattern.name, initInfo);
             else context.localValues.delete(pattern.name);
             if (pattern.name === 'undefined' && context.undefinedLexical) {
@@ -4421,7 +4424,9 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             return;
         }
-        for (const name of collectPatternNames(pattern)) context.localValues.delete(name);
+        for (const name of collectPatternNames(pattern)) {
+            if (!isImmutableBinding(context, name)) context.localValues.delete(name);
+        }
     };
     const constantLocalInfo = (expression, context = {}) => {
         if (!expression) return null;
@@ -4854,22 +4859,25 @@ function scanStaticStyleCalls(code, options = {}) {
             const fnContext = functionContext(callee, context);
             const hoistedLocalValues = new Map(fnContext.localValues);
             const localNames = new Set();
-            if (callee.type === 'FunctionExpression' && callee.id &&
-                callee.id.type === 'Identifier') {
-                localNames.add(callee.id.name);
-            }
+            const ownFnName = callee.type === 'FunctionExpression' && callee.id &&
+                callee.id.type === 'Identifier' ? callee.id.name : null;
+            let ownFnNameShadowed = Boolean(ownFnName &&
+                fnContext.localBindingNames && fnContext.localBindingNames.has(ownFnName));
+            if (ownFnName) localNames.add(ownFnName);
             if (callee.body && callee.body.type === 'BlockStatement') {
                 for (const statement of callee.body.body || []) {
                     if (!statement) continue;
                     if (statement.type === 'FunctionDeclaration' && statement.id &&
                         statement.id.type === 'Identifier') {
                         localNames.add(statement.id.name);
+                        if (ownFnName && statement.id.name === ownFnName) ownFnNameShadowed = true;
                     }
                     if (statement.type === 'VariableDeclaration') {
                         for (const declaration of statement.declarations || []) {
                             if (declaration && declaration.id) {
                                 for (const name of collectPatternNames(declaration.id, [])) {
                                     localNames.add(name);
+                                    if (ownFnName && name === ownFnName) ownFnNameShadowed = true;
                                 }
                             }
                         }
@@ -4959,6 +4967,14 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!fnContext.hoistedNames || !fnContext.hoistedNames.has(name)) {
                     fnContext.localValues.set(name, infoFromConstantValue(undefined));
                 }
+            }
+            if (ownFnName && !ownFnNameShadowed) {
+                fnContext.localValues.set(ownFnName,
+                    makeConstantInfo(true, function(){}, true, false));
+                fnContext.immutableNames = new Set([
+                    ...(fnContext.immutableNames || []),
+                    ownFnName,
+                ]);
             }
             const isLocalName = name => localNames.has(name) ||
                 Boolean(fnContext.hoistedNames && fnContext.hoistedNames.has(name));
@@ -5182,13 +5198,17 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (state.throws) return null;
                     if (context.localValues && expression.left) {
                         if (expression.left.type === 'Identifier') {
-                            if (rightInfo) context.localValues.set(expression.left.name, rightInfo);
-                            else context.localValues.delete(expression.left.name);
+                            if (!isImmutableBinding(context, expression.left.name)) {
+                                if (rightInfo) context.localValues.set(expression.left.name, rightInfo);
+                                else context.localValues.delete(expression.left.name);
+                            }
                         } else if (expression.left.type === 'MemberExpression') {
                             mutateMemberReference(leftReference, rightInfo, context);
                         } else if (['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
                             for (const name of collectPatternNames(expression.left)) {
-                                context.localValues.delete(name);
+                                if (!isImmutableBinding(context, name)) {
+                                    context.localValues.delete(name);
+                                }
                             }
                         }
                     }
@@ -5211,6 +5231,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 if (!state.throws && context.localValues && expression.left &&
                     expression.left.type === 'Identifier') {
+                    if (isImmutableBinding(context, expression.left.name)) return leftInfo;
                     const updated = compoundOperator
                         ? binaryConstantInfo(compoundOperator, leftInfo, rightInfo) : null;
                     if (updated) {
@@ -5230,6 +5251,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 const targetReference = target && target.type === 'MemberExpression'
                     ? state.lastMemberReference : null;
                 if (context.localValues && target && target.type === 'Identifier') {
+                    if (isImmutableBinding(context, target.name)) return currentInfo;
                     if (currentInfo && currentInfo.valueKnown && typeof currentInfo.value === 'number') {
                         const step = expression.operator === '++' ? 1 : -1;
                         const value = currentInfo.value + step;
@@ -5646,6 +5668,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         } else {
                             info = context.localValues.get(declaration.id.name);
                         }
+                        if (isImmutableBinding(context, declaration.id.name)) continue;
                         if (info) context.localValues.set(declaration.id.name, info);
                         else context.localValues.delete(declaration.id.name);
                         if (declaration.id.name === 'undefined' && context.undefinedLexical) {
@@ -5760,6 +5783,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         } else {
                             info = generatorContext.localValues.get(declaration.id.name);
                         }
+                        if (isImmutableBinding(generatorContext, declaration.id.name)) continue;
                         if (info) generatorContext.localValues.set(declaration.id.name, info);
                         else generatorContext.localValues.delete(declaration.id.name);
                         if (declaration.id.name === 'undefined' &&

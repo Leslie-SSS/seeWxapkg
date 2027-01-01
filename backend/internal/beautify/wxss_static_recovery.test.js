@@ -5977,3 +5977,71 @@ test('round94: strict nested generators, super nested classes/parentheses/update
     }
   }
 });
+
+test('round95: super call helpers, super assignment targets, eval source handling, BigInt updates, and named function expression names', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    'class B { m(){ return 3; } } class A extends B { *g({x,...r}){ yield super.m(); } } return new A().g({x:1}).next().value;',
+    'class B { m(a,b){ return [a,b].join("|"); } } class A extends B { *g({x,...r}){ yield super.m(1, 2); } } return new A().g({x:1}).next().value;',
+    'class B {} class A extends B { *g({x,...r}){ [super.v] = [7]; yield this.v; } } return new A().g({x:1}).next().value;',
+    'class B {} class A extends B { *g({x,...r}){ var o; ({a: super.v, ...o} = {a: 7, b: 2}); yield [this.v, o.b].join(","); } } return new A().g({x:1}).next().value;',
+    'class B {} class A extends B { *g({x,...r}){ for (super.v of [5,6]) {} yield this.v; } } return new A().g({x:1}).next().value;',
+    'class B {} class A extends B { *g({x,...r}){ for ([super.v] of [[8]]) {} yield this.v; } } return new A().g({x:1}).next().value;',
+    'class B { get x(){ return 5; } } class A extends B { *g({x,...r}){ yield eval("super.x"); } } return new A().g({x:1}).next().value;',
+    'function* f({a,...r}) { yield eval("({arguments: 42}).arguments"); } return f({a:1}).next().value;',
+    'function* f({a,...r}) { yield eval("({arguments}).arguments"); } return f({a:1}).next().value;',
+    'function* f({a,...r}) { const eval = (s) => "got:" + s; yield eval("arguments"); } return f({a:1}).next().value;',
+    'function* f({a,...r}) { { let arguments = 7; yield eval("arguments"); } } return f({a:1}).next().value;',
+    'function* f({a,...r}) { yield eval("var arguments = 5; arguments"); } return f({a:1}).next().value;',
+    'function* f({a,...r}) { yield eval("let arguments = 5; arguments"); } return f({a:1}).next().value;',
+    'function* f({a,...r}) { yield eval("(() => { var arguments = 5; return arguments; })()"); } return f({a:1}).next().value;',
+    'function* f({a,...r}) { yield eval("arg" + "uments") === arguments; } return f({a:1}).next().value;',
+    'function* f({a,...r}) { arguments.tag = 7; yield eval("arg" + "uments").tag; } return f({a:1}).next().value;',
+    'class B { get v(){ return BigInt(2); } set v(n){ this._v = n; } } class A extends B { constructor(){ super(); this._v = BigInt(2); } *g({x,...r}){ yield super.v++; yield this._v; } } const it = new A().g({x:1}); return [it.next().value, it.next().value];',
+    'class B { get v(){ return BigInt(2); } set v(n){ this._v = n; } } class A extends B { constructor(){ super(); this._v = BigInt(2); } *g({x,...r}){ yield ++super.v; yield this._v; } } const it = new A().g({x:1}); return [it.next().value, it.next().value];',
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const errorCase = 'class B { get m(){ return { call(){ return 42; } }; } } class A extends B { *g({x,...r}){ yield super.m(); } } return new A().g({x:1}).next().value;';
+  let expectedError;
+  let actualError;
+  try { new Function(errorCase)(); } catch (error) { expectedError = error; }
+  try { new Function(combineParseableScripts([errorCase]))(); } catch (error) { actualError = error; }
+  assert.equal(actualError.name, expectedError.name);
+  assert.equal(actualError.message, expectedError.message);
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('var foo=1;var f=function foo(){return foo;};var r=f();return r?(yield 1):0;'), /^\.body\{\}\.after\{\}$/],
+    [loop('var g=(function foo(){ foo=0; return foo?1:2; })(); return g===1?(yield 1):0;'), /^\.body\{\}\.after\{\}$/],
+    [loop('var g=window.unknown; var f=function foo(){ return foo; }; var r=f(); return r?(yield 1):0;'), /^\.body\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round95-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
