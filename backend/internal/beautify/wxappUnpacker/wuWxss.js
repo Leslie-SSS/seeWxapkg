@@ -3989,6 +3989,37 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return {varNames, functionNames};
     };
+    const functionBodyHasUseStrict = fn => {
+        const body = fn && fn.body;
+        if (!body) return false;
+        if (Array.isArray(body.directives) && body.directives.some(directive =>
+            directive && directive.value && directive.value.value === 'use strict')) {
+            return true;
+        }
+        if (body.type !== 'BlockStatement') return false;
+        let seenDirective = false;
+        for (const statement of body.body || []) {
+            if (!statement) break;
+            if (statement.type === 'ExpressionStatement' && statement.expression &&
+                (statement.expression.type === 'Literal' ||
+                    statement.expression.type === 'StringLiteral') &&
+                statement.expression.value === 'use strict') {
+                seenDirective = true;
+                continue;
+            }
+            break;
+        }
+        return seenDirective;
+    };
+    const functionValueWithName = name => {
+        const fn = function(){};
+        try {
+            Object.defineProperty(fn, 'name', {value: name, configurable: true});
+        } catch (error) {
+            // Name metadata is best-effort for static analysis.
+        }
+        return fn;
+    };
     const functionContext = (fn, inherited) => {
         const lexical = functionTopLevelLexicalUndefined(fn);
         const parameterNames = new Set();
@@ -4012,6 +4043,9 @@ function scanStaticStyleCalls(code, options = {}) {
         const hoistedNames = new Set([...hoisted.varNames, ...hoisted.functionNames]);
         const localBindingNames = new Set([...parameterNames, ...hoistedNames]);
         return {
+            strict: Boolean((inherited && inherited.strict) || functionBodyHasUseStrict(fn)),
+            immutableNames: new Set(inherited && inherited.immutableNames
+                ? inherited.immutableNames : []),
             undefinedShadowed: Boolean((inherited && inherited.undefinedShadowed) ||
                 functionVarShadowsUndefined(fn)),
             undefinedLexical: lexical,
@@ -4299,7 +4333,10 @@ function scanStaticStyleCalls(code, options = {}) {
                 state.throws = true;
                 return;
             }
-            if (isImmutableBinding(context, pattern.name)) return;
+            if (isImmutableBinding(context, pattern.name)) {
+                if (options.assignment && context.strict) state.throws = true;
+                return;
+            }
             if (initInfo) context.localValues.set(pattern.name, initInfo);
             else context.localValues.delete(pattern.name);
             if (pattern.name === 'undefined' && context.undefinedLexical) {
@@ -4425,7 +4462,11 @@ function scanStaticStyleCalls(code, options = {}) {
             return;
         }
         for (const name of collectPatternNames(pattern)) {
-            if (!isImmutableBinding(context, name)) context.localValues.delete(name);
+            if (isImmutableBinding(context, name)) {
+                if (options.assignment && context.strict) state.throws = true;
+            } else {
+                context.localValues.delete(name);
+            }
         }
     };
     const constantLocalInfo = (expression, context = {}) => {
@@ -4736,6 +4777,9 @@ function scanStaticStyleCalls(code, options = {}) {
         if (!info || !info.fn || info.closure) return info;
         const localValues = context && context.localValues ? context.localValues : null;
         info.closure = new Map(localValues || []);
+        if (context && context.immutableNames && context.immutableNames.size > 0) {
+            info.closureImmutable = new Set(context.immutableNames);
+        }
         info.closureLayers = context && context.isIifeScope && context.iifeScopes
             ? context.iifeScopes.slice() : [];
         const shared = new Set();
@@ -4811,6 +4855,7 @@ function scanStaticStyleCalls(code, options = {}) {
         let calleeClosure = null;
         let calleeClosureShared = null;
         let calleeClosureLayers = null;
+        let calleeClosureImmutable = null;
         if (!callee) return null;
         if (callee.type === 'Identifier' && context.localValues) {
             const calleeInfo = context.localValues.get(callee.name);
@@ -4820,6 +4865,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 ? calleeInfo.closureShared : null;
             calleeClosureLayers = calleeInfo && calleeInfo.closureLayers
                 ? calleeInfo.closureLayers : null;
+            calleeClosureImmutable = calleeInfo && calleeInfo.closureImmutable
+                ? calleeInfo.closureImmutable : null;
         }
         if (!callee || !['FunctionExpression', 'ArrowFunctionExpression'].includes(callee.type)) {
             return null;
@@ -4857,6 +4904,9 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
             }
             const fnContext = functionContext(callee, context);
+            if (calleeClosureImmutable) {
+                for (const name of calleeClosureImmutable) fnContext.immutableNames.add(name);
+            }
             const hoistedLocalValues = new Map(fnContext.localValues);
             const localNames = new Set();
             const ownFnName = callee.type === 'FunctionExpression' && callee.id &&
@@ -4968,13 +5018,14 @@ function scanStaticStyleCalls(code, options = {}) {
                     fnContext.localValues.set(name, infoFromConstantValue(undefined));
                 }
             }
+            for (const name of fnContext.localBindingNames || []) {
+                if (fnContext.immutableNames) fnContext.immutableNames.delete(name);
+            }
             if (ownFnName && !ownFnNameShadowed) {
                 fnContext.localValues.set(ownFnName,
-                    makeConstantInfo(true, function(){}, true, false));
-                fnContext.immutableNames = new Set([
-                    ...(fnContext.immutableNames || []),
-                    ownFnName,
-                ]);
+                    makeConstantInfo(true, functionValueWithName(ownFnName), true, false));
+                fnContext.immutableNames = fnContext.immutableNames || new Set();
+                fnContext.immutableNames.add(ownFnName);
             }
             const isLocalName = name => localNames.has(name) ||
                 Boolean(fnContext.hoistedNames && fnContext.hoistedNames.has(name));
@@ -5020,6 +5071,9 @@ function scanStaticStyleCalls(code, options = {}) {
             const attachClosure = info => {
                 if (info && info.fn && !info.closure) {
                     info.closure = new Map(fnContext.localValues);
+                    if (fnContext.immutableNames && fnContext.immutableNames.size > 0) {
+                        info.closureImmutable = new Set(fnContext.immutableNames);
+                    }
                     const shared = new Set();
                     const scopes = fnContext.iifeScopes || [];
                     const scopedNames = new Set();
@@ -5198,17 +5252,27 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (state.throws) return null;
                     if (context.localValues && expression.left) {
                         if (expression.left.type === 'Identifier') {
-                            if (!isImmutableBinding(context, expression.left.name)) {
-                                if (rightInfo) context.localValues.set(expression.left.name, rightInfo);
-                                else context.localValues.delete(expression.left.name);
-                            }
+                            if (isImmutableBinding(context, expression.left.name)) {
+                                if (context.strict) {
+                                    state.throws = true;
+                                    return null;
+                                }
+                            } else if (rightInfo) context.localValues.set(expression.left.name, rightInfo);
+                            else context.localValues.delete(expression.left.name);
                         } else if (expression.left.type === 'MemberExpression') {
                             mutateMemberReference(leftReference, rightInfo, context);
                         } else if (['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
+                            let immutableStrict = false;
                             for (const name of collectPatternNames(expression.left)) {
-                                if (!isImmutableBinding(context, name)) {
+                                if (isImmutableBinding(context, name)) {
+                                    if (context.strict) immutableStrict = true;
+                                } else {
                                     context.localValues.delete(name);
                                 }
+                            }
+                            if (immutableStrict) {
+                                state.throws = true;
+                                return null;
                             }
                         }
                     }
@@ -5231,9 +5295,25 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 if (!state.throws && context.localValues && expression.left &&
                     expression.left.type === 'Identifier') {
-                    if (isImmutableBinding(context, expression.left.name)) return leftInfo;
                     const updated = compoundOperator
                         ? binaryConstantInfo(compoundOperator, leftInfo, rightInfo) : null;
+                    if (isImmutableBinding(context, expression.left.name)) {
+                        if (context.strict) {
+                            state.throws = true;
+                            return null;
+                        }
+                        if (compoundOperator) return updated;
+                        if (expression.operator === '||=') {
+                            return leftInfo && leftInfo.truthiness ? leftInfo : rightInfo;
+                        }
+                        if (expression.operator === '&&=') {
+                            return leftInfo && !leftInfo.truthiness ? leftInfo : rightInfo;
+                        }
+                        if (expression.operator === '??=') {
+                            return leftInfo && !leftInfo.nullish ? leftInfo : rightInfo;
+                        }
+                        return null;
+                    }
                     if (updated) {
                         context.localValues.set(expression.left.name, updated);
                         return updated;
@@ -5251,7 +5331,27 @@ function scanStaticStyleCalls(code, options = {}) {
                 const targetReference = target && target.type === 'MemberExpression'
                     ? state.lastMemberReference : null;
                 if (context.localValues && target && target.type === 'Identifier') {
-                    if (isImmutableBinding(context, target.name)) return currentInfo;
+                    if (isImmutableBinding(context, target.name)) {
+                        if (context.strict) {
+                            state.throws = true;
+                            return null;
+                        }
+                        if (currentInfo && currentInfo.valueKnown) {
+                            let oldNumber;
+                            try {
+                                oldNumber = +currentInfo.value;
+                            } catch (error) {
+                                return null;
+                            }
+                            const step = expression.operator === '++' ? 1 : -1;
+                            const next = oldNumber + step;
+                            const updatedInfo = makeConstantInfo(true, next, Boolean(next),
+                                next === null || next === undefined);
+                            return expression.prefix ? updatedInfo :
+                                makeConstantInfo(true, oldNumber, Boolean(oldNumber), false);
+                        }
+                        return null;
+                    }
                     if (currentInfo && currentInfo.valueKnown && typeof currentInfo.value === 'number') {
                         const step = expression.operator === '++' ? 1 : -1;
                         const value = currentInfo.value + step;
@@ -5719,7 +5819,18 @@ function scanStaticStyleCalls(code, options = {}) {
             ...context,
             localValues: new Map(context.localValues || []),
             localBindingNames: new Set(context.localBindingNames || []),
+            immutableNames: new Set(context.immutableNames || []),
         };
+        const generatorOwnName = fn.type === 'FunctionExpression' && fn.id &&
+            fn.id.type === 'Identifier' ? fn.id.name : null;
+        const generatorLocalDeclared = new Set();
+        for (const param of fn.params || []) {
+            if (param && param.type === 'Identifier') generatorLocalDeclared.add(param.name);
+            else if (param && param.type === 'AssignmentPattern' && param.left &&
+                param.left.type === 'Identifier') generatorLocalDeclared.add(param.left.name);
+            else if (param && param.type === 'RestElement' && param.argument &&
+                param.argument.type === 'Identifier') generatorLocalDeclared.add(param.argument.name);
+        }
         for (const statement of fn.body && fn.body.type === 'BlockStatement'
             ? fn.body.body || [] : []) {
             if (!statement) continue;
@@ -5728,12 +5839,30 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (!declaration || !declaration.id) continue;
                     for (const name of collectPatternNames(declaration.id, [])) {
                         generatorContext.localBindingNames.add(name);
+                        generatorLocalDeclared.add(name);
                     }
                 }
             } else if (statement.type === 'ClassDeclaration' && statement.id &&
                 statement.id.type === 'Identifier') {
                 generatorContext.localBindingNames.add(statement.id.name);
+                generatorLocalDeclared.add(statement.id.name);
+            } else if (statement.type === 'FunctionDeclaration' && statement.id &&
+                statement.id.type === 'Identifier') {
+                generatorLocalDeclared.add(statement.id.name);
+            } else if (statement.type === 'VariableDeclaration') {
+                for (const declaration of statement.declarations || []) {
+                    if (!declaration || !declaration.id) continue;
+                    for (const name of collectPatternNames(declaration.id, [])) {
+                        generatorLocalDeclared.add(name);
+                    }
+                }
             }
+        }
+        for (const name of generatorLocalDeclared) generatorContext.immutableNames.delete(name);
+        if (generatorOwnName && !generatorLocalDeclared.has(generatorOwnName)) {
+            generatorContext.localValues.set(generatorOwnName,
+                makeConstantInfo(true, functionValueWithName(generatorOwnName), true, false));
+            generatorContext.immutableNames.add(generatorOwnName);
         }
         for (const param of fn.params || []) {
             if (!param) continue;
@@ -6795,10 +6924,28 @@ function scanStaticStyleCalls(code, options = {}) {
                 delete targetScope.vars[id.name];
                 return false;
             }
+            let generatorCall = null;
+            if (init.type === 'CallExpression' && init.callee) {
+                if (init.callee.type === 'FunctionExpression' && init.callee.generator) {
+                    generatorCall = init.callee;
+                } else if (init.callee.type === 'Identifier') {
+                    const calleeRecord = lookupFunction(scope, init.callee.name);
+                    if (calleeRecord && calleeRecord.fn && calleeRecord.fn.generator &&
+                        bindingScopeFor(scope, init.callee.name) === calleeRecord.scope) {
+                        generatorCall = calleeRecord.fn;
+                    }
+                }
+            }
             const result = tryEvaluate(init, scope);
             targetScope.vars[id.name] = result.known ? result.value : UNKNOWN;
             targetScope.functions.delete(id.name);
             const initResult = scan(init, scope, varScope, cssFile);
+            if (!initResult && generatorCall) {
+                const kind = classifyIteratorFunction(generatorCall, {
+                    undefinedShadowed: Boolean(bindingScopeFor(scope, 'undefined')),
+                });
+                markIteratorAugmented(scope, id.name, kind);
+            }
             return initResult || false;
         }
         const patternNames = collectPatternNames(id);

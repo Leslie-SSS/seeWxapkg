@@ -63,7 +63,7 @@ function sanitizeModernScript(code, reservedCode = '') {
                 return;
             }
             if (type === 'ClassDeclaration' || type === 'ClassExpression') {
-                if (node.superClass) markStrictNodes(node.superClass, strict);
+                if (node.superClass) markStrictNodes(node.superClass, true);
                 if (node.body) markStrictNodes(node.body, true);
                 return;
             }
@@ -78,6 +78,185 @@ function sanitizeModernScript(code, reservedCode = '') {
             }
         };
         markStrictNodes(ast.program, false);
+        const outerEvalShadowed = new WeakMap();
+        (() => {
+            const patternEval = pattern => {
+                if (!pattern || typeof pattern !== 'object') return false;
+                if (pattern.type === 'Identifier') return pattern.name === 'eval';
+                if (pattern.type === 'AssignmentPattern') return patternEval(pattern.left);
+                if (pattern.type === 'RestElement') return patternEval(pattern.argument);
+                if (pattern.type === 'ArrayPattern') {
+                    return (pattern.elements || []).some(item => patternEval(item));
+                }
+                if (pattern.type === 'ObjectPattern') {
+                    return (pattern.properties || []).some(property => property &&
+                        (property.type === 'RestElement'
+                            ? patternEval(property.argument)
+                            : patternEval(property.value)));
+                }
+                return false;
+            };
+            const collectHoistedEval = (statements, names) => {
+                const scan = node => {
+                    if (!node || typeof node !== 'object') return;
+                    if (Array.isArray(node)) {
+                        for (const item of node) scan(item);
+                        return;
+                    }
+                    const type = node.type;
+                    if (type === 'FunctionDeclaration') {
+                        if (node.id && node.id.type === 'Identifier' &&
+                            node.id.name === 'eval') names.add('eval');
+                        return;
+                    }
+                    if (type === 'FunctionExpression' || type === 'ArrowFunctionExpression' ||
+                        type === 'ObjectMethod' || type === 'ClassMethod' ||
+                        type === 'ClassPrivateMethod' || type === 'ClassDeclaration' ||
+                        type === 'ClassExpression') return;
+                    if (type === 'VariableDeclaration' && node.kind === 'var') {
+                        for (const declaration of node.declarations || []) {
+                            if (declaration && declaration.id && patternEval(declaration.id)) {
+                                names.add('eval');
+                            }
+                        }
+                    }
+                    for (const key of Object.keys(node)) {
+                        if (key === 'loc' || key === 'range' || key === 'start' ||
+                            key === 'end' || key === 'type') continue;
+                        scan(node[key]);
+                    }
+                };
+                for (const statement of statements || []) scan(statement);
+            };
+            const collectDirectLexicalEval = (statements, names) => {
+                for (const statement of statements || []) {
+                    if (!statement) continue;
+                    if (statement.type === 'VariableDeclaration' && statement.kind !== 'var') {
+                        for (const declaration of statement.declarations || []) {
+                            if (declaration && declaration.id && patternEval(declaration.id)) {
+                                names.add('eval');
+                            }
+                        }
+                    } else if ((statement.type === 'ClassDeclaration' ||
+                        statement.type === 'FunctionDeclaration') && statement.id &&
+                        statement.id.type === 'Identifier' && statement.id.name === 'eval') {
+                        names.add('eval');
+                    }
+                }
+            };
+            const visitScoped = (node, shadowed) => {
+                if (!node || typeof node !== 'object') return;
+                if (Array.isArray(node)) {
+                    for (const item of node) visitScoped(item, shadowed);
+                    return;
+                }
+                const type = node.type;
+                if (type === 'Program') {
+                    const names = new Set();
+                    collectHoistedEval(node.body, names);
+                    collectDirectLexicalEval(node.body, names);
+                    const inner = shadowed || names.has('eval');
+                    for (const statement of node.body || []) visitScoped(statement, inner);
+                    return;
+                }
+                if (type === 'FunctionDeclaration' || type === 'FunctionExpression' ||
+                    type === 'ArrowFunctionExpression' || type === 'ObjectMethod' ||
+                    type === 'ClassMethod' || type === 'ClassPrivateMethod') {
+                    outerEvalShadowed.set(node, shadowed);
+                    const paramNames = new Set();
+                    if (type === 'FunctionExpression' && node.id &&
+                        node.id.type === 'Identifier' && node.id.name === 'eval') {
+                        paramNames.add('eval');
+                    }
+                    for (const param of node.params || []) {
+                        if (param && patternEval(param)) paramNames.add('eval');
+                    }
+                    const paramShadow = shadowed || paramNames.has('eval');
+                    for (const param of node.params || []) visitScoped(param, paramShadow);
+                    if (node.body && node.body.type === 'BlockStatement') {
+                        const bodyNames = new Set(paramNames);
+                        collectHoistedEval(node.body.body, bodyNames);
+                        collectDirectLexicalEval(node.body.body, bodyNames);
+                        const bodyShadow = shadowed || bodyNames.has('eval');
+                        for (const statement of node.body.body || []) {
+                            visitScoped(statement, bodyShadow);
+                        }
+                    } else if (node.body) {
+                        visitScoped(node.body, shadowed || paramNames.has('eval'));
+                    }
+                    return;
+                }
+                if (type === 'BlockStatement') {
+                    const names = new Set();
+                    collectDirectLexicalEval(node.body, names);
+                    const inner = shadowed || names.has('eval');
+                    for (const statement of node.body || []) visitScoped(statement, inner);
+                    return;
+                }
+                if (type === 'ForStatement') {
+                    let inner = shadowed;
+                    if (node.init && node.init.type === 'VariableDeclaration' &&
+                        node.init.kind !== 'var') {
+                        const names = new Set();
+                        collectDirectLexicalEval([node.init], names);
+                        if (names.has('eval')) inner = true;
+                    }
+                    for (const key of ['init', 'test', 'update', 'body']) {
+                        visitScoped(node[key], inner);
+                    }
+                    return;
+                }
+                if (type === 'ForInStatement' || type === 'ForOfStatement') {
+                    let inner = shadowed;
+                    if (node.left && node.left.type === 'VariableDeclaration' &&
+                        node.left.kind !== 'var') {
+                        const names = new Set();
+                        collectDirectLexicalEval([node.left], names);
+                        if (names.has('eval')) inner = true;
+                    }
+                    visitScoped(node.left, inner);
+                    visitScoped(node.right, inner);
+                    visitScoped(node.body, inner);
+                    return;
+                }
+                if (type === 'CatchClause') {
+                    const inner = shadowed || Boolean(node.param && patternEval(node.param));
+                    visitScoped(node.param, inner);
+                    visitScoped(node.body, inner);
+                    return;
+                }
+                if (type === 'SwitchStatement') {
+                    visitScoped(node.discriminant, shadowed);
+                    const names = new Set();
+                    for (const switchCase of node.cases || []) {
+                        collectDirectLexicalEval(switchCase.consequent, names);
+                    }
+                    const inner = shadowed || names.has('eval');
+                    for (const switchCase of node.cases || []) {
+                        visitScoped(switchCase.test, inner);
+                        for (const statement of switchCase.consequent || []) {
+                            visitScoped(statement, inner);
+                        }
+                    }
+                    return;
+                }
+                if (type === 'ClassDeclaration' || type === 'ClassExpression') {
+                    const inner = shadowed || Boolean(node.id &&
+                        node.id.type === 'Identifier' && node.id.name === 'eval');
+                    if (node.superClass) visitScoped(node.superClass, inner);
+                    if (node.body) {
+                        for (const element of node.body.body || []) visitScoped(element, inner);
+                    }
+                    return;
+                }
+                for (const key of Object.keys(node)) {
+                    if (key === 'loc' || key === 'range' || key === 'start' ||
+                        key === 'end' || key === 'type') continue;
+                    visitScoped(node[key], shadowed);
+                }
+            };
+            visitScoped(ast.program, false);
+        })();
         const canParse = text => {
             try {
                 parseScript(text);
@@ -448,6 +627,30 @@ function sanitizeModernScript(code, reservedCode = '') {
             }
             return {varNames, functionNames};
         };
+        const staticEvalString = node => {
+            if (!node || typeof node !== 'object') return null;
+            if (node.type === 'StringLiteral' || node.type === 'Literal') {
+                return typeof node.value === 'string' ? node.value : null;
+            }
+            if (node.type === 'TemplateLiteral' &&
+                (!node.expressions || node.expressions.length === 0)) {
+                const quasi = node.quasis && node.quasis[0];
+                if (!quasi) return '';
+                if (quasi.value && typeof quasi.value === 'object') {
+                    return quasi.value.cooked !== undefined
+                        ? quasi.value.cooked : quasi.value.raw;
+                }
+                return typeof quasi.value === 'string' ? quasi.value : null;
+            }
+            if (node.type === 'BinaryExpression' && node.operator === '+') {
+                const left = staticEvalString(node.left);
+                if (left === null) return null;
+                const right = staticEvalString(node.right);
+                if (right === null) return null;
+                return left + right;
+            }
+            return null;
+        };
         const rewriteArgumentsReferences = (content, alias, options = {}) => {
             const prefix = 'function* __seewx_gen__(){';
             let parsed;
@@ -592,14 +795,15 @@ function sanitizeModernScript(code, reservedCode = '') {
                     type === 'ClassMethod' || type === 'ClassPrivateMethod') return;
                 if (!options.skipEval && !shadowed && type === 'CallExpression' && node.callee &&
                     node.callee.type === 'Identifier' && node.callee.name === 'eval' &&
-                    node.arguments && node.arguments.length === 1 &&
-                    node.arguments[0] && node.arguments[0].type === 'StringLiteral') {
-                    const literal = node.arguments[0];
-                    const rewritten = rewriteArgumentsReferences(literal.value, alias,
+                    node.arguments && node.arguments.length === 1) {
+                    const argument = node.arguments[0];
+                    const evalSource = staticEvalString(argument);
+                    if (evalSource === null) return;
+                    const rewritten = rewriteArgumentsReferences(evalSource, alias,
                         {skipEval: true}).content;
-                    if (rewritten !== literal.value) {
-                        const start = literal.start - prefix.length;
-                        const end = literal.end - prefix.length;
+                    if (rewritten !== evalSource) {
+                        const start = argument.start - prefix.length;
+                        const end = argument.end - prefix.length;
                         const text = JSON.stringify(rewritten)
                             .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
                         replacements.set(start + ':' + end, {start, end, text});
@@ -778,8 +982,36 @@ function sanitizeModernScript(code, reservedCode = '') {
             const getHelper = allocateTempName();
             const setHelper = allocateTempName();
             const callHelper = allocateTempName();
+            const numHelper = allocateTempName();
             const reflectTemp = allocateReflectCapture();
-            const helpers = {getHelper, setHelper, callHelper, reflectTemp};
+            const useFlags = {call: false, update: false, delete: false};
+            const localTemps = [];
+            const newTemp = () => {
+                const name = allocateTempName();
+                localTemps.push(name);
+                return name;
+            };
+            const helpers = {getHelper, setHelper, callHelper, numHelper, reflectTemp};
+            let refErrorTemp = null;
+            const getRefErrorTemp = () => {
+                if (!refErrorTemp) refErrorTemp = allocateIntrinsicCapture('ReferenceError');
+                return refErrorTemp;
+            };
+            let bigIntTemp = null;
+            const getBigIntTemp = () => {
+                if (!bigIntTemp) bigIntTemp = allocateIntrinsicCapture('BigInt');
+                return bigIntTemp;
+            };
+            let typeErrTemp = null;
+            const getTypeErrTemp = () => {
+                if (!typeErrTemp) typeErrTemp = allocateIntrinsicCapture('TypeError');
+                return typeErrTemp;
+            };
+            let symbolTemp = null;
+            const getSymbolTemp = () => {
+                if (!symbolTemp) symbolTemp = allocateIntrinsicCapture('Symbol');
+                return symbolTemp;
+            };
             const rewriteSuperRange = (source, rangeOptions = {}) => {
                 if (!/\bsuper\b/.test(source)) return {content: source, changed: false};
                 const prefix = 'class __G extends __B { *__m(){';
@@ -859,50 +1091,55 @@ function sanitizeModernScript(code, reservedCode = '') {
                     }
                     return false;
                 };
-                const renderPatternTarget = (pattern, setters) => {
+                const visitPropertyOnly = node => visit(node);
+                const renderPatternTarget = (pattern, holderInits) => {
                     if (!pattern) return '';
                     const type = pattern.type;
                     if (isSuperMember(pattern)) {
-                        if (pattern.computed) visit(pattern.property, pattern, 'property', false);
+                        if (pattern.computed) visitPropertyOnly(pattern.property);
                         const keyExpr = propertyKeyText(pattern);
-                        const temp = allocateNullishTemp();
-                        setters.push(setHelper + '(' + keyExpr + ', ' + temp + ')');
-                        return temp;
+                        const keyThunk = newTemp();
+                        const holder = newTemp();
+                        const setterParam = allocateTempName();
+                        holderInits.push(keyThunk + ' = () => (' + keyExpr + ')');
+                        holderInits.push(holder + ' = { set v(' + setterParam + ') { ' +
+                            setHelper + '(' + keyThunk + '(), ' + setterParam + '); } }');
+                        return holder + '.v';
                     }
                     if (type === 'AssignmentPattern') {
-                        const leftText = renderPatternTarget(pattern.left, setters);
-                        visit(pattern.right, pattern, 'right', false);
-                        return '(' + leftText + ' = ' + renderExpression(pattern.right) + ')';
+                        const leftText = renderPatternTarget(pattern.left, holderInits);
+                        visit(pattern.right);
+                        return leftText + ' = ' + renderExpression(pattern.right);
                     }
                     if (type === 'RestElement') {
-                        return '...' + renderPatternTarget(pattern.argument, setters);
+                        return '...' + renderPatternTarget(pattern.argument, holderInits);
                     }
                     if (type === 'ObjectPattern') {
                         const props = (pattern.properties || []).map(property => {
                             if (property.type === 'RestElement') {
-                                return '...' + renderPatternTarget(property.argument, setters);
+                                return '...' + renderPatternTarget(property.argument, holderInits);
                             }
                             let keyText;
                             if (property.computed) {
-                                visit(property.key, property, 'key', false);
+                                visitPropertyOnly(property.key);
                                 keyText = '[' + renderExpression(property.key) + ']';
                             } else {
                                 keyText = source.slice(toStart(property.key), toEnd(property.key));
                             }
                             return keyText + ': ' +
-                                renderPatternTarget(property.value, setters);
+                                renderPatternTarget(property.value, holderInits);
                         });
                         return '{' + props.join(', ') + '}';
                     }
                     if (type === 'ArrayPattern') {
                         const elements = (pattern.elements || []).map(element =>
-                            element ? renderPatternTarget(element, setters) : '');
+                            element ? renderPatternTarget(element, holderInits) : '');
                         return '[' + elements.join(', ') + ']';
                     }
                     if (type === 'MemberExpression' && !isSuperMember(pattern)) {
-                        if (pattern.computed) visit(pattern.property, pattern, 'property', false);
+                        if (pattern.computed) visitPropertyOnly(pattern.property);
                         if (pattern.object && pattern.object.type !== 'Super') {
-                            visit(pattern.object, pattern, 'object', false);
+                            visitPropertyOnly(pattern.object);
                         }
                         return renderExpression(pattern);
                     }
@@ -929,59 +1166,75 @@ function sanitizeModernScript(code, reservedCode = '') {
                     }
                     if (!rangeOptions.skipEval && type === 'CallExpression' && node.callee &&
                         node.callee.type === 'Identifier' && node.callee.name === 'eval' &&
-                        node.arguments && node.arguments.length === 1 &&
-                        node.arguments[0] && node.arguments[0].type === 'StringLiteral') {
-                        const literal = node.arguments[0];
-                        const rewritten = rewriteSuperRange(literal.value, {skipEval: true});
+                        node.arguments && node.arguments.length === 1) {
+                        const argument = node.arguments[0];
+                        const evalSource = staticEvalString(argument);
+                        if (evalSource === null) return;
+                        const rewritten = rewriteSuperRange(evalSource, {skipEval: false});
                         if (rewritten.changed) {
-                            const start = literal.start - offset;
-                            const end = literal.end - offset;
+                            const start = argument.start - offset;
+                            const end = argument.end - offset;
                             const text = JSON.stringify(rewritten.content)
                                 .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
                             replaceRange(start, end, text);
                         }
                         return;
                     }
+                    if (type === 'UnaryExpression' && node.operator === 'delete' &&
+                        isSuperMember(node.argument)) {
+                        useFlags.delete = true;
+                        const start = toStart(node);
+                        const end = toEnd(node);
+                        const replacement = '(function(){throw new ' + getRefErrorTemp() +
+                            '(' + JSON.stringify("Unsupported reference to 'super'") + ');})()';
+                        replaceRange(start, end, replacement);
+                        return;
+                    }
                     if ((type === 'ForOfStatement' || type === 'ForInStatement') &&
                         node.left && patternHasSuper(node.left)) {
                         const left = node.left;
-                        if (isSuperMember(left) && left.computed) {
-                            visit(left.property);
-                        }
+                        if (isSuperMember(left) && left.computed) visit(left.property);
                         if (node.right) visit(node.right);
                         if (node.body) visit(node.body);
                         const start = toStart(node);
                         const end = toEnd(node);
-                        const loopTemp = allocateNullishTemp();
-                        const setters = [];
-                        let leading = '';
-                        if (isSuperMember(left)) {
-                            setters.push(setHelper + '(' + propertyKeyText(left) + ', ' +
-                                loopTemp + ')');
-                        } else {
-                            const patternText = renderPatternTarget(left, setters);
-                            leading = '(' + patternText + ' = ' + loopTemp + ');';
-                        }
+                        const holderInits = [];
+                        const leftText = renderPatternTarget(left, holderInits);
                         const rightText = node.right ? renderExpression(node.right) : '';
                         const bodyText = node.body ? renderExpression(node.body) : ';';
                         const keyword = type === 'ForOfStatement' ? ' of ' : ' in ';
-                        const replacement = 'for (' + loopTemp + keyword + rightText + ') { ' +
-                            leading + setters.join('; ') + (setters.length ? '; ' : '') +
-                            bodyText + ' }';
+                        const inits = holderInits.map(item => '(' + item + ')').join(', ');
+                        const replacement = '{ ' + (inits ? inits + '; ' : '') +
+                            'for (' + leftText + keyword + rightText + ') ' + bodyText + ' }';
                         removeEditsInRange(start, end);
                         addEdit(start, end, replacement);
                         return;
                     }
                     if (type === 'CallExpression' && isSuperMember(node.callee)) {
-                        if (node.callee.computed) visit(node.callee.property);
+                        useFlags.call = true;
+                        const member = node.callee;
+                        if (member.computed) visit(member.property);
                         for (const argument of node.arguments || []) visit(argument);
                         const start = toStart(node);
                         const end = toEnd(node);
-                        const keyExpr = propertyKeyText(node.callee);
+                        const keyExpr = propertyKeyText(member);
+                        let suffix;
+                        if (!member.computed && member.property &&
+                            member.property.type === 'Identifier') {
+                            suffix = '.' + member.property.name;
+                        } else if (member.computed && member.property &&
+                            member.property.type === 'StringLiteral') {
+                            suffix = '.' + member.property.value;
+                        } else if (member.computed && member.property) {
+                            suffix = '[' + source.slice(toStart(member.property),
+                                toEnd(member.property)) + ']';
+                        } else {
+                            suffix = '.';
+                        }
                         const args = (node.arguments || []).map(argument =>
                             renderExpression(argument));
-                        const replacement = callHelper + '(' + keyExpr + ', [' +
-                            args.join(', ') + '])';
+                        const replacement = callHelper + '(' + keyExpr + ', () => [' +
+                            args.join(', ') + '], ' + JSON.stringify(suffix) + ')';
                         removeEditsInRange(start, end);
                         addEdit(start, end, replacement);
                         return;
@@ -991,14 +1244,15 @@ function sanitizeModernScript(code, reservedCode = '') {
                         if (node.right) visit(node.right);
                         const start = toStart(node);
                         const end = toEnd(node);
-                        const rhsTemp = allocateNullishTemp();
-                        const setters = [];
-                        const patternText = renderPatternTarget(node.left, setters);
+                        const rhsTemp = newTemp();
+                        const holderInits = [];
+                        const patternText = renderPatternTarget(node.left, holderInits);
                         const rightText = renderExpression(node.right);
-                        const replacement = '((' + rhsTemp + ' = ' + rightText + '), (' +
-                            patternText + ' = ' + rhsTemp + ')' +
-                            (setters.length ? ', ' + setters.join(', ') : '') +
-                            ', ' + rhsTemp + ')';
+                        const inits = holderInits.map(item => '(' + item + ')');
+                        const replacement = '((' + inits.concat([
+                            rhsTemp + ' = ' + rightText,
+                        ]).join(', ') + '), (' + patternText + ' = ' + rhsTemp + '), ' +
+                            rhsTemp + ')';
                         removeEditsInRange(start, end);
                         addEdit(start, end, replacement);
                         return;
@@ -1012,27 +1266,22 @@ function sanitizeModernScript(code, reservedCode = '') {
                         const end = toEnd(node);
                         let replacement;
                         if (type === 'UpdateExpression') {
+                            useFlags.update = true;
                             const keyExpr = propertyKeyText(member);
-                            const keyTemp = allocateNullishTemp();
-                            const oldTemp = allocateNullishTemp();
-                            const add = node.operator === '++';
-                            const numeric = '(typeof ' + oldTemp + " === 'bigint' ? " +
-                                oldTemp + ' : +' + oldTemp + ')';
-                            const nextBig = oldTemp + (add ? ' + BigInt(1)' : ' - BigInt(1)');
-                            const nextNumber = numeric + (add ? ' + 1' : ' - 1');
+                            const keyTemp = newTemp();
+                            const numTemp = newTemp();
+                            const nextValue = '(typeof ' + numTemp + " === 'bigint' ? " +
+                                numTemp + ' + ' + getBigIntTemp() + '(1) : ' + numTemp + ' + 1)';
                             if (node.prefix) {
                                 replacement = '((' + keyTemp + ' = ' + keyExpr + '), (' +
-                                    oldTemp + ' = ' + getHelper + '(' + keyTemp + ')), ' +
-                                    setHelper + '(' + keyTemp + ', (typeof ' + oldTemp +
-                                    " === 'bigint' ? " + nextBig + ' : ' + nextNumber + ')))';
+                                    numTemp + ' = ' + numHelper + '(' + getHelper + '(' +
+                                    keyTemp + '))), ' + setHelper + '(' + keyTemp + ', ' +
+                                    nextValue + '))';
                             } else {
-                                const numTemp = allocateNullishTemp();
                                 replacement = '((' + keyTemp + ' = ' + keyExpr + '), (' +
-                                    oldTemp + ' = ' + getHelper + '(' + keyTemp + ')), (' +
-                                    numTemp + ' = ' + numeric + '), ' + setHelper + '(' +
-                                    keyTemp + ', (typeof ' + oldTemp + " === 'bigint' ? " +
-                                    oldTemp + (add ? ' + BigInt(1)' : ' - BigInt(1)') + ' : ' + numTemp +
-                                    (add ? ' + 1' : ' - 1') + ')), ' + numTemp + ')';
+                                    numTemp + ' = ' + numHelper + '(' + getHelper + '(' +
+                                    keyTemp + '))), ' + setHelper + '(' + keyTemp + ', ' +
+                                    nextValue + '), ' + numTemp + ')';
                             }
                         } else {
                             const op = node.operator;
@@ -1041,8 +1290,8 @@ function sanitizeModernScript(code, reservedCode = '') {
                             if (op === '=') {
                                 replacement = setHelper + '(' + keyExpr + ', ' + rightText + ')';
                             } else if (op === '||=' || op === '&&=' || op === '??=') {
-                                const keyTemp = allocateNullishTemp();
-                                const valTemp = allocateNullishTemp();
+                                const keyTemp = newTemp();
+                                const valTemp = newTemp();
                                 const getCall = getHelper + '(' + keyTemp + ')';
                                 const setCall = setHelper + '(' + keyTemp + ', ' + rightText + ')';
                                 let expression;
@@ -1057,7 +1306,7 @@ function sanitizeModernScript(code, reservedCode = '') {
                                 replacement = '((' + keyTemp + ' = ' + keyExpr + '), ' + expression + ')';
                             } else {
                                 const compoundOp = op.slice(0, -1);
-                                const keyTemp = allocateNullishTemp();
+                                const keyTemp = newTemp();
                                 const inner = getHelper + '(' + keyTemp + ') ' + compoundOp + ' (' + rightText + ')';
                                 replacement = setHelper + '((' + keyTemp + ' = ' + keyExpr + '), ' + inner + ')';
                             }
@@ -1091,17 +1340,36 @@ function sanitizeModernScript(code, reservedCode = '') {
             };
             const result = rewriteSuperRange(content, options);
             if (!result.changed) {
-                return {content, getHelper: null, setHelper: null, callHelper: null, reflectTemp: null};
+                return {content, getHelper: null, setHelper: null, callHelper: null,
+                    numHelper: null, reflectTemp: null, temps: [], bigIntTemp: null,
+                    symbolTemp: null, typeErrTemp: null, refErrorTemp: null};
             }
+            let typeErrTempFinal = null;
+            if (useFlags.call || useFlags.update) typeErrTempFinal = getTypeErrTemp();
+            let symbolTempFinal = null;
+            if (useFlags.update) symbolTempFinal = getSymbolTemp();
+            let bigIntTempFinal = null;
+            if (useFlags.update) bigIntTempFinal = getBigIntTemp();
+            let refErrorTempFinal = null;
+            if (useFlags.delete) refErrorTempFinal = getRefErrorTemp();
             return {
                 content: result.content,
                 getHelper: helpers.getHelper,
                 setHelper: helpers.setHelper,
-                callHelper: helpers.callHelper,
+                callHelper: useFlags.call ? helpers.callHelper : null,
+                numHelper: useFlags.update ? helpers.numHelper : null,
                 reflectTemp: helpers.reflectTemp,
+                temps: localTemps.slice(),
+                bigIntTemp: bigIntTempFinal,
+                symbolTemp: symbolTempFinal,
+                typeErrTemp: typeErrTempFinal,
+                refErrorTemp: refErrorTempFinal,
             };
         };
         const functionBindsName = (fnNode, name) => {
+            if (fnNode.id && fnNode.id.type === 'Identifier' && fnNode.id.name === name) {
+                return true;
+            }
             for (const param of fnNode.params || []) {
                 if (param && collectBoundPatternNames(param).has(name)) return true;
             }
@@ -1175,30 +1443,62 @@ function sanitizeModernScript(code, reservedCode = '') {
                 } else if (isGenerator) {
                     const argsAlias = allocateTempName();
                     aliasDeclarations.push('var ' + argsAlias + ' = arguments;');
-                    const evalShadowed = functionBindsName(node, 'eval');
+                    const evalShadowed = functionBindsName(node, 'eval') ||
+                        outerEvalShadowed.get(node) === true;
                     const superResult = rewriteSuperReferences(content,
                         {skipEval: evalShadowed});
                     if (superResult.getHelper && superResult.setHelper) {
-                        aliasDeclarations.push('var ' + superResult.getHelper +
+                        const helperParts = ['var ' + superResult.getHelper +
                             ' = (__k) => super[__k];var ' + superResult.setHelper +
-                            ' = (__k, __v) => (super[__k] = __v);' +
-                            (superResult.callHelper
-                                ? 'var ' + superResult.callHelper +
-                                    ' = (__k, __a) => {var __f = super[__k];' +
-                                    'if (typeof __f !== "function") throw new TypeError(' +
-                                    '"(intermediate value)" + (typeof __k === "symbol" ? ' +
-                                    '"[" + __k.toString() + "]" : "." + String(__k)) + ' +
-                                    '" is not a function");' +
-                                    'var __R = ' + superResult.reflectTemp + ';' +
-                                    'return __R ? __R.apply(__f, this, __a) : __f.apply(this, __a);' +
-                                    '};'
-                                : ''));
+                            ' = (__k, __v) => (super[__k] = __v);'];
+                        if (superResult.callHelper) {
+                            helperParts.push('var ' + superResult.callHelper +
+                                ' = (__k, __t, __s) => {var __f = super[__k];' +
+                                'if (typeof __f !== "function") throw new ' +
+                                superResult.typeErrTemp +
+                                '("(intermediate value)" + __s + " is not a function");' +
+                                'var __a = __t();var __R = ' + superResult.reflectTemp + ';' +
+                                'return __R ? __R.apply(__f, this, __a) : ' +
+                                '__f.apply(this, __a);};');
+                        }
+                        if (superResult.numHelper) {
+                            helperParts.push('var ' + superResult.numHelper + ' = (__v) => {' +
+                                'if (__v === null || (typeof __v !== "object" && ' +
+                                'typeof __v !== "function")) return typeof __v === "bigint" ? ' +
+                                '__v : +__v;' +
+                                'var __S = ' + superResult.symbolTemp + ';var __R = ' +
+                                superResult.reflectTemp + ';var __p;' +
+                                'var __ex = __S ? __v[__S.toPrimitive] : void 0;' +
+                                'if (__ex !== void 0 && __ex !== null) {' +
+                                'if (typeof __ex !== "function") throw new ' +
+                                superResult.typeErrTemp +
+                                '("Symbol.toPrimitive is not a function");' +
+                                '__p = __R ? __R.apply(__ex, __v, ["number"]) : ' +
+                                '__ex.call(__v, "number");' +
+                                '} else {var __vo = __v.valueOf;' +
+                                '__p = typeof __vo === "function" ? (__R ? ' +
+                                '__R.apply(__vo, __v, []) : __vo.call(__v)) : __v;' +
+                                'if (__p !== null && (typeof __p === "object" || ' +
+                                'typeof __p === "function")) {var __ts = __v.toString;' +
+                                '__p = typeof __ts === "function" ? (__R ? ' +
+                                '__R.apply(__ts, __v, []) : __ts.call(__v)) : __p;}}' +
+                                'return typeof __p === "bigint" ? __p : +__p;};');
+                        }
+                        aliasDeclarations.push(helperParts.join(''));
+                    }
+                    if (superResult.temps && superResult.temps.length > 0) {
+                        aliasDeclarations.push('var ' + superResult.temps.join(', ') + ';');
                     }
                     const argResult = rewriteArgumentsReferences(superResult.content,
                         argsAlias, {skipEval: evalShadowed});
                     let generatorContent = argResult.content;
-                    if (!strictFunctionNodes.has(node) && !argResult.shadowed) {
+                    const isStrictGenerator = strictFunctionNodes.has(node);
+                    if (!isStrictGenerator && !argResult.shadowed) {
                         generatorContent = 'arguments = ' + argsAlias + ';' + generatorContent;
+                    }
+                    if (isStrictGenerator && /\beval\b/.test(content)) {
+                        return prepared.header + '{' + prepared.prelude +
+                            aliasDeclarations.join('') + generatorContent + '}';
                     }
                     const innerRest = allocateTempName();
                     const prefix = (isAsync ? 'async ' : '') + 'function*';
@@ -1250,6 +1550,28 @@ function sanitizeModernScript(code, reservedCode = '') {
                     'catch(__seewx_reflect_error){return null;}})()');
             }
             return reflectCaptureTemp;
+        };
+        const intrinsicCaptures = new Map();
+        const allocateIntrinsicCapture = name => {
+            if (!intrinsicCaptures.has(name)) {
+                let expression;
+                if (name === 'BigInt' || name === 'Symbol') {
+                    expression = "(function(){try{return (function(){}).constructor('return " +
+                        name + "')();}catch(__e){return typeof " + name + " === 'function' ? " +
+                        name + ' : void 0;}})()';
+                } else if (name === 'TypeError') {
+                    expression = "(function(){try{(null).__seewx_intrinsic__}catch(__e){return __e.constructor}})()";
+                } else {
+                    const missing = '__seewx_missing_' + scriptTempCounter + '__';
+                    scriptTempCounter += 1;
+                    expression = "(function(){try{(function(){'use strict';" + missing +
+                        ';})()}catch(__e){return __e.constructor}})()';
+                }
+                const temp = allocateNullishTemp();
+                intrinsicCaptures.set(name, temp);
+                prefixInitializers.set(temp, expression);
+            }
+            return intrinsicCaptures.get(name);
         };
         let restHelperTemp = null;
         const allocateRestHelper = () => {
