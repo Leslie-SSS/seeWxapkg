@@ -1157,7 +1157,10 @@ function sanitizeModernScript(code) {
                             statements.push('var ' + text + ';');
                         }
                     }
-                    if (valid) return statements.join(' ');
+                    if (valid) {
+                        if (statements.length > 1) return '{ ' + statements.join(' ') + ' }';
+                        return statements.join(' ');
+                    }
                 }
                 if (Array.isArray(node.declarations) && node.declarations.length > 1) {
                     const parts = [];
@@ -1226,58 +1229,103 @@ function sanitizeModernScript(code) {
                 if (node.init && node.init.type === 'VariableDeclaration' &&
                     bindings && bindings.size > 0 && node.init.kind === 'var') {
                     const declarations = node.init.declarations || [];
-                    if (declarations.some(declaration => declaration && declaration.id &&
-                        declaration.id.type === 'Identifier' && bindings.has(declaration.id.name))) {
-                        const ordered = [];
-                        let hasUnboundVar = false;
+                    const hasBoundDeclarator = declarations.some(declaration => {
+                        if (!declaration || !declaration.id) return false;
+                        const names = declaration.id.type === 'Identifier'
+                            ? [declaration.id.name]
+                            : Array.from(collectBoundPatternNames(declaration.id));
+                        return names.some(name => bindings.has(name));
+                    });
+                    if (hasBoundDeclarator) {
+                        const entries = [];
                         let valid = true;
                         for (const declaration of declarations) {
-                            if (!declaration || !declaration.id ||
-                                declaration.id.type !== 'Identifier') {
+                            if (!declaration || !declaration.id) {
                                 valid = false;
                                 break;
                             }
-                            const name = declaration.id.name;
-                            if (bindings.has(name)) {
-                                if (declaration.init) {
-                                    const initExpr = sanitizeExpression(declaration.init);
-                                    if (initExpr === null) {
-                                        valid = false;
-                                        break;
+                            const id = declaration.id;
+                            const initExpr = declaration.init
+                                ? sanitizeExpression(declaration.init) : null;
+                            if (declaration.init && initExpr === null) {
+                                valid = false;
+                                break;
+                            }
+                            if (id.type === 'Identifier') {
+                                const name = id.name;
+                                if (bindings.has(name)) {
+                                    if (initExpr !== null) {
+                                        entries.push({kind: 'boundExpr', text:
+                                            '(' + name + ' = ' + wrapExpression(initExpr) + ')'});
                                     }
-                                    ordered.push({bound: true, text:
-                                        '(' + name + ' = ' + wrapExpression(initExpr) + ')'});
-                                }
-                            } else {
-                                hasUnboundVar = true;
-                                if (declaration.init) {
-                                    const initExpr = sanitizeExpression(declaration.init);
-                                    if (initExpr === null) {
-                                        valid = false;
-                                        break;
-                                    }
-                                    ordered.push({bound: false, decl: name, init: initExpr});
+                                } else if (declaration.init) {
+                                    entries.push({kind: 'varDecl', decl: name, init: initExpr});
                                 } else {
-                                    ordered.push({bound: false, decl: name, init: null});
+                                    entries.push({kind: 'varDecl', decl: name, init: null});
                                 }
+                                continue;
+                            }
+                            if (!['ObjectPattern', 'ArrayPattern'].includes(id.type) ||
+                                patternHasObjectRest(id)) {
+                                valid = false;
+                                break;
+                            }
+                            const patternText = sanitizePattern(id);
+                            if (patternText === null) {
+                                valid = false;
+                                break;
+                            }
+                            const boundNames = Array.from(collectBoundPatternNames(id));
+                            const bound = boundNames.filter(name => bindings.has(name));
+                            const fresh = boundNames.filter(name => !bindings.has(name));
+                            if (bound.length === 0) {
+                                if (initExpr === null) {
+                                    valid = false;
+                                    break;
+                                }
+                                entries.push({kind: 'varDecl',
+                                    decl: patternText + ' = ' + wrapExpression(initExpr),
+                                    init: null, rawDecl: true});
+                            } else if (fresh.length === 0) {
+                                if (initExpr !== null) {
+                                    entries.push({kind: 'boundExpr', text:
+                                        '(' + patternText + ' = ' +
+                                        wrapExpression(initExpr) + ')'});
+                                }
+                            } else if (initExpr === null) {
+                                valid = false;
+                                break;
+                            } else {
+                                entries.push({kind: 'mixedPattern', fresh,
+                                    patternText, initExpr});
                             }
                         }
                         if (valid) {
-                            if (hasUnboundVar) {
+                            const needsVarList = entries.some(entry =>
+                                entry.kind === 'varDecl' || entry.kind === 'mixedPattern');
+                            if (needsVarList) {
                                 const varParts = [];
-                                for (const entry of ordered) {
-                                    if (entry.bound) {
+                                for (const entry of entries) {
+                                    if (entry.kind === 'boundExpr') {
                                         const temp = allocateTempName();
                                         varParts.push(temp + ' = ' + entry.text);
-                                    } else {
-                                        varParts.push(entry.decl + (entry.init !== null
-                                            ? ' = ' + wrapExpression(entry.init) : ''));
+                                    } else if (entry.kind === 'varDecl') {
+                                        if (entry.rawDecl) varParts.push(entry.decl);
+                                        else {
+                                            varParts.push(entry.decl + (entry.init !== null
+                                                ? ' = ' + wrapExpression(entry.init) : ''));
+                                        }
+                                    } else if (entry.kind === 'mixedPattern') {
+                                        for (const name of entry.fresh) varParts.push(name);
+                                        const temp = allocateTempName();
+                                        varParts.push(temp + ' = (' + entry.patternText +
+                                            ' = ' + wrapExpression(entry.initExpr) + ')');
                                     }
                                 }
-                                init = 'var ' + varParts.join(', ');
+                                init = varParts.length > 0 ? 'var ' + varParts.join(', ') : '';
                                 handledInit = true;
                             } else {
-                                init = ordered.map(entry => entry.text).join(', ');
+                                init = entries.map(entry => entry.text).join(', ');
                                 handledInit = true;
                             }
                         }
@@ -1345,7 +1393,26 @@ function sanitizeModernScript(code) {
                         }
                         if (parts) {
                             leftText = node.left.kind + ' ' + synthetic;
-                            restPrelude = node.left.kind + ' ' + parts.join(', ') + ';';
+                            let transformedParts = parts;
+                            if (node.left.kind === 'var' && bindings && bindings.size > 0) {
+                                transformedParts = [];
+                                for (const part of parts) {
+                                    const eqIndex = part.indexOf(' = ');
+                                    if (eqIndex > 0) {
+                                        const left = part.slice(0, eqIndex).trim();
+                                        if (/^[A-Za-z_$][\w$]*$/.test(left) &&
+                                            bindings.has(left)) {
+                                            const temp = allocateTempName();
+                                            transformedParts.push(temp + ' = (' + left + ' = ' +
+                                                part.slice(eqIndex + 3) + ')');
+                                            continue;
+                                        }
+                                    }
+                                    transformedParts.push(part);
+                                }
+                            }
+                            restPrelude = node.left.kind + ' ' +
+                                transformedParts.join(', ') + ';';
                         }
                     } else if (declarations.length === 1) {
                         const sanitizedDeclaration = sanitizeDeclarator(declarations[0]);

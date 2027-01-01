@@ -5518,3 +5518,17 @@ test('round85: wrapped parameter-binding rewrites preserve loop control flow and
     assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
   }
 });
+
+test('round86: binding rewrites inside unbraced bodies, mixed for-init patterns, and for-of bound rest', () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const cases = [
+    "'use strict'; function f({a,...rest}) { while (false) var [a,b] = [1,2]; return [a,b]; } return f({a:0,rest:1});",
+    "'use strict'; function f({a,...rest}) { var out=0; if (true) var [a,b] = [1,2]; else out=3; return [a,b,out]; } return f({a:0,rest:1});",
+    "'use strict'; function f({a,...rest}) { for (var a = a + 1, [b] = [2]; false;) {} return a; } return f({a:0,rest:1});",
+    "'use strict'; function f({a,...rest}) { for (var {x:a, ...o} of []) {} return a; } return f({a:5,rest:1});",
+    "'use strict'; function f({a,...rest}) { var out=[]; for (var {x:a, ...o} of [{x:3,y:4}]) out.push([a,o]); return [a,out]; } return f({a:5,rest:1});",
+  ];
+  for (const source of cases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+});
