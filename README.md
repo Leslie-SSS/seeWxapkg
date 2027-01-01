@@ -12,7 +12,7 @@
     · <a href="#快速开始">快速开始</a>
     · <a href="#支持范围与限制">支持范围</a>
     · <a href="#api">API</a>
-    · <a href="#参与贡献">参与贡献</a>
+    · <a href="#文档与参与贡献">参与贡献</a>
   </p>
 </div>
 
@@ -42,9 +42,9 @@ See Wxapkg 可以直接在浏览器中反编译 `.wxapkg` 文件。它会自动�
 
 打开 [seewxapkg.keepbuild.cn](https://seewxapkg.keepbuild.cn/)，选择或拖入 `.wxapkg` 文件即可。代码整理和深度反编译默认开启；加密包还需要填写对应的 AppID。
 
-> 公开体验站会在处理期间暂存上传内容；正常终态会立即删除原始上传，异常遗留及结果数据最长按 72 小时策略清理。敏感、私有或未获授权的软件包请勿上传，建议在受控环境中自托管处理。
+> 公开体验站仅在处理期间暂存上传内容，异常遗留及结果数据最长按 72 小时清理；请勿上传敏感、私有或未获授权的软件包，建议在受控环境中自托管处理。详见[隐私与安全模型](./docs/security.md)。
 
-### Docker Compose（推荐）
+### Docker Compose（单机快速启动）
 
 只需要 Docker Engine 与 Docker Compose：
 
@@ -60,13 +60,7 @@ docker compose up -d --build
 - 健康检查：<http://localhost:9090/api/health>
 - API 基地址：`http://localhost:9090/api`
 
-默认 Compose 使用本地文件任务仓库、文件队列和独立 Worker，任务数据只保存在配置的本机卷中。这是单机部署方案，不依赖数据库、缓存或消息队列。停止服务时运行：
-
-```bash
-docker compose down
-```
-
-Named volumes 会保留任务状态与文件，已进入文件队列的普通未完成任务可在下次启动后继续；服务停机期间自动清理不会运行。为避免长期保存凭据，AppID 在一次解密尝试后即销毁，因此此后若进程意外中断，加密任务需要重新提交。如需立即删除所有上传文件、任务记录和产物，可确认不再需要这些数据后运行 `docker compose down -v`。
+默认 Compose 使用本地文件任务仓库、文件队列和独立 Worker，数据只保存在本机 named volumes 中。停止服务运行 `docker compose down`；确认不再需要任务记录、上传文件和产物后，可运行 `docker compose down -v` 一并删除。队列恢复、AppID 生命周期及清理行为见[生产部署说明](./deploy/production/README.md) 与[隐私与安全模型](./docs/security.md)。
 
 ## 使用方法
 
@@ -123,17 +117,17 @@ wxapkg-result.zip
 
 ## 隐私与部署安全
 
-- 项目不接入外部数据库、缓存或消息队列；任务状态、队列和产物只保存在配置的本地目录或 Docker 卷中。
-- 首页 Star 数由 API 服务端向固定的 GitHub 仓库接口查询并短时缓存；浏览器不会直接联系 GitHub，也不会向 GitHub 转发访客 IP、任务信息或上传内容。反编译 Worker 仍保持无外网权限。
-- 为让独立 Worker 完成解密，AppID 会短暂写入权限为 `0600` 的一次性凭据文件，不进入任务状态、队列或报告；完成一次解密尝试或任务失败后立即删除。若删除前进程意外退出，凭据最迟随任务目录按保留策略清理；若删除后任务中断，加密包需重新提交。原始文件名和文件大小也不会写入任务记录，升级时还会自动清理旧任务状态中的遗留敏感字段。
-- 任务目录权限为 `0700`，任务状态、队列文件和产物权限为 `0600`；生产 Worker 默认禁用外部网络。
-- 应用请求日志不记录客户端 IP、查询参数或真实任务 ID，生产网关也默认关闭访问日志。极少量严重基础设施错误日志仍应按敏感数据保护。任务 ID 仍应视为临时访问凭证，不要公开分享。
-- 解包与打包会检查路径穿越、绝对路径、重复 ZIP 条目和符号链接。
-- Node 辅助进程具有执行超时、输出上限和 V8 old-space 限制；严格的内存隔离仍应依赖容器资源限制。
-- API 没有内置用户认证和按用户划分的任务权限。公网部署必须在前置网关增加 TLS、身份认证和限流，并隔离 Worker 网络。
-- 正常终态会立即删除原始上传、AppID、fallback 工作区和 raw 重复副本；异常中断遗留、任务记录、恢复源码、报告、失败队列记录及 ZIP 按 `RETAIN_ARTIFACTS_HOURS` 周期清理。代码默认值为 24 小时，公开体验站当前为 72 小时。
+- **数据默认本地**：不接入外部数据库、缓存或消息队列，任务状态、队列和产物只保存在配置的本地目录或 Docker 卷中。首页 Star 数由 API 服务端向固定的 GitHub 仓库接口查询并短时缓存，浏览器不会直接联系 GitHub，也不会转发访客或任务信息。
+- **凭据最小化**：AppID 仅在解密期间短暂写入权限为 `0600` 的一次性文件，完成一次解密尝试或任务失败后立即销毁，不进入任务状态、队列或报告。任务 ID 应视为临时访问凭证，不要公开分享。
+- **自动清理**：正常终态会立即删除原始上传、AppID、fallback 工作区和 raw 重复副本；异常遗留、任务记录、恢复源码、报告、失败队列记录及 ZIP 按 `RETAIN_ARTIFACTS_HOURS` 清理。代码默认值为 24 小时，公开体验站当前为 72 小时。
+- **部署边界**：API 没有内置用户认证和按用户划分的任务权限；公网部署必须由前置网关提供 TLS、身份认证和限流。`deploy/production/` 中的 Worker 默认禁用外部网络。
+- **运行防护**：解包与打包会检查路径穿越、绝对路径、重复 ZIP 条目和符号链接；Node 辅助进程具有执行超时、输出上限和 V8 old-space 限制，仍应配合容器资源限制使用。
+
+完整的文件权限、日志策略和异常恢复细节见[隐私与安全模型](./docs/security.md)。
 
 ## 开发与部署
+
+[`deploy/production/`](./deploy/production/) 提供了单机生产部署参考，但不包含身份认证。公网使用前必须替换镜像、域名和证书，并在网关接入身份认证。
 
 <details>
 <summary><strong>本地开发</strong></summary>
@@ -163,8 +157,6 @@ npm run dev
 
 </details>
 
-[`deploy/production/`](./deploy/production/) 提供了单机生产部署参考，但不包含身份认证。公网使用前必须替换镜像、域名和证书，并在网关接入身份认证。
-
 ## API
 
 <details>
@@ -179,7 +171,7 @@ curl -fsS -X POST http://localhost:9090/api/compile \
   -F 'decompile=true'
 ```
 
-加密包不要把真实 AppID 直接写进命令行或 shell 历史；请使用下文的隐私安全验收脚本，它会隐藏输入并通过权限为 `0600` 的临时配置发送。直接调用 API 时，未提供的 `beautify` 和 `decompile` 均为 `false`。
+加密包不要把真实 AppID 直接写进命令行或 shell 历史；请使用[隐私安全验收脚本](./CONTRIBUTING.md#授权样本验证)，它会隐藏输入并通过权限为 `0600` 的临时配置发送。直接调用 API 时，未提供的 `beautify` 和 `decompile` 均为 `false`。
 
 | 方法           | 路径                             | 用途                     |
 | -------------- | -------------------------------- | ------------------------ |
@@ -201,7 +193,7 @@ curl -fsS -X POST http://localhost:9090/api/compile \
 <details>
 <summary><strong>查看常用环境变量</strong></summary>
 
-下表是直接运行 Go 服务时的默认值；Compose 会按 API 与 Worker 的职责覆盖部分配置。
+下表是直接运行 Go 服务时的默认值；Compose 会按 API 与 Worker 的职责覆盖部分配置（例如 API 只接收任务，代码整理由 Worker 执行）。
 
 | 变量                                                  |                       默认值 | 用途                             |
 | ----------------------------------------------------- | ---------------------------: | -------------------------------- |
@@ -222,60 +214,16 @@ curl -fsS -X POST http://localhost:9090/api/compile \
 
 </details>
 
-## 测试
+## 文档与参与贡献
 
-<details>
-<summary><strong>运行质量门禁</strong></summary>
-
-```bash
-npm ci --prefix backend/internal/beautify
-npm ci --prefix backend/internal/beautify/wxappUnpacker
-npm test --prefix backend/internal/beautify
-
-cd backend
-go test -race ./...
-go vet ./...
-go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
-```
-
-前端在 `frontend/` 下运行 `npm ci && npm test && npm run build && npm audit`。CI 还会构建镜像、执行 Compose 健康检查并验证生产配置；真实 `.wxapkg` 不会进入公开 CI。
-
-授权样本可使用：
-
-```bash
-WXAPKG_PATH='/absolute/path/to/__APP__.wxapkg'
-./scripts/manual_validate.sh "$WXAPKG_PATH" http://127.0.0.1:9090 completed
-```
-
-脚本会安全提示输入 AppID（普通包可留空），默认使用权限为 `0700` 的临时目录并在结束时删除。最后一个参数可改为 `partial`；省略时不限定这两种状态，但质量门禁仍须全部通过，`failed` 始终验收失败。
-
-</details>
-
-## 文档与贡献
-
+- [隐私与安全模型](./docs/security.md)
 - [架构与设计约束](./docs/architecture.md)
 - [任务状态机](./docs/task-state-machine.md)
 - [测试 Fixture 规范](./docs/fixture-spec.md)
 - [反编译报告规范](./docs/recovery-report-spec.md)
 - [第三方组件与许可证说明](./THIRD_PARTY_NOTICES.md)
 
-## 参与贡献
-
-Issue 和 Pull Request 都欢迎。较大的功能变化请先提交 [Feature Request](https://github.com/Leslie-SSS/seeWxapkg/issues/new?template=feature_request.md)；Bug 请使用 [Bug Report](https://github.com/Leslie-SSS/seeWxapkg/issues/new?template=bug_report.md)，并提供最小复现和已脱敏日志。不要提交无权分发的真实包；反编译逻辑和第三方代码变更必须补充测试、来源及许可证信息。
-
-## Star 增长趋势
-
-<p align="center">
-  <a href="https://github.com/Leslie-SSS/seeWxapkg/stargazers">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/star-history-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="./docs/assets/star-history-light.svg" />
-      <img src="./docs/assets/star-history-light.svg" alt="See Wxapkg GitHub Star 增长趋势" width="800" />
-    </picture>
-  </a>
-</p>
-
-趋势图由[仓库自动化](./.github/workflows/update-star-history.yml)通过 GitHub API 更新，只保存按 UTC 日期聚合的数量，不保存 Stargazer 用户名。
+Issue 和 Pull Request 都欢迎。较大的功能变化请先提交 [Feature Request](https://github.com/Leslie-SSS/seeWxapkg/issues/new?template=feature_request.md)；Bug 请使用 [Bug Report](https://github.com/Leslie-SSS/seeWxapkg/issues/new?template=bug_report.md)，并提供最小复现和已脱敏日志。不要提交无权分发的真实包；反编译逻辑和第三方代码变更必须补充测试、来源及许可证信息。测试门禁与授权样本验证见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
 ## 许可证
 
