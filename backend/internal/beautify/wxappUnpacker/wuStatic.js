@@ -1131,6 +1131,12 @@ function sanitizeModernScript(code) {
                             !patternHasObjectRest(declaration.id) &&
                             Array.from(collectBoundPatternNames(declaration.id))
                                 .some(name => bindings.has(name))) {
+                            const boundNames = Array.from(
+                                collectBoundPatternNames(declaration.id));
+                            const freshNames = boundNames.filter(name => !bindings.has(name));
+                            if (freshNames.length > 0) {
+                                statements.push('var ' + freshNames.join(', ') + ';');
+                            }
                             if (!declaration.init) {
                                 statements.push(';');
                             } else {
@@ -1216,15 +1222,14 @@ function sanitizeModernScript(code) {
             if (node.type === 'ForStatement') {
                 if (!node.body) return ';';
                 let init = '';
-                let forPrefix = '';
                 let handledInit = false;
                 if (node.init && node.init.type === 'VariableDeclaration' &&
                     bindings && bindings.size > 0 && node.init.kind === 'var') {
                     const declarations = node.init.declarations || [];
                     if (declarations.some(declaration => declaration && declaration.id &&
                         declaration.id.type === 'Identifier' && bindings.has(declaration.id.name))) {
-                        const expressionParts = [];
-                        const declarationNames = [];
+                        const ordered = [];
+                        let hasUnboundVar = false;
                         let valid = true;
                         for (const declaration of declarations) {
                             if (!declaration || !declaration.id ||
@@ -1233,21 +1238,48 @@ function sanitizeModernScript(code) {
                                 break;
                             }
                             const name = declaration.id.name;
-                            if (!bindings.has(name)) declarationNames.push(name);
-                            if (declaration.init) {
-                                const initExpr = sanitizeExpression(declaration.init);
-                                if (initExpr === null) {
-                                    valid = false;
-                                    break;
+                            if (bindings.has(name)) {
+                                if (declaration.init) {
+                                    const initExpr = sanitizeExpression(declaration.init);
+                                    if (initExpr === null) {
+                                        valid = false;
+                                        break;
+                                    }
+                                    ordered.push({bound: true, text:
+                                        '(' + name + ' = ' + wrapExpression(initExpr) + ')'});
                                 }
-                                expressionParts.push(name + ' = ' + initExpr);
+                            } else {
+                                hasUnboundVar = true;
+                                if (declaration.init) {
+                                    const initExpr = sanitizeExpression(declaration.init);
+                                    if (initExpr === null) {
+                                        valid = false;
+                                        break;
+                                    }
+                                    ordered.push({bound: false, decl: name, init: initExpr});
+                                } else {
+                                    ordered.push({bound: false, decl: name, init: null});
+                                }
                             }
                         }
                         if (valid) {
-                            forPrefix = declarationNames.length > 0
-                                ? 'var ' + declarationNames.join(', ') + '; ' : '';
-                            init = expressionParts.join(', ');
-                            handledInit = true;
+                            if (hasUnboundVar) {
+                                const varParts = [];
+                                for (const entry of ordered) {
+                                    if (entry.bound) {
+                                        const temp = allocateTempName();
+                                        varParts.push(temp + ' = ' + entry.text);
+                                    } else {
+                                        varParts.push(entry.decl + (entry.init !== null
+                                            ? ' = ' + wrapExpression(entry.init) : ''));
+                                    }
+                                }
+                                init = 'var ' + varParts.join(', ');
+                                handledInit = true;
+                            } else {
+                                init = ordered.map(entry => entry.text).join(', ');
+                                handledInit = true;
+                            }
                         }
                     }
                 }
@@ -1268,7 +1300,7 @@ function sanitizeModernScript(code) {
                 }
                 const test = node.test ? (sanitizeExpression(node.test) || modernPlaceholder) : '';
                 const update = node.update ? (sanitizeExpression(node.update) || modernPlaceholder) : '';
-                return forPrefix + 'for (' + init + ';' + test + ';' + update + ') ' +
+                return 'for (' + init + ';' + test + ';' + update + ') ' +
                     sanitizeNode(node.body, bindings);
             }
             if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
@@ -1293,6 +1325,12 @@ function sanitizeModernScript(code) {
                         } else {
                             const pattern = sanitizePattern(declarations[0].id);
                             if (pattern !== null) leftText = pattern;
+                            const freshNames = Array.from(
+                                collectBoundPatternNames(declarations[0].id))
+                                .filter(name => !bindings.has(name));
+                            if (freshNames.length > 0) {
+                                restPrelude = 'var ' + freshNames.join(', ') + ';';
+                            }
                         }
                     } else if (declarations.length === 1 && declarations[0] &&
                         patternHasObjectRest(declarations[0].id) && !declarations[0].init) {

@@ -5504,3 +5504,17 @@ test('round84: parameter var destructuring/for-head bindings, closure locality, 
     }
   }
 });
+
+test('round85: wrapped parameter-binding rewrites preserve loop control flow and fresh destructuring locals', () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const cases = [
+    "var log=''; function f({a,...rest}) { var cond=false; if (cond) for (var a=0,j=0; a<2; a++) { log+='x'; } return log; } return f({a:1});",
+    "'use strict'; function f({a,...rest}) { var [a,b]=[1,2]; return b; } return f({a:{},rest:1});",
+    "'use strict'; function f({a,...rest}) { for (var [a,b] of [[1,2]]) {} return b; } return f({a:{},rest:1});",
+    "'use strict'; function f({a,...rest}) { for (var {x:a,y:b} of [{x:1,y:2}]) {} return b; } return f({a:{},rest:1});",
+    "var log=''; function f({a,...rest}) { for (var a=(log+='a',1), j=(log+='j',2); false;) {} return [log,a,j]; } return f({a:0});",
+  ];
+  for (const source of cases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+});
