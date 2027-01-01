@@ -4065,8 +4065,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (pattern.type === 'AssignmentPattern') {
             let info = initInfo;
             if (info && info.valueKnown && info.value === undefined) {
-                const fallback = constantLocalInfo(pattern.right, context);
-                scanGeneratorExpression(pattern.right, context, state);
+                const fallback = scanGeneratorExpression(pattern.right, context, state);
                 if (state.throws) return;
                 info = fallback || null;
             }
@@ -4112,8 +4111,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 }
                 let key = null;
                 if (property.computed) {
-                    const keyInfo = constantLocalInfo(property.key, context);
-                    scanGeneratorExpression(property.key, context, state);
+                    const keyInfo = scanGeneratorExpression(property.key, context, state);
                     if (state.throws) return;
                     key = normalizeConstantPropertyKey(keyInfo);
                 } else if (property.key) {
@@ -4280,34 +4278,15 @@ function scanStaticStyleCalls(code, options = {}) {
             if (!keyInfo || !keyInfo.valueKnown) return null;
             const objectValue = objectInfo.value;
             const key = keyInfo.value;
-            if (objectValue !== null && (typeof objectValue === 'object' ||
-                typeof objectValue === 'string' || typeof objectValue === 'function')) {
-                if (typeof key !== 'string' && typeof key !== 'number' && typeof key !== 'symbol') {
-                    return null;
-                }
-                if (typeof objectValue === 'string') {
-                    if (key === 'length') {
-                        return makeConstantInfo(true, objectValue.length, Boolean(objectValue.length),
-                            objectValue.length === undefined);
-                    }
-                    const boxed = Object(objectValue);
-                    if (!Object.prototype.hasOwnProperty.call(boxed, key)) {
-                        return infoFromConstantValue(undefined);
-                    }
-                    const value = boxed[key];
-                    return makeConstantInfo(true, value, Boolean(value),
-                        value === null || value === undefined);
-                }
-                if (Array.isArray(objectValue) || typeof objectValue === 'object' ||
-                    typeof objectValue === 'function') {
-                    const hasOwn = Object.prototype.hasOwnProperty.call(objectValue, key);
-                    if (!hasOwn) return infoFromConstantValue(undefined);
-                    const value = objectValue[key];
-                    return makeConstantInfo(true, value, Boolean(value),
-                        value === null || value === undefined);
-                }
+            if (objectValue === null || objectValue === undefined ||
+                (typeof key !== 'string' && typeof key !== 'number' && typeof key !== 'symbol')) {
+                return null;
             }
-            return null;
+            const boxed = Object(objectValue);
+            if (!(key in boxed)) return infoFromConstantValue(undefined);
+            const value = boxed[key];
+            return makeConstantInfo(true, value, Boolean(value),
+                value === null || value === undefined);
         }
         if (expression.type === 'TemplateLiteral' && (expression.expressions || []).length === 0) {
             const quasi = expression.quasis && expression.quasis[0];
@@ -4394,150 +4373,263 @@ function scanStaticStyleCalls(code, options = {}) {
         const info = constantLocalInfo(expression, context);
         return info ? info.nullish : null;
     };
+    const binaryConstantInfo = (operator, left, right) => {
+        if (!left || !right || !left.valueKnown || !right.valueKnown ||
+            ['in', 'instanceof'].includes(operator)) return null;
+        let value;
+        try {
+            switch (operator) {
+                case '===': value = left.value === right.value; break;
+                case '!==': value = left.value !== right.value; break;
+                case '==': value = left.value == right.value; break;
+                case '!=': value = left.value != right.value; break;
+                case '<': value = left.value < right.value; break;
+                case '<=': value = left.value <= right.value; break;
+                case '>': value = left.value > right.value; break;
+                case '>=': value = left.value >= right.value; break;
+                case '+': value = left.value + right.value; break;
+                case '-': value = left.value - right.value; break;
+                case '*': value = left.value * right.value; break;
+                case '/': value = left.value / right.value; break;
+                case '%': value = left.value % right.value; break;
+                case '**': value = left.value ** right.value; break;
+                default: return null;
+            }
+        } catch (error) {
+            return null;
+        }
+        return makeConstantInfo(true, value, Boolean(value),
+            value === null || value === undefined);
+    };
     const scanGeneratorExpression = (expression, context, state) => {
-        if (!expression || typeof expression !== 'object' || state.throws) return;
+        if (!expression || typeof expression !== 'object' || state.throws) return null;
         if (Array.isArray(expression)) {
             for (const item of expression) scanGeneratorExpression(item, context, state);
-            return;
+            return null;
         }
         if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
-            expression.type === 'FunctionDeclaration') return;
+            expression.type === 'FunctionDeclaration') return null;
         switch (expression.type) {
+            case 'Literal':
+            case 'Identifier':
+            case 'ThisExpression':
+                return constantLocalInfo(expression, context);
             case 'YieldExpression':
                 scanGeneratorExpression(expression.argument, context, state);
                 if (!state.throws) state.yielded = true;
-                return;
-            case 'SequenceExpression':
+                return null;
+            case 'SequenceExpression': {
+                let info = null;
                 for (const item of expression.expressions || []) {
-                    scanGeneratorExpression(item, context, state);
-                    if (state.throws) return;
+                    info = scanGeneratorExpression(item, context, state);
+                    if (state.throws) return null;
                 }
-                return;
-            case 'BinaryExpression':
-                scanGeneratorExpression(expression.left, context, state);
-                if (!state.throws) scanGeneratorExpression(expression.right, context, state);
-                return;
-            case 'AssignmentExpression':
+                return info;
+            }
+            case 'BinaryExpression': {
+                const leftInfo = scanGeneratorExpression(expression.left, context, state);
+                if (state.throws) return null;
+                const rightInfo = scanGeneratorExpression(expression.right, context, state);
+                if (state.throws) return null;
+                return binaryConstantInfo(expression.operator, leftInfo, rightInfo);
+            }
+            case 'AssignmentExpression': {
                 if (expression.operator === '=' && expression.left &&
                     ['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
-                    const rightInfo = constantLocalInfo(expression.right, context);
-                    scanGeneratorExpression(expression.right, context, state);
-                    if (!state.throws) {
-                        processPattern(expression.left, rightInfo, context, state);
-                    }
-                    return;
+                    const rightInfo = scanGeneratorExpression(expression.right, context, state);
+                    if (!state.throws) processPattern(expression.left, rightInfo, context, state);
+                    return rightInfo;
                 }
-                let rightInfoBefore = null;
                 if (expression.operator === '=') {
-                    rightInfoBefore = constantLocalInfo(expression.right, context);
                     if (expression.left && expression.left.type !== 'Identifier') {
                         scanGeneratorExpression(expression.left, context, state);
+                        if (state.throws) return null;
                     }
-                    if (!state.throws) scanGeneratorExpression(expression.right, context, state);
-                } else {
-                    scanGeneratorExpression(expression.left, context, state);
-                    if (!state.throws) scanGeneratorExpression(expression.right, context, state);
-                }
-                if (!state.throws && context.localValues && expression.left) {
-                    if (expression.left.type === 'Identifier') {
-                        const info = expression.operator === '=' ? rightInfoBefore : null;
-                        if (info) context.localValues.set(expression.left.name, info);
-                        else context.localValues.delete(expression.left.name);
-                    } else if (['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
-                        for (const name of collectPatternNames(expression.left)) {
-                            context.localValues.delete(name);
+                    const rightInfo = scanGeneratorExpression(expression.right, context, state);
+                    if (state.throws) return null;
+                    if (context.localValues && expression.left) {
+                        if (expression.left.type === 'Identifier') {
+                            if (rightInfo) context.localValues.set(expression.left.name, rightInfo);
+                            else context.localValues.delete(expression.left.name);
+                        } else if (['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
+                            for (const name of collectPatternNames(expression.left)) {
+                                context.localValues.delete(name);
+                            }
                         }
                     }
+                    return rightInfo;
                 }
-                return;
-            case 'UpdateExpression': {
-                scanGeneratorExpression(expression.argument, context, state);
-                const target = expression.argument;
-                if (!state.throws && context.localValues && target && target.type === 'Identifier') {
-                    const current = context.localValues.get(target.name);
-                    if (current && current.valueKnown && typeof current.value === 'number') {
-                        const step = expression.operator === '++' ? 1 : -1;
-                        const value = current.value + step;
-                        context.localValues.set(target.name, makeConstantInfo(true, value,
-                            Boolean(value), value === null || value === undefined));
-                    } else {
-                        context.localValues.delete(target.name);
-                    }
+                scanGeneratorExpression(expression.left, context, state);
+                if (!state.throws) scanGeneratorExpression(expression.right, context, state);
+                if (!state.throws && context.localValues && expression.left &&
+                    expression.left.type === 'Identifier') {
+                    context.localValues.delete(expression.left.name);
                 }
-                return;
+                return null;
             }
-            case 'MemberExpression':
-                scanGeneratorExpression(expression.object, context, state);
-                if (state.throws) return;
-                if (expression.computed) {
-                    scanGeneratorExpression(expression.property, context, state);
-                    if (state.throws) return;
+            case 'UpdateExpression': {
+                const target = expression.argument;
+                const currentInfo = target && target.type === 'Identifier' && context.localValues
+                    ? context.localValues.get(target.name) : null;
+                scanGeneratorExpression(target, context, state);
+                if (state.throws) return null;
+                if (context.localValues && target && target.type === 'Identifier') {
+                    if (currentInfo && currentInfo.valueKnown && typeof currentInfo.value === 'number') {
+                        const step = expression.operator === '++' ? 1 : -1;
+                        const value = currentInfo.value + step;
+                        const updatedInfo = makeConstantInfo(true, value, Boolean(value),
+                            value === null || value === undefined);
+                        context.localValues.set(target.name, updatedInfo);
+                        return expression.prefix ? updatedInfo : currentInfo;
+                    }
+                    context.localValues.delete(target.name);
                 }
-                if (isDefinitelyNullishExpression(expression.object, context)) state.throws = true;
-                return;
+                return null;
+            }
+            case 'MemberExpression': {
+                const objectInfo = scanGeneratorExpression(expression.object, context, state);
+                if (state.throws) return null;
+                let propertyInfo = null;
+                if (expression.computed) {
+                    propertyInfo = scanGeneratorExpression(expression.property, context, state);
+                    if (state.throws) return null;
+                }
+                if (objectInfo && objectInfo.nullish) {
+                    state.throws = true;
+                    return null;
+                }
+                const keyInfo = expression.computed ? propertyInfo
+                    : (expression.property && expression.property.type === 'Identifier'
+                        ? makeConstantInfo(true, expression.property.name, true, false) : null);
+                if (!objectInfo || !objectInfo.valueKnown || !keyInfo || !keyInfo.valueKnown) {
+                    return constantLocalInfo(expression, context);
+                }
+                const key = keyInfo.value;
+                if (key !== null && (typeof key === 'string' || typeof key === 'number' ||
+                    typeof key === 'symbol')) {
+                    const boxed = Object(objectInfo.value);
+                    if (key in boxed) {
+                        const value = boxed[key];
+                        return makeConstantInfo(true, value, Boolean(value),
+                            value === null || value === undefined);
+                    }
+                    return infoFromConstantValue(undefined);
+                }
+                return null;
+            }
             case 'CallExpression':
             case 'NewExpression':
                 scanGeneratorExpression(expression.callee, context, state);
                 for (const argument of expression.arguments || []) {
-                    if (state.throws) return;
+                    if (state.throws) return null;
                     scanGeneratorExpression(argument, context, state);
                 }
-                return;
-            case 'ObjectExpression':
+                return null;
+            case 'ObjectExpression': {
+                let known = true;
+                const value = {};
                 for (const property of expression.properties || []) {
                     if (!property || state.throws) continue;
                     if (['SpreadElement', 'SpreadProperty', 'ExperimentalSpreadProperty'].includes(property.type)) {
                         scanGeneratorExpression(property.argument || property.value, context, state);
+                        known = false;
                         continue;
                     }
+                    let key = null;
                     if (property.computed) {
-                        scanGeneratorExpression(property.key, context, state);
-                        if (state.throws) return;
+                        const keyInfo = scanGeneratorExpression(property.key, context, state);
+                        if (state.throws) return null;
+                        key = normalizeConstantPropertyKey(keyInfo);
+                    } else if (property.key && property.key.type === 'Identifier') {
+                        key = property.key.name;
+                    } else if (property.key && property.key.type === 'Literal') {
+                        key = String(property.key.value);
                     }
-                    scanGeneratorExpression(property.value, context, state);
-                    if (state.throws) return;
+                    const valueInfo = scanGeneratorExpression(property.value, context, state);
+                    if (state.throws) return null;
+                    if (key === null || !valueInfo || !valueInfo.valueKnown) known = false;
+                    else if (known) value[key] = valueInfo.value;
                 }
-                return;
-            case 'ArrayExpression':
+                return known ? makeConstantInfo(true, value, true, false)
+                    : makeConstantInfo(false, undefined, true, false);
+            }
+            case 'ArrayExpression': {
+                let known = true;
+                const values = [];
                 for (const element of expression.elements || []) {
-                    if (state.throws) return;
-                    scanGeneratorExpression(element, context, state);
+                    if (state.throws) return null;
+                    if (!element || element.type === 'SpreadElement') {
+                        scanGeneratorExpression(element, context, state);
+                        known = false;
+                        continue;
+                    }
+                    const info = scanGeneratorExpression(element, context, state);
+                    if (state.throws) return null;
+                    if (!info || !info.valueKnown) known = false;
+                    else if (known) values.push(info.value);
                 }
-                return;
-            case 'TemplateLiteral':
-                for (const item of expression.expressions || []) {
-                    if (state.throws) return;
-                    scanGeneratorExpression(item, context, state);
+                return known ? makeConstantInfo(true, values, true, false)
+                    : makeConstantInfo(false, undefined, true, false);
+            }
+            case 'TemplateLiteral': {
+                let known = true;
+                let text = '';
+                const quasis = expression.quasis || [];
+                const expressions = expression.expressions || [];
+                for (let index = 0; index < quasis.length; index += 1) {
+                    const quasi = quasis[index];
+                    text += quasi && quasi.value
+                        ? (quasi.value.cooked !== undefined ? quasi.value.cooked : quasi.value.raw)
+                        : '';
+                    if (index < expressions.length) {
+                        const info = scanGeneratorExpression(expressions[index], context, state);
+                        if (state.throws) return null;
+                        if (!info || !info.valueKnown) known = false;
+                        else if (known) text += String(info.value);
+                    }
                 }
-                return;
+                return known ? infoFromConstantValue(text) : makeConstantInfo(false, undefined, true, false);
+            }
             case 'TaggedTemplateExpression':
                 scanGeneratorExpression(expression.tag, context, state);
-                if (state.throws) return;
+                if (state.throws) return null;
                 if (expression.quasi) scanGeneratorExpression(expression.quasi, context, state);
-                return;
-            case 'UnaryExpression':
-            case 'SpreadElement':
-                scanGeneratorExpression(expression.argument, context, state);
-                return;
-            case 'LogicalExpression': {
-                const leftInfo = constantLocalInfo(expression.left, context);
-                scanGeneratorExpression(expression.left, context, state);
-                if (state.throws) return;
-                const truthiness = leftInfo ? leftInfo.truthiness : null;
-                const leftNullish = leftInfo ? leftInfo.nullish : null;
-                let evaluateRight = null;
-                if (expression.operator === '||') {
-                    if (truthiness !== null) evaluateRight = !truthiness;
-                } else if (expression.operator === '&&') {
-                    if (truthiness !== null) evaluateRight = truthiness;
-                } else if (expression.operator === '??') {
-                    if (leftNullish === true) evaluateRight = true;
-                    else if (leftNullish === false) evaluateRight = false;
+                return null;
+            case 'UnaryExpression': {
+                const argumentInfo = scanGeneratorExpression(expression.argument, context, state);
+                if (state.throws) return null;
+                if (expression.operator === 'void') return infoFromConstantValue(undefined);
+                if (expression.operator === 'typeof') return makeConstantInfo(false, undefined, true, false);
+                if (expression.operator === '!' && argumentInfo) {
+                    const value = !argumentInfo.truthiness;
+                    return infoFromConstantValue(value);
                 }
-                if (evaluateRight === false) return;
+                if (['+', '-', '~'].includes(expression.operator) && argumentInfo &&
+                    argumentInfo.valueKnown) {
+                    try {
+                        const value = expression.operator === '+' ? +argumentInfo.value
+                            : (expression.operator === '-' ? -argumentInfo.value : ~argumentInfo.value);
+                        return infoFromConstantValue(value);
+                    } catch (error) {
+                        return null;
+                    }
+                }
+                return null;
+            }
+            case 'SpreadElement':
+                return scanGeneratorExpression(expression.argument, context, state);
+            case 'LogicalExpression': {
+                const leftInfo = scanGeneratorExpression(expression.left, context, state);
+                if (state.throws) return null;
+                let evaluateRight = null;
+                if (leftInfo) {
+                    if (expression.operator === '||') evaluateRight = !leftInfo.truthiness;
+                    else if (expression.operator === '&&') evaluateRight = leftInfo.truthiness;
+                    else if (expression.operator === '??') evaluateRight = leftInfo.nullish;
+                }
+                if (evaluateRight === false) return leftInfo;
                 if (evaluateRight === true) {
-                    scanGeneratorExpression(expression.right, context, state);
-                    return;
+                    return scanGeneratorExpression(expression.right, context, state);
                 }
                 const rightContext = {...context, localValues: new Map(context.localValues)};
                 const rightState = {yielded: false, throws: false};
@@ -4554,20 +4646,16 @@ function scanStaticStyleCalls(code, options = {}) {
                         if (same) context.localValues.set(key, after);
                     }
                 }
-                return;
+                return null;
             }
             case 'ConditionalExpression': {
-                const testInfo = constantLocalInfo(expression.test, context);
-                scanGeneratorExpression(expression.test, context, state);
-                if (state.throws) return;
-                const truthiness = testInfo ? testInfo.truthiness : null;
-                if (truthiness === true) {
-                    scanGeneratorExpression(expression.consequent, context, state);
-                    return;
-                }
-                if (truthiness === false) {
-                    scanGeneratorExpression(expression.alternate, context, state);
-                    return;
+                const testInfo = scanGeneratorExpression(expression.test, context, state);
+                if (state.throws) return null;
+                if (testInfo) {
+                    if (testInfo.truthiness) {
+                        return scanGeneratorExpression(expression.consequent, context, state);
+                    }
+                    return scanGeneratorExpression(expression.alternate, context, state);
                 }
                 const consequentContext = {...context, localValues: new Map(context.localValues)};
                 const alternateContext = {...context, localValues: new Map(context.localValues)};
@@ -4591,14 +4679,13 @@ function scanStaticStyleCalls(code, options = {}) {
                         if (same) context.localValues.set(key, left);
                     }
                 }
-                return;
+                return null;
             }
             default:
                 if (expressionCertainlyThrows(expression, context)) state.throws = true;
-                return;
+                return constantLocalInfo(expression, context);
         }
-    };
-    const functionParametersCertainlyThrow = (fn, context) => {
+    };    const functionParametersCertainlyThrow = (fn, context) => {
         for (const param of fn.params || []) {
             if (!param) continue;
             if (param.type === 'AssignmentPattern') {
@@ -4744,16 +4831,15 @@ function scanStaticStyleCalls(code, options = {}) {
             if (statement.type === 'VariableDeclaration') {
                 for (const declaration of statement.declarations || []) {
                     if (!declaration) continue;
-                    const initInfoBefore = declaration.init
-                        ? constantLocalInfo(declaration.init, generatorContext) : null;
                     const state = {yielded: false, throws: false};
-                    scanGeneratorExpression(declaration.init, generatorContext, state);
+                    const initInfo = declaration.init
+                        ? scanGeneratorExpression(declaration.init, generatorContext, state) : null;
                     yielded = yielded || state.yielded;
                     if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
                     if (declaration.id && declaration.id.type === 'Identifier') {
                         let info;
                         if (declaration.init) {
-                            info = initInfoBefore;
+                            info = initInfo;
                         } else if (statement.kind !== 'var' ||
                             !generatorContext.localValues.has(declaration.id.name)) {
                             info = infoFromConstantValue(undefined);
@@ -4767,7 +4853,7 @@ function scanStaticStyleCalls(code, options = {}) {
                             generatorContext.undefinedLexicalInitialized = true;
                         }
                     } else if (declaration.id) {
-                        const info = declaration.init ? initInfoBefore : null;
+                        const info = declaration.init ? initInfo : null;
                         const patternState = {yielded: false, throws: false};
                         processPattern(declaration.id, info, generatorContext, patternState);
                         yielded = yielded || patternState.yielded;

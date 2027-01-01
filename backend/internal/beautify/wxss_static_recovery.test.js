@@ -5084,3 +5084,41 @@ test('round76: unknown branch constants, assignment expressions, and update eval
     }
   }
 });
+
+test('round77: inherited members, sequence side effects, and assignment RHS ordering', async () => {
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('var a="abc".constructor;return a && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var a=1;var b=(a--,a);return b && (yield 1);'), /^\.after\{\}$/],
+    [loop('var a=0;a=(a++,a);return a && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var k=0,o={};var r=(o[k=1]=k);return r && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round77-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
