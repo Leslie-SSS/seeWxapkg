@@ -22,8 +22,9 @@ function collectPatternNames(pattern, names = []) {
         for (const property of pattern.properties || []) {
             if (!property) continue;
             if (property.type === 'RestElement') collectPatternNames(property.argument, names);
-            else if (property.type === 'Property') collectPatternNames(property.value, names);
-            else collectPatternNames(property, names);
+            else if (property.type === 'Property' || property.type === 'ObjectProperty') {
+                collectPatternNames(property.value, names);
+            } else collectPatternNames(property, names);
         }
     } else if (pattern.type === 'ArrayPattern') {
         for (const element of pattern.elements || []) collectPatternNames(element, names);
@@ -3951,11 +3952,16 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const functionContext = (fn, inherited) => {
         const lexical = functionTopLevelLexicalUndefined(fn);
+        const parameterNames = new Set();
+        for (const param of fn.params || []) {
+            for (const name of collectPatternNames(param, [])) parameterNames.add(name);
+        }
         return {
             undefinedShadowed: Boolean((inherited && inherited.undefinedShadowed) ||
                 functionVarShadowsUndefined(fn)),
             undefinedLexical: lexical,
             undefinedLexicalInitialized: false,
+            parameterNames,
             localValues: new Map(),
         };
     };
@@ -4079,16 +4085,25 @@ function scanStaticStyleCalls(code, options = {}) {
     const normalizeMemberReference = ref => {
         if (!ref || !ref.objectInfo || !ref.objectInfo.valueKnown) return null;
         const objectValue = ref.objectInfo.value;
+        const keyInfo = ref.keyInfo;
+        let key = null;
+        let keyKnown = false;
+        if (keyInfo && keyInfo.valueKnown && keyInfo.value !== null &&
+            ['string', 'number', 'symbol'].includes(typeof keyInfo.value)) {
+            key = keyInfo.value;
+            keyKnown = true;
+        }
         if (objectValue === null || objectValue === undefined ||
             (typeof objectValue !== 'object' && typeof objectValue !== 'function')) {
-            return {kind: 'immutable', objectInfo: ref.objectInfo, objectValue};
+            return {
+                kind: 'immutable',
+                objectInfo: ref.objectInfo,
+                objectValue,
+                key,
+                keyKnown,
+            };
         }
-        const keyInfo = ref.keyInfo;
-        if (!keyInfo || !keyInfo.valueKnown) {
-            return {kind: 'unknownKey', baseName: ref.baseName, objectInfo: ref.objectInfo, objectValue};
-        }
-        const key = keyInfo.value;
-        if (key === null || !['string', 'number', 'symbol'].includes(typeof key)) {
+        if (!keyKnown) {
             return {kind: 'unknownKey', baseName: ref.baseName, objectInfo: ref.objectInfo, objectValue};
         }
         return {
@@ -4132,7 +4147,17 @@ function scanStaticStyleCalls(code, options = {}) {
     const memberDeleteResult = ref => {
         const target = normalizeMemberReference(ref);
         if (!target) return null;
-        if (target.kind === 'immutable') return infoFromConstantValue(true);
+        if (target.kind === 'immutable') {
+            if (typeof target.objectValue === 'string') {
+                if (!target.keyKnown) return null;
+                const descriptor = Object.getOwnPropertyDescriptor(
+                    Object(target.objectValue), target.key);
+                if (descriptor) {
+                    return infoFromConstantValue(Boolean(descriptor.configurable));
+                }
+            }
+            return infoFromConstantValue(true);
+        }
         if (target.kind === 'unknownKey') return null;
         const descriptor = Object.getOwnPropertyDescriptor(target.objectValue, target.key);
         if (descriptor) return infoFromConstantValue(Boolean(descriptor.configurable));
@@ -4602,7 +4627,8 @@ function scanStaticStyleCalls(code, options = {}) {
         if (!callee || callee.type !== 'MemberExpression' || callee.computed ||
             !callee.object || callee.object.type !== 'Identifier' ||
             !callee.property || callee.property.type !== 'Identifier') return null;
-        if (context && context.localValues && context.localValues.has(callee.object.name)) {
+        if (context && ((context.localValues && context.localValues.has(callee.object.name)) ||
+            (context.parameterNames && context.parameterNames.has(callee.object.name)))) {
             return null;
         }
         if (callee.object.name !== 'String') return null;
@@ -4616,6 +4642,7 @@ function scanStaticStyleCalls(code, options = {}) {
             return null;
         }
     };
+    const activeIifeCalls = new Set();
     const evaluateIifeCall = (expression, context) => {
         if (!expression || expression.type !== 'CallExpression') return null;
         let callee = expression.callee;
@@ -4630,16 +4657,108 @@ function scanStaticStyleCalls(code, options = {}) {
         if (callee.async || callee.generator) return null;
         if ((callee.params || []).length > 0) return null;
         if ((expression.arguments || []).length > 0) return null;
-        const fnContext = functionContext(callee, context);
-        const analysis = collectFunctionReturns(callee, fnContext);
-        if (analysis.throws) return {throws: true, info: null};
-        if (analysis.unknown || analysis.returns.length !== 1) return null;
-        const returned = analysis.returns[0];
-        if (!returned) return {throws: false, info: infoFromConstantValue(undefined)};
-        const returnedState = {yielded: false, throws: false};
-        const info = scanGeneratorExpression(returned, fnContext, returnedState);
-        if (returnedState.throws) return {throws: true, info: null};
-        return {throws: false, info};
+        if (activeIifeCalls.has(callee)) return null;
+        activeIifeCalls.add(callee);
+        try {
+            const outerValues = context && context.localValues ? context.localValues : null;
+            const fnContext = functionContext(callee, context);
+            fnContext.localValues = new Map(outerValues || []);
+            const localNames = new Set();
+            if (callee.body && callee.body.type === 'BlockStatement') {
+                for (const statement of callee.body.body || []) {
+                    if (statement && statement.type === 'VariableDeclaration') {
+                        for (const declaration of statement.declarations || []) {
+                            if (declaration && declaration.id) {
+                                for (const name of collectPatternNames(declaration.id, [])) {
+                                    localNames.add(name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const mergeOuterValues = () => {
+                if (!outerValues) return;
+                for (const name of Array.from(outerValues.keys())) {
+                    if (localNames.has(name)) continue;
+                    const after = fnContext.localValues.get(name);
+                    if (after) outerValues.set(name, after);
+                    else outerValues.delete(name);
+                }
+            };
+            const state = {yielded: false, throws: false};
+            if (!callee.body) return null;
+            if (callee.body.type !== 'BlockStatement') {
+                const info = scanGeneratorExpression(callee.body, fnContext, state);
+                mergeOuterValues();
+                if (state.throws) return {throws: true, info: null};
+                return {throws: false, info};
+            }
+            for (const statement of callee.body.body || []) {
+                if (!statement || statement.type === 'EmptyStatement') continue;
+                if (statement.type === 'ThrowStatement') {
+                    if (statement.argument) {
+                        scanGeneratorExpression(statement.argument, fnContext, state);
+                    }
+                    mergeOuterValues();
+                    return {throws: true, info: null};
+                }
+                if (statement.type === 'ReturnStatement') {
+                    let info;
+                    if (!statement.argument) info = infoFromConstantValue(undefined);
+                    else info = scanGeneratorExpression(statement.argument, fnContext, state);
+                    mergeOuterValues();
+                    if (state.throws) return {throws: true, info: null};
+                    return {throws: false, info};
+                }
+                if (statement.type === 'ExpressionStatement') {
+                    scanGeneratorExpression(statement.expression, fnContext, state);
+                    if (state.throws) {
+                        mergeOuterValues();
+                        return {throws: true, info: null};
+                    }
+                    continue;
+                }
+                if (statement.type === 'VariableDeclaration') {
+                    for (const declaration of statement.declarations || []) {
+                        if (!declaration) continue;
+                        const initInfo = declaration.init
+                            ? scanGeneratorExpression(declaration.init, fnContext, state) : null;
+                        if (state.throws) {
+                            mergeOuterValues();
+                            return {throws: true, info: null};
+                        }
+                        if (declaration.id && declaration.id.type === 'Identifier') {
+                            let info;
+                            if (declaration.init) info = initInfo;
+                            else if (statement.kind !== 'var' ||
+                                !fnContext.localValues.has(declaration.id.name)) {
+                                info = infoFromConstantValue(undefined);
+                            } else {
+                                info = fnContext.localValues.get(declaration.id.name);
+                            }
+                            if (info) fnContext.localValues.set(declaration.id.name, info);
+                            else fnContext.localValues.delete(declaration.id.name);
+                        } else if (declaration.id) {
+                            const patternState = {yielded: false, throws: false};
+                            processPattern(declaration.id, declaration.init ? initInfo : null,
+                                fnContext, patternState);
+                            if (patternState.throws) {
+                                mergeOuterValues();
+                                return {throws: true, info: null};
+                            }
+                        }
+                    }
+                    continue;
+                }
+                mergeOuterValues();
+                return null;
+            }
+            mergeOuterValues();
+            return {throws: false, info: infoFromConstantValue(undefined)};
+        } finally {
+            activeIifeCalls.delete(callee);
+        }
     };
     const scanGeneratorExpression = (expression, context, state) => {
         if (!expression || typeof expression !== 'object' || state.throws) return null;
@@ -5211,6 +5330,21 @@ function scanStaticStyleCalls(code, options = {}) {
     const classifyGeneratorFunction = (fn, context) => {
         if (!fn.body) return 'custom';
         const generatorContext = {...context, localValues: new Map()};
+        for (const param of fn.params || []) {
+            if (!param) continue;
+            if (param.type === 'Identifier') {
+                generatorContext.localValues.set(param.name, infoFromConstantValue(undefined));
+            } else if (param.type === 'AssignmentPattern' && param.left &&
+                param.left.type === 'Identifier') {
+                const defaultValue = constantLocalInfo(param.right, generatorContext);
+                if (defaultValue) {
+                    generatorContext.localValues.set(param.left.name, defaultValue);
+                }
+            } else if (param.type === 'RestElement' && param.argument &&
+                param.argument.type === 'Identifier') {
+                generatorContext.localValues.set(param.argument.name, infoFromConstantValue([]));
+            }
+        }
         if (fn.body.type !== 'BlockStatement') {
             const state = {yielded: false, throws: false};
             scanGeneratorExpression(fn.body, generatorContext, state);

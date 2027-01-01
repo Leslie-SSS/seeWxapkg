@@ -202,8 +202,88 @@ function sanitizeModernScript(code) {
             return null;
         };
         const prepareFunctionHeader = node => {
-            let header = code.slice(node.start, node.body.start);
             const params = Array.isArray(node.params) ? node.params : [];
+            let arrowIndex = -1;
+            if (node.type === 'ArrowFunctionExpression' && node.body &&
+                node.body.type !== 'BlockStatement') {
+                const index = code.lastIndexOf('=>', node.body.start);
+                if (index >= node.start) arrowIndex = index;
+            }
+            let header = code.slice(node.start, node.body.start);
+            let blockHeader = arrowIndex >= 0 ? code.slice(node.start, arrowIndex + 2) : null;
+            let restIndex = -1;
+            for (let index = 0; index < params.length; index += 1) {
+                if (patternHasObjectRest(params[index])) {
+                    restIndex = index;
+                    break;
+                }
+            }
+            if (restIndex >= 0 && restIndex < params.length - 1) {
+                let lengthCount = 0;
+                for (const param of params) {
+                    if (!param || param.type === 'RestElement' ||
+                        param.type === 'AssignmentPattern') break;
+                    lengthCount += 1;
+                }
+                const syntheticParams = [];
+                const statements = [];
+                let valid = true;
+                for (let index = 0; index < params.length; index += 1) {
+                    const param = params[index];
+                    if (!param || typeof param.start !== 'number' ||
+                        typeof param.end !== 'number') {
+                        valid = false;
+                        break;
+                    }
+                    const synthetic = allocateTempName();
+                    if (param.type === 'RestElement') {
+                        syntheticParams.push('...' + synthetic);
+                        const bindParts = [];
+                        if (!appendPatternTargetParts(bindParts, param.argument, synthetic, {})) {
+                            valid = false;
+                            break;
+                        }
+                        statements.push('var ' + bindParts.join(', ') + ';');
+                        continue;
+                    }
+                    let target = param;
+                    let defaultText = null;
+                    if (param.type === 'AssignmentPattern') {
+                        target = param.left;
+                        defaultText = sanitizeExpression(param.right);
+                        if (defaultText === null) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (defaultText !== null) {
+                        statements.push(synthetic + ' = (' + synthetic + ' === void 0 ? ' +
+                            wrapExpression(defaultText) + ' : ' + synthetic + ');');
+                    }
+                    const bindParts = [];
+                    if (!appendPatternTargetParts(bindParts, target, synthetic, {})) {
+                        valid = false;
+                        break;
+                    }
+                    statements.push('var ' + bindParts.join(', ') + ';');
+                    let paramText = synthetic;
+                    if (index === lengthCount && defaultText !== null) {
+                        paramText += ' = void 0';
+                    }
+                    syntheticParams.push(paramText);
+                }
+                if (valid) {
+                    const newParams = syntheticParams.join(', ');
+                    const splice = text =>
+                        text.slice(0, params[0].start - node.start) + newParams +
+                        text.slice(params[params.length - 1].end - node.start);
+                    return {
+                        header: splice(header),
+                        blockHeader: blockHeader !== null ? splice(blockHeader) : null,
+                        prelude: statements.join(''),
+                    };
+                }
+            }
             const preludes = [];
             for (let index = params.length - 1; index >= 0; index -= 1) {
                 const param = params[index];
@@ -239,8 +319,12 @@ function sanitizeModernScript(code) {
                 const relativeStart = param.start - node.start;
                 const relativeEnd = param.end - node.start;
                 header = header.slice(0, relativeStart) + replacement + header.slice(relativeEnd);
+                if (blockHeader !== null && relativeEnd <= blockHeader.length) {
+                    blockHeader = blockHeader.slice(0, relativeStart) + replacement +
+                        blockHeader.slice(relativeEnd);
+                }
             }
-            return {header, prelude: preludes.filter(Boolean).join('')};
+            return {header, blockHeader, prelude: preludes.filter(Boolean).join('')};
         };
         const sanitizeFunctionBody = node => {
             const prepared = prepareFunctionHeader(node);
@@ -385,7 +469,9 @@ function sanitizeModernScript(code) {
                 if (body === null) return null;
                 const prepared = prepareFunctionHeader(node);
                 if (prepared.prelude) {
-                    return prepared.header + '{' + prepared.prelude +
+                    const arrowHeader = prepared.blockHeader !== null
+                        ? prepared.blockHeader : prepared.header;
+                    return arrowHeader + '{' + prepared.prelude +
                         'return ' + wrapExpression(body) + ';}';
                 }
                 return prepared.header + body + code.slice(node.body.end, node.end);
