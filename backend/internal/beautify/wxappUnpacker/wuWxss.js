@@ -4407,12 +4407,18 @@ function scanStaticStyleCalls(code, options = {}) {
             for (const item of expression) scanGeneratorExpression(item, context, state);
             return null;
         }
-        if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression' ||
-            expression.type === 'FunctionDeclaration') return null;
+        if (expression.type === 'FunctionExpression' || expression.type === 'ArrowFunctionExpression') {
+            return constantLocalInfo(expression, context);
+        }
+        if (expression.type === 'FunctionDeclaration' || expression.type === 'ClassExpression') return null;
         switch (expression.type) {
             case 'Literal':
             case 'Identifier':
             case 'ThisExpression':
+                if (expressionCertainlyThrows(expression, context)) {
+                    state.throws = true;
+                    return null;
+                }
                 return constantLocalInfo(expression, context);
             case 'YieldExpression':
                 scanGeneratorExpression(expression.argument, context, state);
@@ -4547,8 +4553,24 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     const valueInfo = scanGeneratorExpression(property.value, context, state);
                     if (state.throws) return null;
-                    if (key === null || !valueInfo || !valueInfo.valueKnown) known = false;
-                    else if (known) value[key] = valueInfo.value;
+                    if (key === null || !valueInfo || !valueInfo.valueKnown) {
+                        known = false;
+                        continue;
+                    }
+                    if (!known) continue;
+                    const protoSetter = !property.computed && !property.shorthand &&
+                        (!property.kind || property.kind === 'init') && key === '__proto__';
+                    if (protoSetter) {
+                        const proto = valueInfo.value;
+                        if (proto === null || typeof proto === 'object' || typeof proto === 'function') {
+                            Object.setPrototypeOf(value, proto);
+                        }
+                        continue;
+                    }
+                    Object.defineProperty(value, key, {
+                        value: valueInfo.value,
+                        writable: true, enumerable: true, configurable: true,
+                    });
                 }
                 return known ? makeConstantInfo(true, value, true, false)
                     : makeConstantInfo(false, undefined, true, false);
@@ -4588,7 +4610,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         else if (known) text += String(info.value);
                     }
                 }
-                return known ? infoFromConstantValue(text) : makeConstantInfo(false, undefined, true, false);
+                return known ? infoFromConstantValue(text) : null;
             }
             case 'TaggedTemplateExpression':
                 scanGeneratorExpression(expression.tag, context, state);
