@@ -5923,3 +5923,57 @@ test('round93: generator lexical ambient names, frame sync, body/param separatio
     }
   }
 });
+
+test('round94: strict nested generators, super nested classes/parentheses/updates, eval arguments sync, and named function expression scope', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    'class A { m(){ return function*({a,...r}){ yield [a, arguments.length, r.b]; }; } } const g = new A().m(); return g({a:1,b:2}, 9).next().value;',
+    'class B { m(){ return 1; } } class A extends B { *g({x,...r}){ class C { [super.m()](){} } yield 1; } } return new A().g({x:1}).next().value;',
+    'class B { m(){ return 1; } } class A extends B { *g({x,...r}){ class C extends super.constructor {} yield 1; } } return new A().g({x:1}).next().value;',
+    'class B { m(a,b){return [a,b].join("|");} } class A extends B { *g({x,...r}){ yield super.m((1,2)); } } return new A().g({x:1}).next().value;',
+    'class B {} class A extends B { *g({x,...r}){ super.v = (1, 7); yield this.v; } } return new A().g({x:1}).next().value;',
+    'class B {} class A extends B { *g({x,...r}){ super[(1,"v")] = 5; yield this.v; } } return new A().g({x:1}).next().value;',
+    'class B {} class A extends B { *g({x,...r}){ super.v ||= (1, 9); yield this.v; } } return new A().g({x:1}).next().value;',
+    'class B { get v(){ return this._v || 0; } set v(n){ this._v = n; } } class A extends B { constructor(){ super(); this._v = 5; } m({x,...r}){ super.v++; return this._v; } } return new A().m({x:1});',
+    'class B { get v(){ return this._v || 0; } set v(n){ this._v = n; } } class A extends B { constructor(){ super(); this._v = 4; } *g({x,...r}){ yield super.v++; } } class D extends A {} return new (class extends A { m(o){ return super.g(o); } })().m({x:1}).next().value;',
+    'function* f({a,...r}) { arguments = 5; yield String(eval("arguments")); } return f({a:1}).next().value;',
+    'function* f({a,...r}) { eval("arguments = 5"); yield String(arguments); } return f({a:1}).next().value;',
+    'function* f({a,...r}) { var s = "use strict"; yield eval("arguments") === arguments; } return f({a:1}).next().value;',
+    'function* f({a,...r}) { function g(){ "use strict"; } yield eval("arguments") === arguments; } return f({a:1}).next().value;',
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('let foo = window.unknown; (function foo(){ foo = 1; })(); return foo === undefined ? (yield 1) : 0;'), /^\.body\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round94-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

@@ -4854,6 +4854,10 @@ function scanStaticStyleCalls(code, options = {}) {
             const fnContext = functionContext(callee, context);
             const hoistedLocalValues = new Map(fnContext.localValues);
             const localNames = new Set();
+            if (callee.type === 'FunctionExpression' && callee.id &&
+                callee.id.type === 'Identifier') {
+                localNames.add(callee.id.name);
+            }
             if (callee.body && callee.body.type === 'BlockStatement') {
                 for (const statement of callee.body.body || []) {
                     if (!statement) continue;
