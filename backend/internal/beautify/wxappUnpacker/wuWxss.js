@@ -4010,9 +4010,23 @@ function scanStaticStyleCalls(code, options = {}) {
             case 'SpreadElement':
             case 'YieldExpression':
                 return expressionCertainlyThrows(expression.argument, context);
-            case 'BinaryExpression':
-                return expressionCertainlyThrows(expression.left, context) ||
-                    expressionCertainlyThrows(expression.right, context);
+            case 'BinaryExpression': {
+                if (expressionCertainlyThrows(expression.left, context) ||
+                    expressionCertainlyThrows(expression.right, context)) return true;
+                if (expression.operator === 'in' || expression.operator === 'instanceof') {
+                    if (isDefinitelyNullishExpression(expression.right, context)) return true;
+                    const right = expression.right;
+                    if (right && right.type === 'Literal') {
+                        const value = right.value;
+                        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+                            return true;
+                        }
+                        if (expression.operator === 'instanceof' &&
+                            typeof value[Symbol.hasInstance] !== 'function') return true;
+                    }
+                }
+                return false;
+            }
             case 'AssignmentExpression':
                 return expressionCertainlyThrows(expression.left, context) ||
                     expressionCertainlyThrows(expression.right, context);
@@ -4052,14 +4066,152 @@ function scanStaticStyleCalls(code, options = {}) {
         if (['number', 'boolean', 'bigint'].includes(typeof value)) return String(value);
         return null;
     };
-    const processPattern = (pattern, initInfo, context, state) => {
+    const invalidateObjectLocals = (context, objectValue, fallbackName) => {
+        if (!context.localValues) return;
+        for (const [name, info] of Array.from(context.localValues.entries())) {
+            if (info && info.valueKnown && info.value === objectValue &&
+                (objectValue !== null && (typeof objectValue === 'object' ||
+                    typeof objectValue === 'function'))) {
+                context.localValues.delete(name);
+            }
+        }
+    };
+    const normalizeMemberReference = ref => {
+        if (!ref || !ref.objectInfo || !ref.objectInfo.valueKnown) return null;
+        const objectValue = ref.objectInfo.value;
+        if (objectValue === null || objectValue === undefined ||
+            (typeof objectValue !== 'object' && typeof objectValue !== 'function')) {
+            return {kind: 'immutable', objectInfo: ref.objectInfo, objectValue};
+        }
+        const keyInfo = ref.keyInfo;
+        if (!keyInfo || !keyInfo.valueKnown) {
+            return {kind: 'unknownKey', baseName: ref.baseName, objectInfo: ref.objectInfo, objectValue};
+        }
+        const key = keyInfo.value;
+        if (key === null || !['string', 'number', 'symbol'].includes(typeof key)) {
+            return {kind: 'unknownKey', baseName: ref.baseName, objectInfo: ref.objectInfo, objectValue};
+        }
+        return {
+            kind: 'target',
+            baseName: ref.baseName,
+            objectInfo: ref.objectInfo,
+            objectValue,
+            key,
+        };
+    };
+    const mutateMemberReference = (ref, valueInfo, context) => {
+        const target = normalizeMemberReference(ref);
+        if (!target || target.kind === 'immutable') return;
+        if (target.kind === 'unknownKey') {
+            invalidateObjectLocals(context, target.objectValue, target.baseName);
+            return;
+        }
+        if (!valueInfo || !valueInfo.valueKnown) {
+            invalidateObjectLocals(context, target.objectValue, target.baseName);
+            return;
+        }
+        try {
+            target.objectValue[target.key] = valueInfo.value;
+        } catch (error) {
+            invalidateObjectLocals(context, target.objectValue, target.baseName);
+        }
+    };
+    const deleteMemberReference = (ref, context) => {
+        const target = normalizeMemberReference(ref);
+        if (!target || target.kind === 'immutable') return;
+        if (target.kind === 'unknownKey') {
+            invalidateObjectLocals(context, target.objectValue, target.baseName);
+            return;
+        }
+        try {
+            delete target.objectValue[target.key];
+        } catch (error) {
+            invalidateObjectLocals(context, target.objectValue, target.baseName);
+        }
+    };
+    const applyMemberCallMutation = (ref, argumentInfos, context) => {
+        const target = normalizeMemberReference(ref);
+        if (!target || target.kind !== 'target') return null;
+        const objectValue = target.objectValue;
+        const key = target.key;
+        if (typeof key !== 'string') return null;
+        const args = argumentInfos.map(info => info && info.valueKnown ? info.value : undefined);
+        const argsKnown = argumentInfos.every(info => info && info.valueKnown);
+        if (Array.isArray(objectValue)) {
+            if (key === 'push' || key === 'unshift') {
+                if (!argsKnown) {
+                    invalidateObjectLocals(context, objectValue, target.baseName);
+                    return null;
+                }
+                try {
+                    const length = objectValue[key](...args);
+                    return infoFromConstantValue(length);
+                } catch (error) {
+                    invalidateObjectLocals(context, objectValue, target.baseName);
+                    return null;
+                }
+            }
+            if (key === 'pop' || key === 'shift') {
+                try {
+                    return infoFromConstantValue(objectValue[key]());
+                } catch (error) {
+                    invalidateObjectLocals(context, objectValue, target.baseName);
+                    return null;
+                }
+            }
+            if (['splice', 'fill', 'copyWithin'].includes(key)) {
+                if (!argsKnown) {
+                    invalidateObjectLocals(context, objectValue, target.baseName);
+                    return null;
+                }
+                try {
+                    const result = objectValue[key](...args);
+                    if (key === 'splice') return infoFromConstantValue(result);
+                    return target.objectInfo;
+                } catch (error) {
+                    invalidateObjectLocals(context, objectValue, target.baseName);
+                    return null;
+                }
+            }
+            if (key === 'reverse' || (key === 'sort' && argumentInfos.length === 0)) {
+                try {
+                    objectValue[key]();
+                    return target.objectInfo;
+                } catch (error) {
+                    invalidateObjectLocals(context, objectValue, target.baseName);
+                    return null;
+                }
+            }
+            if (['concat', 'slice', 'map', 'filter', 'reduce', 'reduceRight', 'forEach',
+                'find', 'findIndex', 'findLast', 'findLastIndex', 'includes', 'indexOf',
+                'lastIndexOf', 'join', 'toString', 'at', 'every', 'some', 'flat',
+                'flatMap', 'keys', 'values', 'entries', 'toSorted', 'toSpliced', 'with'].includes(key)) {
+                return null;
+            }
+        }
+        invalidateObjectLocals(context, objectValue, target.baseName);
+        return null;
+    };
+    const processPattern = (pattern, initInfo, context, state, options = {}) => {
         if (!pattern || !context || !state) return;
         if (pattern.type === 'Identifier') {
+            if (options.assignment && pattern.name === 'undefined' &&
+                context.undefinedLexical && !context.undefinedLexicalInitialized) {
+                state.throws = true;
+                return;
+            }
             if (initInfo) context.localValues.set(pattern.name, initInfo);
             else context.localValues.delete(pattern.name);
             if (pattern.name === 'undefined' && context.undefinedLexical) {
                 context.undefinedLexicalInitialized = true;
             }
+            return;
+        }
+        if (pattern.type === 'MemberExpression') {
+            if (!options.assignment) return;
+            scanGeneratorExpression(pattern, context, state);
+            if (state.throws) return;
+            mutateMemberReference(state.lastMemberReference, initInfo, context);
             return;
         }
         if (pattern.type === 'AssignmentPattern') {
@@ -4069,7 +4221,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (state.throws) return;
                 info = fallback || null;
             }
-            processPattern(pattern.left, info, context, state);
+            processPattern(pattern.left, info, context, state, options);
             return;
         }
         if (pattern.type === 'ObjectPattern') {
@@ -4105,7 +4257,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         }
                         restInfo = infoFromConstantValue(rest);
                     }
-                    processPattern(property.argument, restInfo, context, state);
+                    processPattern(property.argument, restInfo, context, state, options);
                     if (state.throws) return;
                     continue;
                 }
@@ -4130,7 +4282,7 @@ function scanStaticStyleCalls(code, options = {}) {
                         }
                     }
                 }
-                processPattern(property.value, valueInfo, context, state);
+                processPattern(property.value, valueInfo, context, state, options);
                 if (state.throws) return;
             }
             return;
@@ -4157,12 +4309,12 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (element.type === 'RestElement') {
                     const restInfo = sequence
                         ? infoFromConstantValue(sequence.slice(index)) : null;
-                    processPattern(element.argument, restInfo, context, state);
+                    processPattern(element.argument, restInfo, context, state, options);
                     if (state.throws) return;
                     continue;
                 }
                 const valueInfo = sequence ? infoFromConstantValue(sequence[index]) : null;
-                processPattern(element, valueInfo, context, state);
+                processPattern(element, valueInfo, context, state, options);
                 if (state.throws) return;
             }
             return;
@@ -4223,7 +4375,9 @@ function scanStaticStyleCalls(code, options = {}) {
             return makeConstantInfo(false, undefined, true, false);
         }
         if (['FunctionExpression', 'ArrowFunctionExpression', 'ClassExpression'].includes(expression.type)) {
-            return makeConstantInfo(false, undefined, true, false);
+            const info = makeConstantInfo(false, undefined, true, false);
+            if (expression.type !== 'ClassExpression') info.fn = expression;
+            return info;
         }
         if (expression.type === 'UnaryExpression' && expression.operator === 'void') {
             return makeConstantInfo(true, undefined, false, true);
@@ -4363,6 +4517,10 @@ function scanStaticStyleCalls(code, options = {}) {
             expression.left && expression.left.type === 'Identifier') {
             return constantLocalInfo(expression.right, context);
         }
+        if (expression.type === 'CallExpression') {
+            const result = evaluateIifeCall(expression, context);
+            return result && !result.throws ? result.info : null;
+        }
         return null;
     };
     const constantTruthiness = (expression, context = {}) => {
@@ -4374,10 +4532,20 @@ function scanStaticStyleCalls(code, options = {}) {
         return info ? info.nullish : null;
     };
     const binaryConstantInfo = (operator, left, right) => {
-        if (!left || !right || !left.valueKnown || !right.valueKnown ||
-            ['in', 'instanceof'].includes(operator)) return null;
+        if (!left || !right || !left.valueKnown || !right.valueKnown) return null;
         let value;
         try {
+            if (operator === 'in') {
+                const rightValue = right.value;
+                if (rightValue === null ||
+                    (typeof rightValue !== 'object' && typeof rightValue !== 'function')) {
+                    return null;
+                }
+                value = left.value in Object(rightValue);
+                return makeConstantInfo(true, value, Boolean(value),
+                    value === null || value === undefined);
+            }
+            if (operator === 'instanceof') return null;
             switch (operator) {
                 case '===': value = left.value === right.value; break;
                 case '!==': value = left.value !== right.value; break;
@@ -4400,6 +4568,29 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return makeConstantInfo(true, value, Boolean(value),
             value === null || value === undefined);
+    };
+    const evaluateIifeCall = (expression, context) => {
+        if (!expression || expression.type !== 'CallExpression') return null;
+        let callee = expression.callee;
+        if (!callee) return null;
+        if (callee.type === 'Identifier' && context.localValues) {
+            const calleeInfo = context.localValues.get(callee.name);
+            callee = calleeInfo && calleeInfo.fn ? calleeInfo.fn : null;
+        }
+        if (!callee || !['FunctionExpression', 'ArrowFunctionExpression'].includes(callee.type)) {
+            return null;
+        }
+        if (callee.async || callee.generator) return null;
+        if ((callee.params || []).length > 0) return null;
+        if ((expression.arguments || []).length > 0) return null;
+        const fnContext = functionContext(callee, context);
+        const analysis = collectFunctionReturns(callee, fnContext);
+        if (analysis.throws) return {throws: true, info: null};
+        if (analysis.unknown || analysis.returns.length !== 1) return null;
+        const returned = analysis.returns[0];
+        const info = returned
+            ? constantLocalInfo(returned, fnContext) : infoFromConstantValue(undefined);
+        return {throws: false, info};
     };
     const scanGeneratorExpression = (expression, context, state) => {
         if (!expression || typeof expression !== 'object' || state.throws) return null;
@@ -4437,19 +4628,48 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (state.throws) return null;
                 const rightInfo = scanGeneratorExpression(expression.right, context, state);
                 if (state.throws) return null;
+                if ((expression.operator === 'in' || expression.operator === 'instanceof') &&
+                    rightInfo && rightInfo.valueKnown) {
+                    const rightValue = rightInfo.value;
+                    if (rightValue === null ||
+                        (typeof rightValue !== 'object' && typeof rightValue !== 'function')) {
+                        state.throws = true;
+                        return null;
+                    }
+                    if (expression.operator === 'instanceof' &&
+                        typeof rightValue !== 'function' &&
+                        typeof rightValue[Symbol.hasInstance] !== 'function') {
+                        state.throws = true;
+                        return null;
+                    }
+                }
                 return binaryConstantInfo(expression.operator, leftInfo, rightInfo);
             }
             case 'AssignmentExpression': {
                 if (expression.operator === '=' && expression.left &&
                     ['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
                     const rightInfo = scanGeneratorExpression(expression.right, context, state);
-                    if (!state.throws) processPattern(expression.left, rightInfo, context, state);
+                    if (!state.throws) {
+                        processPattern(expression.left, rightInfo, context, state, {assignment: true});
+                    }
                     return rightInfo;
                 }
                 if (expression.operator === '=') {
+                    const tdzTarget = expression.left && expression.left.type === 'Identifier' &&
+                        expression.left.name === 'undefined' && context.undefinedLexical &&
+                        !context.undefinedLexicalInitialized;
+                    if (tdzTarget) {
+                        scanGeneratorExpression(expression.right, context, state);
+                        if (!state.throws) state.throws = true;
+                        return null;
+                    }
+                    let leftReference = null;
                     if (expression.left && expression.left.type !== 'Identifier') {
                         scanGeneratorExpression(expression.left, context, state);
                         if (state.throws) return null;
+                        if (expression.left.type === 'MemberExpression') {
+                            leftReference = state.lastMemberReference;
+                        }
                     }
                     const rightInfo = scanGeneratorExpression(expression.right, context, state);
                     if (state.throws) return null;
@@ -4457,6 +4677,8 @@ function scanStaticStyleCalls(code, options = {}) {
                         if (expression.left.type === 'Identifier') {
                             if (rightInfo) context.localValues.set(expression.left.name, rightInfo);
                             else context.localValues.delete(expression.left.name);
+                        } else if (expression.left.type === 'MemberExpression') {
+                            mutateMemberReference(leftReference, rightInfo, context);
                         } else if (['ObjectPattern', 'ArrayPattern'].includes(expression.left.type)) {
                             for (const name of collectPatternNames(expression.left)) {
                                 context.localValues.delete(name);
@@ -4465,8 +4687,18 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                     return rightInfo;
                 }
-                scanGeneratorExpression(expression.left, context, state);
-                if (!state.throws) scanGeneratorExpression(expression.right, context, state);
+                const leftInfo = scanGeneratorExpression(expression.left, context, state);
+                if (state.throws) return null;
+                const leftReference = expression.left && expression.left.type === 'MemberExpression'
+                    ? state.lastMemberReference : null;
+                const rightInfo = scanGeneratorExpression(expression.right, context, state);
+                if (state.throws) return null;
+                if (context.localValues && expression.left && expression.left.type === 'MemberExpression') {
+                    const operator = expression.operator.length > 1 ? expression.operator.slice(0, -1) : null;
+                    const updated = operator
+                        ? binaryConstantInfo(operator, leftInfo, rightInfo) : null;
+                    mutateMemberReference(leftReference, updated, context);
+                }
                 if (!state.throws && context.localValues && expression.left &&
                     expression.left.type === 'Identifier') {
                     context.localValues.delete(expression.left.name);
@@ -4477,8 +4709,10 @@ function scanStaticStyleCalls(code, options = {}) {
                 const target = expression.argument;
                 const currentInfo = target && target.type === 'Identifier' && context.localValues
                     ? context.localValues.get(target.name) : null;
-                scanGeneratorExpression(target, context, state);
+                const scannedTarget = scanGeneratorExpression(target, context, state);
                 if (state.throws) return null;
+                const targetReference = target && target.type === 'MemberExpression'
+                    ? state.lastMemberReference : null;
                 if (context.localValues && target && target.type === 'Identifier') {
                     if (currentInfo && currentInfo.valueKnown && typeof currentInfo.value === 'number') {
                         const step = expression.operator === '++' ? 1 : -1;
@@ -4489,6 +4723,17 @@ function scanStaticStyleCalls(code, options = {}) {
                         return expression.prefix ? updatedInfo : currentInfo;
                     }
                     context.localValues.delete(target.name);
+                } else if (context.localValues && target && target.type === 'MemberExpression') {
+                    const memberValue = currentInfo || scannedTarget;
+                    if (memberValue && memberValue.valueKnown &&
+                        typeof memberValue.value === 'number') {
+                        const step = expression.operator === '++' ? 1 : -1;
+                        const value = memberValue.value + step;
+                        const updatedInfo = makeConstantInfo(true, value, Boolean(value), false);
+                        mutateMemberReference(targetReference, updatedInfo, context);
+                        return expression.prefix ? updatedInfo : memberValue;
+                    }
+                    mutateMemberReference(targetReference, null, context);
                 }
                 return null;
             }
@@ -4507,6 +4752,12 @@ function scanStaticStyleCalls(code, options = {}) {
                 const keyInfo = expression.computed ? propertyInfo
                     : (expression.property && expression.property.type === 'Identifier'
                         ? makeConstantInfo(true, expression.property.name, true, false) : null);
+                state.lastMemberReference = {
+                    node: expression,
+                    baseName: expression.object.type === 'Identifier' ? expression.object.name : null,
+                    objectInfo,
+                    keyInfo,
+                };
                 if (!objectInfo || !objectInfo.valueKnown || !keyInfo || !keyInfo.valueKnown) {
                     return constantLocalInfo(expression, context);
                 }
@@ -4524,13 +4775,78 @@ function scanStaticStyleCalls(code, options = {}) {
                 return null;
             }
             case 'CallExpression':
-            case 'NewExpression':
-                scanGeneratorExpression(expression.callee, context, state);
+            case 'NewExpression': {
+                const calleeInfo = scanGeneratorExpression(expression.callee, context, state);
+                const calleeReference = expression.callee &&
+                    expression.callee.type === 'MemberExpression'
+                    ? state.lastMemberReference : null;
+                const argumentInfos = [];
                 for (const argument of expression.arguments || []) {
                     if (state.throws) return null;
-                    scanGeneratorExpression(argument, context, state);
+                    argumentInfos.push(scanGeneratorExpression(argument, context, state));
+                }
+                if (state.throws) return null;
+                if (expression.type === 'CallExpression') {
+                    const iife = evaluateIifeCall(expression, context);
+                    if (iife) {
+                        if (iife.throws) state.throws = true;
+                        return iife.info;
+                    }
+                    if (expression.callee && expression.callee.type === 'Identifier' &&
+                        /^__seewx_rest(?:_\d+)?$/.test(expression.callee.name) &&
+                        argumentInfos.length >= 2) {
+                        const sourceInfo = argumentInfos[0];
+                        const exclusionsInfo = argumentInfos[1];
+                        if (!sourceInfo || !sourceInfo.valueKnown) {
+                            if (sourceInfo && sourceInfo.nullish) state.throws = true;
+                            return null;
+                        }
+                        if (sourceInfo.nullish) {
+                            state.throws = true;
+                            return null;
+                        }
+                        if (!exclusionsInfo || !exclusionsInfo.valueKnown ||
+                            !Array.isArray(exclusionsInfo.value)) return null;
+                        const boxed = Object(sourceInfo.value);
+                        const excluded = [];
+                        for (const item of exclusionsInfo.value) {
+                            if (typeof item === 'symbol') excluded.push(item);
+                            else {
+                                const box = {};
+                                try {
+                                    Object.defineProperty(box, item, {value: 1, enumerable: true});
+                                } catch (error) {
+                                    return null;
+                                }
+                                const keys = Object.keys(box);
+                                if (keys.length) excluded.push(keys[0]);
+                                else {
+                                    const symbols = Object.getOwnPropertySymbols(box);
+                                    if (symbols.length) excluded.push(symbols[0]);
+                                }
+                            }
+                        }
+                        const rest = {};
+                        for (const key of Reflect.ownKeys(boxed)) {
+                            if (excluded.includes(key)) continue;
+                            const descriptor = Reflect.getOwnPropertyDescriptor(boxed, key);
+                            if (descriptor && descriptor.enumerable) {
+                                Object.defineProperty(rest, key, {
+                                    value: boxed[key],
+                                    writable: true,
+                                    enumerable: true,
+                                    configurable: true,
+                                });
+                            }
+                        }
+                        return infoFromConstantValue(rest);
+                    }
+                    if (expression.callee && expression.callee.type === 'MemberExpression') {
+                        return applyMemberCallMutation(calleeReference, argumentInfos, context);
+                    }
                 }
                 return null;
+            }
             case 'ObjectExpression': {
                 let known = true;
                 const value = {};
@@ -4620,6 +4936,12 @@ function scanStaticStyleCalls(code, options = {}) {
             case 'UnaryExpression': {
                 const argumentInfo = scanGeneratorExpression(expression.argument, context, state);
                 if (state.throws) return null;
+                if (expression.operator === 'delete') {
+                    if (expression.argument && expression.argument.type === 'MemberExpression') {
+                        deleteMemberReference(state.lastMemberReference, context);
+                    }
+                    return infoFromConstantValue(true);
+                }
                 if (expression.operator === 'void') return infoFromConstantValue(undefined);
                 if (expression.operator === 'typeof') return makeConstantInfo(false, undefined, true, false);
                 if (expression.operator === '!' && argumentInfo) {

@@ -3626,8 +3626,8 @@ test('round50: sanitizer patterns/templates and labeled loop completions', async
   parseable('var a = null; [a] = [1 ?? 2];');
   const objectAssignment = parseable('var o={}; ({a: o.x} = {a: 1 ?? 2});');
   assert.doesNotThrow(() => new Function(objectAssignment)());
-  const restIife = parseable('(function({a, ...rest}) { setCssToHead([".",[1],"rest{}"]); })({a:1});');
-  assert.match(restIife, /function\(\{a, rest\}\)/);
+  const restIife = parseable('var restResult; (function({a, ...rest}) { restResult = [a, rest]; })({a:1,b:2});');
+  assert.deepEqual(new Function(restIife + ' return restResult;')(), [1, {b: 2}]);
   const template = parseable('var css = `a${1 ?? 2}b`;');
   assert.equal(new Function(template + ' return css;')(), 'a1b');
 
@@ -3879,7 +3879,7 @@ test('round53: rest shadowing, template terminators, statement preservation, and
     '(function({a, ..._C}) { _C["./evil.wxss"] = [".",[1],"evil{}"]; })({a:1});',
   ].join('\n');
   const restSanitized = combineParseableScripts([restSource]);
-  assert.match(restSanitized, /function\(\{a, _C\}\)/);
+  assert.match(restSanitized, /function\(__seewx_nc_\d+\) \{var \{a\} = __seewx_nc_\d+, _C = __seewx_rest\(/);
   assert.deepEqual(Object.keys(_internals.extractStaticStylesheetData(restSanitized)).sort(), ['./page.wxss']);
 
   for (const terminator of ['\u2028', '\u2029']) {
@@ -5159,5 +5159,78 @@ test('round78: template truthiness, lexical TDZ, function values, and computed p
       console.log = originalLog;
       fs.rmSync(directory, {recursive: true, force: true});
     }
+  }
+});
+
+test('round79: generator branch/mutation/TDZ semantics and object rest lowering', async () => {
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const catchLoop = body => `var x={};x[Symbol.iterator]=function*(){${body}};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('return (function(){return true})() ? (yield 1) : 0;'), /^\.body\{\}\.after\{\}$/],
+    [loop('return (function(){return true})() && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var f=function(){return true};return f() && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var f=()=>true;return f() ? (yield 1) : 0;'), /^\.body\{\}\.after\{\}$/],
+    [loop('var k=0,o={};o[k++]=5;return o[0] && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [catchLoop('undefined = 1; let undefined; return yield 1;'), /^\.caught\{\}\.after\{\}$/],
+    [catchLoop('[undefined] = [1]; let undefined; return yield 1;'), /^\.caught\{\}\.after\{\}$/],
+    [catchLoop('undefined = (yield 1); let undefined; return yield 2;'), /^\.body\{\}\.caught\{\}\.after\{\}$/],
+    [loop('var o={};o.x=1;return o.x && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var o={x:1};o.x=0;return o.x ? (yield 1) : 0;'), /^\.after\{\}$/],
+    [loop('var o={x:1};o.x++;return o.x ? (yield 1) : 0;'), /^\.body\{\}\.after\{\}$/],
+    [loop('var o={x:1};delete o.x;return o.x ? (yield 1) : 0;'), /^\.after\{\}$/],
+    [loop('var o={x:1};o.x+=1;return o.x>1 && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var o={x:0};[o.x]=[2];return o.x && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var o={x:0};var p=o;o.x=1;return p.x && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var a=[];a.push(1);var n=a.push(2);return n===2 && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var a=[1];a.pop();return a.length && (yield 1);'), /^\.after\{\}$/],
+    [loop('return ("a" in {a:1}) && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('return ("b" in {a:1}) ? (yield 1) : 0;'), /^\.after\{\}$/],
+    [catchLoop('("a" in null); return yield 1;'), /^\.caught\{\}\.after\{\}$/],
+    [catchLoop('(1 instanceof null); return yield 1;'), /^\.caught\{\}\.after\{\}$/],
+    [catchLoop('(1 instanceof {}); return yield 1;'), /^\.caught\{\}\.after\{\}$/],
+    [loop('var {a,...r}={0:1,1:2};return r[0] && (yield 1);'), /^\.body\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round79-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const restCases = [
+    'var {a,...r}={a:1,b:2}; return [a,r];',
+    'var r; ({a: r, ...r} = {a:1,b:2}); return r;',
+    'var k="a"; var {[k]:v, ...r}={a:1,b:2}; return [v,r];',
+    'var {x:{a,...r}, ...s}={x:{a:1,b:2},c:3}; return [a,r,s];',
+    'function f({a,...r}){ return [a,r]; } return f({a:1,b:2});',
+    'var f=({a,...r})=>[a,r]; return f({a:1,b:2});',
+    'try { throw {a:1,b:2}; } catch ({a,...r}) { return [a,r]; }',
+    'var out=[]; for (const {a,...r} of [{a:1,b:2}]) out.push([a,r]); return out;',
+    'var out=[],a,r; for ({a,...r} of [{a:1,b:2}]) out.push([a,r]); return out;',
+  ];
+  for (const source of restCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
   }
 });
