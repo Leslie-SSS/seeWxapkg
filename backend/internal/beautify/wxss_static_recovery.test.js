@@ -5804,3 +5804,53 @@ test('round91: arguments shadowing in loop/switch/arrow scope, computed outer ke
     }
   }
 });
+
+test('round92: generator arguments fallback, super methods, loop-head TDZ, shorthand defaults, and base write restoration', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    "function* f({x,...r}) { var arguments; yield arguments.length; } return f({x:1}).next().value;",
+    "function* f({x,...r}) { yield eval('arguments.length'); } return f({x:1}).next().value;",
+    "function* f({x,...r}) { if (0) { var arguments = 5; } yield arguments.length; } return f({x:1}).next().value;",
+    "class B { m(){ return 1; } } class A extends B { *m({x,...r}) { yield super.m(); } } return new A().m({x:1}).next().value;",
+    "function* f({x,...r}) { var obj={arguments:77}; ({arguments = 5} = obj); yield arguments; } return f({x:1}).next().value;",
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const tdzSource = "function* f({x,...r}) { for (let arguments of [arguments.length]) { yield arguments; } } return f({x:1}).next().value;";
+  assert.throws(() => new Function(combineParseableScripts([tdzSource]))(), /before initialization/);
+  assert.throws(() => new Function(tdzSource)(), /before initialization/);
+  const loop = body => `var runtime=function(){ return undefined; }; var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('var g=1; g=runtime(); (function(){ g=0; })(); return g ? (yield 1) : 0;'), /^\.after\{\}$/],
+    [loop('var g=1; g=runtime(); var f=function(){ g=0; }; f(); return g ? (yield 1) : 0;'), /^\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round92-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

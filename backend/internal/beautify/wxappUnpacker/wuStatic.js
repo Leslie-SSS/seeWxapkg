@@ -386,6 +386,17 @@ function sanitizeModernScript(code) {
             }
             return {varNames, functionNames};
         };
+        const nodeContainsSuper = node => {
+            if (!node || typeof node !== 'object') return false;
+            if (Array.isArray(node)) return node.some(nodeContainsSuper);
+            if (node.type === 'Super') return true;
+            for (const childKey of Object.keys(node)) {
+                if (childKey === 'loc' || childKey === 'range' || childKey === 'start' ||
+                    childKey === 'end' || childKey === 'type') continue;
+                if (nodeContainsSuper(node[childKey])) return true;
+            }
+            return false;
+        };
         const rewriteArgumentsReferences = (content, alias) => {
             const prefix = 'function* __seewx_gen__(){';
             let parsed;
@@ -523,6 +534,51 @@ function sanitizeModernScript(code) {
                     if (node.computed && node.key) visit(node.key, node, 'key', shadowed);
                     return;
                 }
+                if (type === 'ObjectProperty') {
+                    if (node.computed && node.key) visit(node.key, node, 'key', shadowed);
+                    if (node.shorthand && !node.computed) {
+                        const value = node.value;
+                        if (value && value.type === 'Identifier' && value.name === 'arguments' &&
+                            !shadowed) {
+                            const start = value.start - prefix.length;
+                            const end = value.end - prefix.length;
+                            if (start >= 0 && end <= content.length &&
+                                content.slice(start, end) === 'arguments') {
+                                replacements.set(start + ':' + end, {
+                                    start,
+                                    end,
+                                    text: 'arguments: ' + alias,
+                                });
+                            }
+                        } else if (value && value.type === 'AssignmentPattern') {
+                            const left = value.left;
+                            if (left && left.type === 'Identifier' && left.name === 'arguments' &&
+                                !shadowed) {
+                                const start = left.start - prefix.length;
+                                const end = left.end - prefix.length;
+                                if (start >= 0 && end <= content.length &&
+                                    content.slice(start, end) === 'arguments') {
+                                    replacements.set(start + ':' + end, {
+                                        start,
+                                        end,
+                                        text: 'arguments: ' + alias,
+                                    });
+                                }
+                            } else if (left) {
+                                visit(left, value, 'left', shadowed);
+                            }
+                            if (value.right) visit(value.right, value, 'right', shadowed);
+                        } else if (value) {
+                            visit(value, node, 'value', shadowed);
+                        }
+                    } else if (!node.computed && node.key && node.key.type === 'Identifier' &&
+                        node.key.name === 'arguments') {
+                        if (node.value) visit(node.value, node, 'value', shadowed);
+                    } else {
+                        if (node.value) visit(node.value, node, 'value', shadowed);
+                    }
+                    return;
+                }
                 if (type === 'ClassDeclaration' || type === 'ClassExpression') {
                     if (node.superClass) visit(node.superClass, node, 'superClass', shadowed);
                     if (node.body) {
@@ -551,7 +607,7 @@ function sanitizeModernScript(code) {
                 }
                 if (type === 'ForInStatement' || type === 'ForOfStatement') {
                     const nextShadowed = shadowed || forHeadShadowsArguments(node);
-                    if (node.right) visit(node.right, node, 'right', shadowed);
+                    if (node.right) visit(node.right, node, 'right', nextShadowed);
                     if (node.left) visit(node.left, node, 'left', nextShadowed);
                     if (node.body) visit(node.body, node, 'body', nextShadowed);
                     return;
@@ -640,6 +696,11 @@ function sanitizeModernScript(code) {
                 for (const param of node.params || []) {
                     collectBoundPatternNames(param, parameterBindings);
                 }
+                if (Boolean(node.generator) && node.type !== 'ArrowFunctionExpression' &&
+                    nodeContainsSuper(node.body)) {
+                    return prepared.header + '{' + prepared.prelude +
+                        sanitizeBlockBody(node.body, parameterBindings);
+                }
                 const bodyBindings = collectBodyVarBindings(node.body);
                 const innerPrefixParts = [];
                 const aliasDeclarations = [];
@@ -665,7 +726,9 @@ function sanitizeModernScript(code) {
                     aliasDeclarations.push('var ' + argsAlias + ' = arguments;');
                     const generatorContent = rewriteArgumentsReferences(content, argsAlias);
                     const prefix = (isAsync ? 'async ' : '') + 'function*()';
-                    const call = '(' + prefix + '{' + generatorContent + '}).call(this)';
+                    const call = parameterBindings.has('arguments')
+                        ? '(' + prefix + '{' + generatorContent + '}).call(this)'
+                        : '(' + prefix + '{' + generatorContent + '}).apply(this, arguments)';
                     invocation = 'yield* ' + call;
                 } else {
                     const prefix = isAsync ? 'async ' : '';

@@ -4829,19 +4829,26 @@ function scanStaticStyleCalls(code, options = {}) {
             const outerValues = context && context.localValues ? context.localValues : null;
             const baseOuterValues = context && context.isIifeScope
                 ? (context.baseOuterValues || null) : outerValues;
+            const ambientBaseNames = new Set();
+            if (context) {
+                const sourceBaseNames = context.isIifeScope
+                    ? context.baseBindingNames : context.localBindingNames;
+                if (sourceBaseNames) {
+                    for (const name of sourceBaseNames) ambientBaseNames.add(name);
+                }
+            }
+            const layerOwnsName = name => Boolean(calleeClosureLayers &&
+                calleeClosureLayers.some(layer => layer && layer.locals &&
+                    layer.locals.has(name)));
             const capturedKeys = calleeClosure ? new Set(calleeClosureShared || []) : null;
             if (capturedKeys && baseOuterValues) {
                 for (const name of baseOuterValues.keys()) {
-                    let ownedByLayer = false;
-                    if (calleeClosureLayers) {
-                        for (const layer of calleeClosureLayers) {
-                            if (layer && layer.locals && layer.locals.has(name)) {
-                                ownedByLayer = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!ownedByLayer) capturedKeys.add(name);
+                    if (!layerOwnsName(name)) capturedKeys.add(name);
+                }
+            }
+            if (capturedKeys) {
+                for (const name of ambientBaseNames) {
+                    if (!layerOwnsName(name)) capturedKeys.add(name);
                 }
             }
             const fnContext = functionContext(callee, context);
@@ -4928,17 +4935,16 @@ function scanStaticStyleCalls(code, options = {}) {
                 for (const name of layer.locals) inheritedOwnedNames.add(name);
             }
             const baseBindingNames = new Set();
+            const addBaseBindingName = name => {
+                if (!fnContext.localBindingNames.has(name) &&
+                    !inheritedOwnedNames.has(name)) baseBindingNames.add(name);
+            };
             if (baseOuterValues) {
-                for (const name of baseOuterValues.keys()) {
-                    if (!fnContext.localBindingNames.has(name) &&
-                        !inheritedOwnedNames.has(name)) baseBindingNames.add(name);
-                }
+                for (const name of baseOuterValues.keys()) addBaseBindingName(name);
             }
+            for (const name of ambientBaseNames) addBaseBindingName(name);
             if (capturedKeys) {
-                for (const name of capturedKeys) {
-                    if (!fnContext.localBindingNames.has(name) &&
-                        !inheritedOwnedNames.has(name)) baseBindingNames.add(name);
-                }
+                for (const name of capturedKeys) addBaseBindingName(name);
             }
             fnContext.baseBindingNames = baseBindingNames;
             for (const name of fnContext.hoistedNames || []) {
@@ -4955,7 +4961,9 @@ function scanStaticStyleCalls(code, options = {}) {
             const mergeOuterValues = () => {
                 const targetValues = calleeClosure ? (baseOuterValues || outerValues) : outerValues;
                 if (!targetValues) return;
-                for (const name of Array.from(targetValues.keys())) {
+                const mergeNames = new Set(targetValues.keys());
+                for (const name of fnContext.baseBindingNames || []) mergeNames.add(name);
+                for (const name of mergeNames) {
                     if (isLocalName(name)) continue;
                     if (capturedKeys && !capturedKeys.has(name)) continue;
                     const after = fnContext.localValues.get(name);
