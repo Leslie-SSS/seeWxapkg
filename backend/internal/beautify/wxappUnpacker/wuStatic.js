@@ -982,6 +982,7 @@ function sanitizeModernScript(code, reservedCode = '') {
             const getHelper = allocateTempName();
             const setHelper = allocateTempName();
             const callHelper = allocateTempName();
+            const applyHelper = allocateTempName();
             const numHelper = allocateTempName();
             const reflectTemp = allocateReflectCapture();
             const useFlags = {call: false, update: false, delete: false};
@@ -991,7 +992,7 @@ function sanitizeModernScript(code, reservedCode = '') {
                 localTemps.push(name);
                 return name;
             };
-            const helpers = {getHelper, setHelper, callHelper, numHelper, reflectTemp};
+            const helpers = {getHelper, setHelper, callHelper, applyHelper, numHelper, reflectTemp};
             let refErrorTemp = null;
             const getRefErrorTemp = () => {
                 if (!refErrorTemp) refErrorTemp = allocateIntrinsicCapture('ReferenceError');
@@ -1096,6 +1097,51 @@ function sanitizeModernScript(code, reservedCode = '') {
                         return String(target.value);
                     }
                     if (target.type === 'Identifier') return target.name;
+                    if (target.type === 'UnaryExpression') {
+                        const wordOps = new Set(['typeof', 'void', 'delete']);
+                        return '(' + target.operator +
+                            (wordOps.has(target.operator) ? ' ' : '') +
+                            formatDisplayExpression(target.argument) + ')';
+                    }
+                    if (target.type === 'CallExpression') {
+                        let calleeText;
+                        if (target.callee && target.callee.type === 'Identifier') {
+                            calleeText = target.callee.name;
+                        } else if (target.callee && target.callee.type === 'MemberExpression' &&
+                            !target.callee.computed && target.callee.property &&
+                            target.callee.property.type === 'Identifier') {
+                            calleeText = formatDisplayExpression(target.callee.object) + '.' +
+                                target.callee.property.name;
+                        } else {
+                            calleeText = formatDisplayExpression(target.callee);
+                        }
+                        return calleeText + '(...)';
+                    }
+                    if (target.type === 'ObjectExpression') {
+                        return '{' + ((target.properties || []).length ? '(intermediate value)' : '') + '}';
+                    }
+                    if (target.type === 'FunctionExpression' ||
+                        target.type === 'ArrowFunctionExpression' ||
+                        target.type === 'ClassExpression' ||
+                        target.type === 'NewExpression') {
+                        return '(intermediate value)';
+                    }
+                    if (target.type === 'BinaryExpression' &&
+                        (target.left && (target.left.type === 'NumericLiteral' ||
+                            (target.left.type === 'Literal' && typeof target.left.value === 'number'))) &&
+                        (target.right && (target.right.type === 'NumericLiteral' ||
+                            (target.right.type === 'Literal' && typeof target.right.value === 'number')))) {
+                        const lv = target.left.value;
+                        const rv = target.right.value;
+                        let folded;
+                        if (target.operator === '+') folded = lv + rv;
+                        else if (target.operator === '-') folded = lv - rv;
+                        else if (target.operator === '*') folded = lv * rv;
+                        else if (target.operator === '/') folded = lv / rv;
+                        else if (target.operator === '%') folded = lv % rv;
+                        else if (target.operator === '**') folded = lv ** rv;
+                        if (folded !== undefined) return String(folded);
+                    }
                     if (target.type === 'MemberExpression' && !target.computed &&
                         target.property && target.property.type === 'Identifier') {
                         return formatDisplayExpression(target.object) + '.' + target.property.name;
@@ -1194,6 +1240,21 @@ function sanitizeModernScript(code, reservedCode = '') {
                     return '{ ' + (inits ? inits + '; ' : '') + labelPrefix +
                         'for (' + leftText + keyword + rightText + ') ' + bodyText + ' }';
                 };
+                const nodeHasSuspend = target => {
+                    if (!target || typeof target !== 'object') return false;
+                    if (Array.isArray(target)) return target.some(nodeHasSuspend);
+                    const type = target.type;
+                    if (type === 'YieldExpression' || type === 'AwaitExpression') return true;
+                    if (type === 'FunctionDeclaration' || type === 'FunctionExpression' ||
+                        type === 'ArrowFunctionExpression' || type === 'ObjectMethod' ||
+                        type === 'ClassMethod' || type === 'ClassPrivateMethod') return false;
+                    for (const key of Object.keys(target)) {
+                        if (key === 'loc' || key === 'range' || key === 'start' ||
+                            key === 'end' || key === 'type') continue;
+                        if (nodeHasSuspend(target[key])) return true;
+                    }
+                    return false;
+                };
                 const visit = node => {
                     if (!node || typeof node !== 'object') return;
                     if (Array.isArray(node)) {
@@ -1287,6 +1348,10 @@ function sanitizeModernScript(code, reservedCode = '') {
                         } else if (member.computed && member.property &&
                             member.property.type === 'StringLiteral') {
                             suffix = '.' + member.property.value;
+                        } else if (member.computed && member.property &&
+                            member.property.type === 'TemplateLiteral' &&
+                            staticEvalString(member.property) !== null) {
+                            suffix = '.' + staticEvalString(member.property);
                         } else if (member.computed && member.property) {
                             suffix = '[' + formatDisplayExpression(member.property) + ']';
                         } else {
@@ -1294,8 +1359,18 @@ function sanitizeModernScript(code, reservedCode = '') {
                         }
                         const args = (node.arguments || []).map(argument =>
                             renderExpression(argument));
-                        const replacement = callHelper + '(' + keyExpr + ', () => [' +
-                            args.join(', ') + '], ' + JSON.stringify(suffix) + ')';
+                        const hasSuspend = (node.arguments || []).some(nodeHasSuspend);
+                        let replacement;
+                        if (hasSuspend) {
+                            const fnTemp = newTemp();
+                            replacement = '((' + fnTemp + ' = ' + getHelper + '(' + keyExpr +
+                                ')), ' + applyHelper + '(' + fnTemp + ', [' + args.join(', ') +
+                                '], ' + JSON.stringify(suffix) + '))';
+                        } else {
+                            replacement = callHelper + '(' + keyExpr +
+                                ', () => (function(){return arguments;})(' + args.join(', ') +
+                                '), ' + JSON.stringify(suffix) + ')';
+                        }
                         removeEditsInRange(start, end);
                         addEdit(start, end, replacement);
                         return;
@@ -1402,8 +1477,9 @@ function sanitizeModernScript(code, reservedCode = '') {
             const result = rewriteSuperRange(content, options);
             if (!result.changed) {
                 return {content, getHelper: null, setHelper: null, callHelper: null,
-                    numHelper: null, reflectTemp: null, temps: [], bigIntTemp: null,
-                    symbolTemp: null, typeErrTemp: null, refErrorTemp: null};
+                    applyHelper: null, numHelper: null, reflectTemp: null, temps: [],
+                    bigIntTemp: null, symbolTemp: null, typeErrTemp: null,
+                    refErrorTemp: null};
             }
             let typeErrTempFinal = null;
             if (useFlags.call || useFlags.update) typeErrTempFinal = getTypeErrTemp();
@@ -1418,6 +1494,7 @@ function sanitizeModernScript(code, reservedCode = '') {
                 getHelper: helpers.getHelper,
                 setHelper: helpers.setHelper,
                 callHelper: useFlags.call ? helpers.callHelper : null,
+                applyHelper: useFlags.call ? helpers.applyHelper : null,
                 numHelper: useFlags.update ? helpers.numHelper : null,
                 reflectTemp: helpers.reflectTemp,
                 temps: localTemps.slice(),
@@ -1522,6 +1599,16 @@ function sanitizeModernScript(code, reservedCode = '') {
                                 'var __R = ' + superResult.reflectTemp + ';' +
                                 'return __R ? __R.apply(__f, this, __a) : ' +
                                 '__f.apply(this, __a);};');
+                            if (superResult.applyHelper) {
+                                helperParts.push('var ' + superResult.applyHelper +
+                                    ' = (__f, __a, __s) => {' +
+                                    'if (typeof __f !== "function") throw new ' +
+                                    superResult.typeErrTemp +
+                                    '("(intermediate value)" + __s + " is not a function");' +
+                                    'var __R = ' + superResult.reflectTemp + ';' +
+                                    'return __R ? __R.apply(__f, this, __a) : ' +
+                                    '__f.apply(this, __a);};');
+                            }
                         }
                         if (superResult.numHelper) {
                             helperParts.push('var ' + superResult.numHelper + ' = (__v) => {' +
@@ -1532,9 +1619,16 @@ function sanitizeModernScript(code, reservedCode = '') {
                                 superResult.reflectTemp + ';var __p;' +
                                 'var __ex = __S ? __v[__S.toPrimitive] : void 0;' +
                                 'if (__ex !== void 0 && __ex !== null) {' +
-                                'if (typeof __ex !== "function") throw new ' +
-                                superResult.typeErrTemp +
-                                '("Symbol.toPrimitive is not a function");' +
+                                'if (typeof __ex !== "function") {' +
+                                'var __d = typeof __ex === "number" ? "number " + __ex : ' +
+                                'typeof __ex === "string" ? "string \\"" + __ex + "\\"" : ' +
+                                '__ex === null ? "null" : typeof __ex === "boolean" ? ' +
+                                '"boolean " + __ex : typeof __ex === "object" ? "object" : ' +
+                                'typeof __ex === "undefined" ? "undefined" : ' +
+                                'typeof __ex === "symbol" ? "symbol" : ' +
+                                'typeof __ex === "bigint" ? "bigint " + __ex : typeof __ex;' +
+                                'throw new ' + superResult.typeErrTemp +
+                                '(__d + " is not a function");}' +
                                 '__p = __R ? __R.apply(__ex, __v, ["number"]) : ' +
                                 '__ex.call(__v, "number");' +
                                 '} else {var __vo = __v.valueOf;' +
@@ -1628,13 +1722,9 @@ function sanitizeModernScript(code, reservedCode = '') {
                 } else if (name === 'TypeError') {
                     expression = "(function(){try{(null).__seewx_intrinsic__}catch(__e){return __e.constructor}})()";
                 } else {
-                    let missing;
-                    do {
-                        missing = '__seewx_missing_' + scriptTempCounter + '__';
-                        scriptTempCounter += 1;
-                    } while (nameConflicts(missing));
-                    expression = "(function(){try{(function(){'use strict';" + missing +
-                        ';})()}catch(__e){return __e.constructor}})()';
+                    const tdz = '__seewx_tdz_ref__';
+                    expression = "(function(){try{" + tdz + ";let " + tdz +
+                        ';}catch(__e){return __e.constructor}})()';
                 }
                 const temp = allocateNullishTemp();
                 intrinsicCaptures.set(name, temp);

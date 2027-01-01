@@ -3650,6 +3650,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (owner && owner.iteratorAugmented) owner.iteratorAugmented.delete(name);
         if (owner && owner.iteratorKinds) owner.iteratorKinds.delete(name);
         if (owner && owner.iteratorMemberValues) owner.iteratorMemberValues.delete(name);
+        if (owner && owner.generatorCallInfo) owner.generatorCallInfo.delete(name);
     };
     const setIteratorMemberValueStatus = (scope, name, status) => {
         const owner = bindingScopeFor(scope, name);
@@ -5996,6 +5997,28 @@ function scanStaticStyleCalls(code, options = {}) {
                 return 'custom';
             }
             if (statement.type === 'ReturnStatement') {
+                const argument = statement.argument;
+                const delegateCall = argument && argument.type === 'YieldExpression' &&
+                    argument.delegate && argument.argument &&
+                    argument.argument.type === 'CallExpression'
+                    ? argument.argument : null;
+                const delegateCallee = delegateCall && delegateCall.callee &&
+                    delegateCall.callee.type === 'MemberExpression' &&
+                    !delegateCall.callee.computed &&
+                    delegateCall.callee.property &&
+                    delegateCall.callee.property.type === 'Identifier' &&
+                    (delegateCall.callee.property.name === 'apply' ||
+                        delegateCall.callee.property.name === 'call')
+                    ? delegateCall.callee.object : null;
+                if (delegateCallee && delegateCallee.type === 'FunctionExpression' &&
+                    delegateCallee.generator && delegateCallee.body) {
+                    const innerKind = classifyGeneratorFunction(delegateCallee,
+                        generatorContext, []);
+                    if (innerKind === 'empty') return yielded ? 'custom' : 'empty';
+                    if (innerKind === 'custom') return 'custom';
+                    if (innerKind === 'yieldThenThrow') return 'yieldThenThrow';
+                    return yielded ? 'yieldThenThrow' : 'incompatible';
+                }
                 const state = {yielded: false, throws: false};
                 scanGeneratorExpression(statement.argument, generatorContext, state);
                 yielded = yielded || state.yielded;
@@ -6033,6 +6056,7 @@ function scanStaticStyleCalls(code, options = {}) {
             expression.type === 'FunctionDeclaration') {
             return classifyIteratorFunction(expression, {
                 undefinedShadowed: Boolean(bindingScopeFor(scope, 'undefined')),
+                strict: Boolean((scope && scope.strict) || functionBodyHasUseStrict(expression)),
             });
         }
         if (expression.type === 'MemberExpression') {
@@ -6239,7 +6263,7 @@ function scanStaticStyleCalls(code, options = {}) {
         if (Array.isArray(data)) return data.length > 0;
         return Boolean(data && typeof data === 'object' && Object.keys(data).length > 0);
     };
-    const createScope = parent => ({ parent, vars: Object.create(null), functions: new Map() });
+    const createScope = parent => ({ parent, vars: Object.create(null), functions: new Map(), strict: Boolean(parent && parent.strict) });
     const scopeEnv = scope => {
         const resolved = new Map();
         const chain = [];
@@ -6827,6 +6851,8 @@ function scanStaticStyleCalls(code, options = {}) {
         if (activeCallDepth >= MAX_STATIC_CALL_DEPTH) return false;
         seen.set(invocationKey, false);
         const fnScope = createScope(record.scope);
+        fnScope.strict = Boolean((record.scope && record.scope.strict) ||
+            functionBodyHasUseStrict(fn));
         hoistVariables(fn.body, fnScope);
         bindParameters(fn, argEntries || [], fnScope);
         activeCallDepth += 1;
@@ -6965,6 +6991,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 return false;
             }
             let generatorCall = null;
+            let generatorCallScope = scope;
             let generatorCallArgs = null;
             if (init.type === 'CallExpression' && init.callee) {
                 if (init.callee.type === 'FunctionExpression' && init.callee.generator) {
@@ -6974,35 +7001,80 @@ function scanStaticStyleCalls(code, options = {}) {
                     if (calleeRecord && calleeRecord.fn && calleeRecord.fn.generator &&
                         bindingScopeFor(scope, init.callee.name) === calleeRecord.scope) {
                         generatorCall = calleeRecord.fn;
+                        generatorCallScope = calleeRecord.scope;
                     }
                 }
                 if (generatorCall) {
-                    generatorCallArgs = (init.arguments || []).map(argument => {
-                        if (!argument || argument.type === 'SpreadElement') {
-                            return {known: false};
+                    const calleeResult = scan(init.callee, scope, varScope, cssFile);
+                    if (calleeResult) return calleeResult;
+                    generatorCallArgs = [];
+                    let unknownSpread = false;
+                    for (const argument of init.arguments || []) {
+                        if (!argument) {
+                            generatorCallArgs.push({known: false});
+                            continue;
+                        }
+                        const expression = argument.type === 'SpreadElement'
+                            ? argument.argument : argument;
+                        if (expression) {
+                            const expressionResult = scan(expression, scope, varScope, cssFile);
+                            if (expressionResult) return expressionResult;
+                        }
+                        if (argument.type === 'SpreadElement') {
+                            let handled = false;
+                            if (!unknownSpread && expression) {
+                                try {
+                                    const evaluated = tryEvaluate(expression, scope);
+                                    if (evaluated && evaluated.known &&
+                                        Array.isArray(evaluated.value)) {
+                                        for (const item of evaluated.value) {
+                                            generatorCallArgs.push({known: true, value: item});
+                                        }
+                                        handled = true;
+                                    }
+                                } catch (error) {
+                                    handled = false;
+                                }
+                            }
+                            if (!handled) {
+                                unknownSpread = true;
+                                generatorCallArgs.push({known: false});
+                            }
+                            continue;
+                        }
+                        if (unknownSpread) {
+                            generatorCallArgs.push({known: false});
+                            continue;
                         }
                         try {
                             const evaluated = tryEvaluate(argument, scope);
                             if (evaluated && evaluated.known) {
-                                return {known: true, value: evaluated.value};
+                                generatorCallArgs.push({known: true, value: evaluated.value});
+                            } else {
+                                generatorCallArgs.push({known: false});
                             }
                         } catch (error) {
-                            // Unknown argument values stay conservative.
+                            generatorCallArgs.push({known: false});
                         }
-                        return {known: false};
+                    }
+                    targetScope.vars[id.name] = UNKNOWN;
+                    targetScope.functions.delete(id.name);
+                    const owner = bindingScopeFor(scope, id.name) || targetScope;
+                    if (!owner.generatorCallInfo) owner.generatorCallInfo = new Map();
+                    owner.generatorCallInfo.set(id.name, {
+                        fn: generatorCall,
+                        args: generatorCallArgs,
+                        strict: Boolean((generatorCallScope && generatorCallScope.strict) ||
+                            functionBodyHasUseStrict(generatorCall)),
+                        undefinedShadowed: Boolean(bindingScopeFor(scope, 'undefined')),
                     });
+                    return false;
                 }
             }
             const result = tryEvaluate(init, scope);
             targetScope.vars[id.name] = result.known ? result.value : UNKNOWN;
             targetScope.functions.delete(id.name);
             const initResult = scan(init, scope, varScope, cssFile);
-            if (!initResult && generatorCall) {
-                const kind = classifyIteratorFunction(generatorCall, {
-                    undefinedShadowed: Boolean(bindingScopeFor(scope, 'undefined')),
-                }, generatorCallArgs);
-                markIteratorAugmented(scope, id.name, kind);
-            }
             return initResult || false;
         }
         const patternNames = collectPatternNames(id);
@@ -8405,6 +8477,18 @@ function scanStaticStyleCalls(code, options = {}) {
                     const record = lookupFunction(scope, right.name);
                     augmentedIteratorKind = getIteratorKind(scope, right.name) || 'custom';
                     augmentedIteratorFunction = record && record.fn ? record.fn : null;
+                } else if (right.type === 'Identifier' && (() => {
+                    const owner = bindingScopeFor(scope, right.name);
+                    return Boolean(owner && owner.generatorCallInfo &&
+                        owner.generatorCallInfo.has(right.name));
+                })()) {
+                    const owner = bindingScopeFor(scope, right.name);
+                    const pending = owner.generatorCallInfo.get(right.name);
+                    augmentedIteratorKind = classifyIteratorFunction(pending.fn, {
+                        undefinedShadowed: pending.undefinedShadowed,
+                        strict: pending.strict,
+                    }, pending.args);
+                    augmentedIteratorFunction = pending.fn;
                 } else if (right.type === 'Identifier' && lookupFunction(scope, right.name)) {
                     definitelyThrows = true;
                 } else if (right.type === 'UnaryExpression' &&
@@ -8675,6 +8759,15 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return false;
     }
+    let rootStrict = false;
+    for (const statement of program.body || []) {
+        if (!statement || statement.directive === undefined) break;
+        if (statement.directive === 'use strict') {
+            rootStrict = true;
+            break;
+        }
+    }
+    rootScope.strict = rootStrict;
     hoistVariables(program, rootScope);
     prepareStatements(program.body, rootScope);
     for (const statement of program.body) {
