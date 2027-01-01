@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # MyWxappUnpacker 项目路径
-WXAPPUNPACKER_PATH=`pwd`
+WXAPPUNPACKER_PATH=$(pwd)
 
 FILE_FORMAT=wxapkg
 
@@ -15,7 +15,7 @@ wxappUnpacker() {
   de_dir=$1
     if [ -z "$1" ]
       then
-        de_dir=`pwd`
+        de_dir=$(pwd)
       fi
   echo "${de_dir}"
   echo "for wxapkg in `find ${de_dir} -name "*.${FILE_FORMAT}"`"
