@@ -4916,7 +4916,8 @@ test('round72: generator branch isolation, assignment/update evaluation, and des
 
 test('round73: destructuring defaults/computed keys and live spread descriptors match runtime', async () => {
   const cases = [
-    ['var x={};x[Symbol.iterator]=function*(){var o=unknownSource;var {a=1}=o;return a && (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var o=unknownSource;var {a=1}=o;return a && (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
+    ['var x={};x[Symbol.iterator]=function*(){var o=unknownSource;var {a=1}=o;return a===2?(yield 1):0;};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
     ['var x={};x[Symbol.iterator]=function*(){var k="a";var {[k]:v}={a:1};return v && (yield 1);};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.body\{\}\.after\{\}$/],
     ['var x={};x[Symbol.iterator]=function*(){var {a=1}=null;return a && (yield 1);};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);', /^\.caught\{\}\.after\{\}$/],
   ];
@@ -5368,6 +5369,65 @@ test('round82: parameter scope/rest patterns, IIFE scope/closure, spread calls, 
   ];
   for (const [body, expect] of cases) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round82-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
+
+test('round83: wrapped generator/async bodies, parameter var binding, lexical rest lowering, hoisted shadows, and branch propagation', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  assert.deepEqual(new Function(combineParseableScripts([
+    'function* g({a,...r}={a:1,b:2}){yield 1;} return g().next();',
+  ]))(), {value: 1, done: false});
+  assert.equal(await new Function(combineParseableScripts([
+    'async function f({a,...r}={a:1,b:2}){return a;} return f();',
+  ]))(), 1);
+  const staticCases = [
+    'function f({a,...r}){var a;return a;} return f({a:1,b:2});',
+    'function f({a,...r}){var a=2;return a;} return f({a:1,b:2});',
+    'const {a=1,...r}={b:2}; return [a,r];',
+    'return (function({a=1,...r}, b){return [a,r,b];})({b:2},3);',
+    'try{throw {a:1,b:2};}catch({a=1,...r}){return [a,r];}',
+    'for (const {a=1,...r} of [{b:2}]) {} return 1;',
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const catchLoop = body => `var x={};x[Symbol.iterator]=function*(){${body}};try{for(const v of x){setCssToHead([".",[1],"body{}"]);}}catch(e){setCssToHead([".",[1],"caught{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [catchLoop('var a=String.fromCharCode(65);var String;return a&&(yield 1);'), /^\.caught\{\}\.after\{\}$/],
+    [catchLoop('var a=String.fromCharCode(65);function String(){}return a&&(yield 1);'), /^\.caught\{\}\.after\{\}$/],
+    [catchLoop('var a=String.fromCharCode(65);var String=null;return a&&(yield 1);'), /^\.caught\{\}\.after\{\}$/],
+    [loop('return (Date.now()>0)&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('return (Date.now()>0)?(yield 1):0;'), /^\.body\{\}\.after\{\}$/],
+    [catchLoop('var f=(function(){return function(){};})();var a=null;f();var b=a.x;return b&&(yield 1);'), /^\.caught\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round83-'));
     fs.writeFileSync(path.join(directory, 'page-frame.html'), [
       '<html><head><script>',
       'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',

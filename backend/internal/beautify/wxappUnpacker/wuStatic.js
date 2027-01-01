@@ -38,14 +38,14 @@ function sanitizeModernScript(code) {
             }
         };
         const canParseExpression = text => canParse('var __seewx__ = (' + text + ');');
-        const sanitizeBlockBody = bodyNode => {
+        const sanitizeBlockBody = (bodyNode, bindings = null) => {
             let inner = '';
             let cursor = bodyNode.start + 1;
             for (const statement of bodyNode.body || []) {
                 if (!statement || typeof statement.start !== 'number' || typeof statement.end !== 'number') continue;
                 if (statement.start < cursor) continue;
                 inner += code.slice(cursor, statement.start);
-                inner += sanitizeNode(statement);
+                inner += sanitizeNode(statement, bindings);
                 cursor = statement.end;
             }
             inner += code.slice(cursor, bodyNode.end);
@@ -345,12 +345,29 @@ function sanitizeModernScript(code) {
         const sanitizeFunctionBody = node => {
             const prepared = prepareFunctionHeader(node);
             if (prepared.wrapBody) {
-                const innerBody = sanitizeBlockBody(node.body);
+                const bindings = new Set();
+                for (const param of node.params || []) {
+                    collectBoundPatternNames(param, bindings);
+                }
+                const innerBody = sanitizeBlockBody(node.body, bindings);
                 const content = innerBody.endsWith('}')
                     ? innerBody.slice(0, -1) : innerBody;
-                const invocation = node.type === 'ArrowFunctionExpression'
-                    ? '(() => {' + content + '})()'
-                    : '(function(){' + content + '}).apply(this, arguments)';
+                const isArrow = node.type === 'ArrowFunctionExpression';
+                const isGenerator = Boolean(node.generator);
+                const isAsync = Boolean(node.async);
+                let invocation;
+                if (isArrow) {
+                    const prefix = isAsync ? 'async ' : '';
+                    const call = '(' + prefix + '() => {' + content + '})()';
+                    invocation = isAsync ? 'await ' + call : call;
+                } else {
+                    const prefix = (isAsync ? 'async ' : '') + 'function' +
+                        (isGenerator ? '*' : '') + '()';
+                    const call = '(' + prefix + '{' + content + '}).apply(this, arguments)';
+                    if (isGenerator) invocation = 'yield* ' + call;
+                    else if (isAsync) invocation = 'await ' + call;
+                    else invocation = call;
+                }
                 return prepared.header + '{' + prepared.prelude + 'return ' + invocation + ';}';
             }
             return prepared.header + '{' + prepared.prelude + sanitizeBlockBody(node.body);
@@ -478,6 +495,30 @@ function sanitizeModernScript(code) {
             if (pattern.type === 'RestElement') return patternHasObjectRest(pattern.argument);
             return false;
         };
+        const collectBoundPatternNames = (pattern, names = new Set()) => {
+            if (!pattern || typeof pattern !== 'object') return names;
+            if (pattern.type === 'Identifier') {
+                names.add(pattern.name);
+            } else if (pattern.type === 'AssignmentPattern') {
+                collectBoundPatternNames(pattern.left, names);
+            } else if (pattern.type === 'RestElement') {
+                collectBoundPatternNames(pattern.argument, names);
+            } else if (pattern.type === 'ObjectPattern') {
+                for (const property of pattern.properties || []) {
+                    if (!property) continue;
+                    if (property.type === 'RestElement') {
+                        collectBoundPatternNames(property.argument, names);
+                    } else {
+                        collectBoundPatternNames(property.value || property, names);
+                    }
+                }
+            } else if (pattern.type === 'ArrayPattern') {
+                for (const element of pattern.elements || []) {
+                    collectBoundPatternNames(element, names);
+                }
+            }
+            return names;
+        };
         const isSimpleNullishLeft = node => Boolean(node && (
             node.type === 'Literal' || node.type === 'NullLiteral' || node.type === 'StringLiteral' ||
             node.type === 'NumericLiteral' || node.type === 'BooleanLiteral' ||
@@ -497,6 +538,11 @@ function sanitizeModernScript(code) {
                     const arrowHeader = prepared.blockHeader !== null
                         ? prepared.blockHeader : prepared.header;
                     if (prepared.wrapBody) {
+                        const isAsync = Boolean(node.async);
+                        if (isAsync) {
+                            return arrowHeader + '{' + prepared.prelude +
+                                'return await (async () => ' + wrapExpression(body) + ')();}';
+                        }
                         return arrowHeader + '{' + prepared.prelude +
                             'return (() => ' + wrapExpression(body) + ')();}';
                     }
@@ -853,9 +899,15 @@ function sanitizeModernScript(code) {
             if (target.type === 'AssignmentPattern') {
                 const right = sanitizeExpression(target.right);
                 if (right === null) return false;
-                parts.push(valueRef + ' = (' + valueRef + ' === void 0 ? ' +
-                    wrapExpression(right) + ' : ' + valueRef + ')');
-                return appendPatternTargetParts(parts, target.left, valueRef, options);
+                const conditional = '(' + valueRef + ' === void 0 ? ' +
+                    wrapExpression(right) + ' : ' + valueRef + ')';
+                if (target.left && target.left.type === 'Identifier') {
+                    parts.push(target.left.name + ' = ' + conditional);
+                    return true;
+                }
+                const defaultTemp = allocatePatternTemp(options);
+                parts.push(defaultTemp + ' = ' + conditional);
+                return appendPatternTargetParts(parts, target.left, defaultTemp, options);
             }
             if (target.type === 'ObjectPattern') {
                 if (patternHasObjectRest(target)) {
@@ -1029,10 +1081,12 @@ function sanitizeModernScript(code) {
             return prefix + code.slice(declaration.id.end, declaration.init.start) + init +
                 code.slice(declaration.init.end, declaration.end);
         };
-        const sanitizeNode = node => {
+        const sanitizeNode = (node, bindings = null) => {
             if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return '';
             const piece = code.slice(node.start, node.end);
-            if (canParse(piece)) return piece;
+            const rewriteVarBindings = Boolean(bindings && bindings.size > 0 &&
+                node.type === 'VariableDeclaration' && node.kind === 'var');
+            if (!rewriteVarBindings && canParse(piece)) return piece;
             if (node.type === 'ReturnStatement' || node.type === 'ThrowStatement') {
                 if (canParse('function __seewx__(){' + piece + '}')) return piece;
                 if (node.argument) {
@@ -1050,6 +1104,34 @@ function sanitizeModernScript(code) {
             }
             if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') return piece;
             if (node.type === 'VariableDeclaration') {
+                if (rewriteVarBindings) {
+                    const statements = [];
+                    let valid = true;
+                    for (const declaration of node.declarations || []) {
+                        if (declaration && declaration.id &&
+                            declaration.id.type === 'Identifier' &&
+                            bindings.has(declaration.id.name)) {
+                            if (declaration.init) {
+                                const init = sanitizeExpression(declaration.init);
+                                if (init === null) {
+                                    valid = false;
+                                    break;
+                                }
+                                statements.push(declaration.id.name + ' = ' + init + ';');
+                            } else {
+                                statements.push(';');
+                            }
+                        } else {
+                            const text = sanitizeDeclarator(declaration);
+                            if (text === null) {
+                                valid = false;
+                                break;
+                            }
+                            statements.push('var ' + text + ';');
+                        }
+                    }
+                    if (valid) return statements.join(' ');
+                }
                 if (Array.isArray(node.declarations) && node.declarations.length > 1) {
                     const parts = [];
                     for (const declaration of node.declarations) {
@@ -1081,7 +1163,7 @@ function sanitizeModernScript(code) {
                 return sanitizeFunctionBody(node);
             }
             if (node.type === 'BlockStatement') {
-                return '{' + sanitizeBlockBody(node);
+                return '{' + sanitizeBlockBody(node, bindings);
             }
             if (node.type === 'ExpressionStatement') {
                 const expression = sanitizeExpression(node.expression);
@@ -1090,11 +1172,11 @@ function sanitizeModernScript(code) {
             }
             if (node.type === 'IfStatement') {
                 const test = sanitizeExpression(node.test) || modernPlaceholder;
-                const consequent = sanitizeNode(node.consequent);
+                const consequent = sanitizeNode(node.consequent, bindings);
                 let output = code.slice(node.start, node.test.start) + test +
                     code.slice(node.test.end, node.consequent.start) + consequent;
                 if (node.alternate) {
-                    output += code.slice(node.consequent.end, node.alternate.start) + sanitizeNode(node.alternate);
+                    output += code.slice(node.consequent.end, node.alternate.start) + sanitizeNode(node.alternate, bindings);
                 }
                 return output;
             }
@@ -1102,12 +1184,12 @@ function sanitizeModernScript(code) {
                 if (!node.body) return ';';
                 const test = sanitizeExpression(node.test) || modernPlaceholder;
                 return code.slice(node.start, node.test.start) + test +
-                    code.slice(node.test.end, node.body.start) + sanitizeNode(node.body);
+                    code.slice(node.test.end, node.body.start) + sanitizeNode(node.body, bindings);
             }
             if (node.type === 'DoWhileStatement') {
                 if (!node.body) return ';';
                 const test = sanitizeExpression(node.test) || modernPlaceholder;
-                return code.slice(node.start, node.body.start) + sanitizeNode(node.body) +
+                return code.slice(node.start, node.body.start) + sanitizeNode(node.body, bindings) +
                     code.slice(node.body.end, node.test.start) + test + code.slice(node.test.end, node.end);
             }
             if (node.type === 'ForStatement') {
@@ -1130,7 +1212,7 @@ function sanitizeModernScript(code) {
                 }
                 const test = node.test ? (sanitizeExpression(node.test) || modernPlaceholder) : '';
                 const update = node.update ? (sanitizeExpression(node.update) || modernPlaceholder) : '';
-                return 'for (' + init + ';' + test + ';' + update + ') ' + sanitizeNode(node.body);
+                return 'for (' + init + ';' + test + ';' + update + ') ' + sanitizeNode(node.body, bindings);
             }
             if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
                 if (!node.body) return ';';
@@ -1183,7 +1265,7 @@ function sanitizeModernScript(code) {
                         if (pattern !== null) leftText = pattern;
                     }
                 }
-                let bodyText = sanitizeNode(node.body);
+                let bodyText = sanitizeNode(node.body, bindings);
                 if (restPrelude) {
                     if (bodyText.startsWith('{')) {
                         bodyText = '{' + restPrelude + bodyText.slice(1);
@@ -1198,7 +1280,7 @@ function sanitizeModernScript(code) {
             }
             if (node.type === 'TryStatement') {
                 if (!node.block) return ';';
-                let output = code.slice(node.start, node.block.start) + sanitizeNode(node.block);
+                let output = code.slice(node.start, node.block.start) + sanitizeNode(node.block, bindings);
                 let cursor = node.block.end;
                 if (node.handler && node.handler.body) {
                     let handlerPrefix = '';
@@ -1243,7 +1325,7 @@ function sanitizeModernScript(code) {
                         }
                     }
                     output += handlerPrefix;
-                    const sanitizedBody = sanitizeNode(node.handler.body);
+                    const sanitizedBody = sanitizeNode(node.handler.body, bindings);
                     if (catchPrelude && sanitizedBody.startsWith('{')) {
                         output += '{' + catchPrelude + sanitizedBody.slice(1);
                     } else {
@@ -1252,13 +1334,13 @@ function sanitizeModernScript(code) {
                     cursor = node.handler.body.end;
                 }
                 if (node.finalizer) {
-                    output += code.slice(cursor, node.finalizer.start) + sanitizeNode(node.finalizer);
+                    output += code.slice(cursor, node.finalizer.start) + sanitizeNode(node.finalizer, bindings);
                 }
                 return output;
             }
             if (node.type === 'LabeledStatement') {
                 if (!node.body) return ';';
-                return code.slice(node.start, node.body.start) + sanitizeNode(node.body);
+                return code.slice(node.start, node.body.start) + sanitizeNode(node.body, bindings);
             }
             if (node.type === 'SwitchStatement') {
                 if (!node.discriminant) return ';';
@@ -1274,7 +1356,7 @@ function sanitizeModernScript(code) {
                         output += 'default:\n';
                     }
                     for (const statement of switchCase.consequent || []) {
-                        output += sanitizeNode(statement) + '\n';
+                        output += sanitizeNode(statement, bindings) + '\n';
                     }
                 }
                 return output + '}';

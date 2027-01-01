@@ -3950,6 +3950,36 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return false;
     };
+    const collectHoistedNames = fn => {
+        const varNames = new Set();
+        const functionNames = new Set();
+        const visit = node => {
+            if (!node || typeof node !== 'object') return;
+            if (Array.isArray(node)) {
+                for (const item of node) visit(item);
+                return;
+            }
+            if (node.type === 'FunctionDeclaration') {
+                if (node.id && node.id.type === 'Identifier') functionNames.add(node.id.name);
+                return;
+            }
+            if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' ||
+                node.type === 'ClassDeclaration' || node.type === 'ClassExpression') return;
+            if (node.type === 'VariableDeclaration' && node.kind === 'var') {
+                for (const declaration of node.declarations || []) {
+                    if (!declaration || !declaration.id) continue;
+                    for (const name of collectPatternNames(declaration.id, [])) varNames.add(name);
+                }
+            }
+            for (const key of Object.keys(node)) {
+                if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' ||
+                    key === 'type' || key === 'id' || key === 'params') continue;
+                visit(node[key]);
+            }
+        };
+        if (fn && fn.body) visit(fn.body);
+        return {varNames, functionNames};
+    };
     const functionContext = (fn, inherited) => {
         const lexical = functionTopLevelLexicalUndefined(fn);
         const parameterNames = new Set();
@@ -3963,12 +3993,21 @@ function scanStaticStyleCalls(code, options = {}) {
                 localValues.set(param.argument.name, makeConstantInfo(true, [], true, false));
             }
         }
+        const hoisted = collectHoistedNames(fn);
+        for (const name of hoisted.varNames) {
+            if (!localValues.has(name)) localValues.set(name, infoFromConstantValue(undefined));
+        }
+        for (const name of hoisted.functionNames) {
+            localValues.set(name, makeConstantInfo(true, function(){}, true, false));
+        }
+        const hoistedNames = new Set([...hoisted.varNames, ...hoisted.functionNames]);
         return {
             undefinedShadowed: Boolean((inherited && inherited.undefinedShadowed) ||
                 functionVarShadowsUndefined(fn)),
             undefinedLexical: lexical,
             undefinedLexicalInitialized: false,
             parameterNames,
+            hoistedNames,
             localValues,
         };
     };
@@ -4635,7 +4674,8 @@ function scanStaticStyleCalls(code, options = {}) {
             !callee.object || callee.object.type !== 'Identifier' ||
             !callee.property || callee.property.type !== 'Identifier') return null;
         if (context && ((context.localValues && context.localValues.has(callee.object.name)) ||
-            (context.parameterNames && context.parameterNames.has(callee.object.name)))) {
+            (context.parameterNames && context.parameterNames.has(callee.object.name)) ||
+            (context.hoistedNames && context.hoistedNames.has(callee.object.name)))) {
             return null;
         }
         if (callee.object.name !== 'String') return null;
@@ -4693,6 +4733,7 @@ function scanStaticStyleCalls(code, options = {}) {
         activeIifeCalls.add(callee);
         try {
             const outerValues = context && context.localValues ? context.localValues : null;
+            const capturedKeys = calleeClosure ? new Set(calleeClosure.keys()) : null;
             const fnContext = functionContext(callee, context);
             fnContext.localValues = new Map(calleeClosure || outerValues || []);
             const localNames = new Set();
@@ -4716,6 +4757,7 @@ function scanStaticStyleCalls(code, options = {}) {
                 if (!outerValues) return;
                 for (const name of Array.from(outerValues.keys())) {
                     if (localNames.has(name)) continue;
+                    if (capturedKeys && !capturedKeys.has(name)) continue;
                     const after = fnContext.localValues.get(name);
                     if (after) outerValues.set(name, after);
                     else outerValues.delete(name);
@@ -5000,6 +5042,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 const calleeReference = expression.callee &&
                     expression.callee.type === 'MemberExpression'
                     ? state.lastMemberReference : null;
+                if (expression.type === 'CallExpression' && calleeInfo &&
+                    calleeInfo.valueKnown && typeof calleeInfo.value !== 'function') {
+                    state.throws = true;
+                    return null;
+                }
                 const argumentInfos = [];
                 for (const argument of expression.arguments || []) {
                     if (state.throws) return null;
@@ -5212,6 +5259,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 const rightContext = {...context, localValues: new Map(context.localValues)};
                 const rightState = {yielded: false, throws: false};
                 scanGeneratorExpression(expression.right, rightContext, rightState);
+                if (rightState.yielded) state.yielded = true;
+                if (rightState.throws) state.throws = true;
                 if (context.localValues) {
                     const original = new Map(context.localValues);
                     context.localValues.clear();
@@ -5241,8 +5290,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 const alternateState = {yielded: false, throws: false};
                 scanGeneratorExpression(expression.consequent, consequentContext, consequentState);
                 scanGeneratorExpression(expression.alternate, alternateContext, alternateState);
-                if (consequentState.yielded && alternateState.yielded) state.yielded = true;
-                if (consequentState.throws && alternateState.throws) state.throws = true;
+                if (consequentState.yielded || alternateState.yielded) state.yielded = true;
+                if (consequentState.throws || alternateState.throws) state.throws = true;
                 if (context.localValues) {
                     context.localValues.clear();
                     for (const key of new Set([
@@ -5390,7 +5439,10 @@ function scanStaticStyleCalls(code, options = {}) {
     };
     const classifyGeneratorFunction = (fn, context) => {
         if (!fn.body) return 'custom';
-        const generatorContext = {...context, localValues: new Map()};
+        const generatorContext = {
+            ...context,
+            localValues: new Map(context.localValues || []),
+        };
         for (const param of fn.params || []) {
             if (!param) continue;
             if (param.type === 'Identifier') {
