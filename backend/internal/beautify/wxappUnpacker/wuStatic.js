@@ -1072,6 +1072,78 @@ function sanitizeModernScript(code, reservedCode = '') {
                     if (prop && prop.type === 'Identifier') return quoteString(prop.name);
                     return JSON.stringify(source.slice(toStart(prop), toEnd(prop)));
                 };
+                const displayConstantValue = target => {
+                    if (!target) return {known: false};
+                    const type = target.type;
+                    if (type === 'NumericLiteral' ||
+                        (type === 'Literal' && typeof target.value === 'number')) {
+                        return {known: true, value: target.value};
+                    }
+                    if (type === 'StringLiteral' ||
+                        (type === 'Literal' && typeof target.value === 'string')) {
+                        return {known: true, value: target.value};
+                    }
+                    if (type === 'BooleanLiteral' ||
+                        (type === 'Literal' && typeof target.value === 'boolean')) {
+                        return {known: true, value: target.value};
+                    }
+                    if ((type === 'NullLiteral' ||
+                        (type === 'Literal' && target.value === null))) {
+                        return {known: true, value: null};
+                    }
+                    if (type === 'UnaryExpression' &&
+                        ['+', '-', '~', '!'].includes(target.operator)) {
+                        const inner = displayConstantValue(target.argument);
+                        if (!inner.known) return {known: false};
+                        try {
+                            const value = target.operator === '+' ? +inner.value
+                                : target.operator === '-' ? -inner.value
+                                    : target.operator === '~' ? ~inner.value : !inner.value;
+                            return {known: true, value};
+                        } catch (error) {
+                            return {known: false};
+                        }
+                    }
+                    if (type === 'BinaryExpression') {
+                        const left = displayConstantValue(target.left);
+                        const right = displayConstantValue(target.right);
+                        if (!left.known || !right.known) return {known: false};
+                        try {
+                            const l = left.value;
+                            const r = right.value;
+                            let value;
+                            switch (target.operator) {
+                                case '+': value = l + r; break;
+                                case '-': value = l - r; break;
+                                case '*': value = l * r; break;
+                                case '/': value = l / r; break;
+                                case '%': value = l % r; break;
+                                case '**': value = l ** r; break;
+                                case '<<': value = l << r; break;
+                                case '>>': value = l >> r; break;
+                                case '>>>': value = l >>> r; break;
+                                case '&': value = l & r; break;
+                                case '|': value = l | r; break;
+                                case '^': value = l ^ r; break;
+                                default: return {known: false};
+                            }
+                            return {known: true, value};
+                        } catch (error) {
+                            return {known: false};
+                        }
+                    }
+                    return {known: false};
+                };
+                const formatDisplayValue = value => {
+                    if (typeof value === 'string') return JSON.stringify(value);
+                    if (value === null) return 'null';
+                    if (typeof value === 'number') {
+                        if (Object.is(value, -0)) return '0';
+                        return String(value);
+                    }
+                    if (typeof value === 'boolean') return value ? 'true' : 'false';
+                    return null;
+                };
                 const formatDisplayExpression = target => {
                     if (!target) return '';
                     if (isSuperMember(target)) {
@@ -1097,7 +1169,19 @@ function sanitizeModernScript(code, reservedCode = '') {
                         return String(target.value);
                     }
                     if (target.type === 'Identifier') return target.name;
+                    if (target.type === 'TemplateLiteral' &&
+                        (target.expressions || []).length > 0) {
+                        return (target.expressions || []).map(item =>
+                            formatDisplayExpression(item)).join('');
+                    }
                     if (target.type === 'UnaryExpression') {
+                        if (['+', '-', '~', '!'].includes(target.operator)) {
+                            const folded = displayConstantValue(target);
+                            if (folded.known) {
+                                const text = formatDisplayValue(folded.value);
+                                if (text !== null) return text;
+                            }
+                        }
                         const wordOps = new Set(['typeof', 'void', 'delete']);
                         return '(' + target.operator +
                             (wordOps.has(target.operator) ? ' ' : '') +
@@ -1125,6 +1209,13 @@ function sanitizeModernScript(code, reservedCode = '') {
                         target.type === 'ClassExpression' ||
                         target.type === 'NewExpression') {
                         return '(intermediate value)';
+                    }
+                    if (target.type === 'BinaryExpression') {
+                        const folded = displayConstantValue(target);
+                        if (folded.known) {
+                            const text = formatDisplayValue(folded.value);
+                            if (text !== null) return text;
+                        }
                     }
                     if (target.type === 'BinaryExpression' &&
                         (target.left && (target.left.type === 'NumericLiteral' ||
@@ -1245,9 +1336,13 @@ function sanitizeModernScript(code, reservedCode = '') {
                     if (Array.isArray(target)) return target.some(nodeHasSuspend);
                     const type = target.type;
                     if (type === 'YieldExpression' || type === 'AwaitExpression') return true;
+                    if (type === 'ObjectMethod' || type === 'ClassMethod' ||
+                        type === 'ClassPrivateMethod') {
+                        return Boolean(target.computed && target.key &&
+                            nodeHasSuspend(target.key));
+                    }
                     if (type === 'FunctionDeclaration' || type === 'FunctionExpression' ||
-                        type === 'ArrowFunctionExpression' || type === 'ObjectMethod' ||
-                        type === 'ClassMethod' || type === 'ClassPrivateMethod') return false;
+                        type === 'ArrowFunctionExpression') return false;
                     for (const key of Object.keys(target)) {
                         if (key === 'loc' || key === 'range' || key === 'start' ||
                             key === 'end' || key === 'type') continue;
@@ -1363,8 +1458,15 @@ function sanitizeModernScript(code, reservedCode = '') {
                         let replacement;
                         if (hasSuspend) {
                             const fnTemp = newTemp();
+                            const parts = (node.arguments || []).map(argument => {
+                                if (argument.type === 'SpreadElement') {
+                                    return '...(function(){return arguments;})(...(' +
+                                        renderExpression(argument.argument) + '))';
+                                }
+                                return renderExpression(argument);
+                            });
                             replacement = '((' + fnTemp + ' = ' + getHelper + '(' + keyExpr +
-                                ')), ' + applyHelper + '(' + fnTemp + ', [' + args.join(', ') +
+                                ')), ' + applyHelper + '(' + fnTemp + ', [' + parts.join(', ') +
                                 '], ' + JSON.stringify(suffix) + '))';
                         } else {
                             replacement = callHelper + '(' + keyExpr +
@@ -1626,7 +1728,7 @@ function sanitizeModernScript(code, reservedCode = '') {
                                 '"boolean " + __ex : typeof __ex === "object" ? "object" : ' +
                                 'typeof __ex === "undefined" ? "undefined" : ' +
                                 'typeof __ex === "symbol" ? "symbol" : ' +
-                                'typeof __ex === "bigint" ? "bigint " + __ex : typeof __ex;' +
+                                'typeof __ex === "bigint" ? "bigint" : typeof __ex;' +
                                 'throw new ' + superResult.typeErrTemp +
                                 '(__d + " is not a function");}' +
                                 '__p = __R ? __R.apply(__ex, __v, ["number"]) : ' +

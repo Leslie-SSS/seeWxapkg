@@ -6360,3 +6360,102 @@ test('round98: suspended super call args, spread typing, escaped capture names, 
     fs.rmSync(directory, {recursive: true, force: true});
   }
 });
+
+test('round99: super display constant folding, suspended spread typing, class-key suspend, and WXSS generator binding timing', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    'class B{}class A extends B{*g({a,...r}){try{yield super[-1]();}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{}class A extends B{*g({a,...r}){try{yield super[!0]();}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{}class A extends B{*g({a,...r}){try{yield super[1+2*3]();}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{}class A extends B{*g({a,...r}){try{yield super[-1+2]();}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{}class A extends B{*g({a,...r}){try{yield super[1<<2]();}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{}class A extends B{*g({a,...r}){try{yield super["a"+"b"]();}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{}class A extends B{*g({a,...r}){try{yield super[`a${1}`]();}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{get v(){return {[Symbol.toPrimitive]:BigInt(10)};}set v(n){this._n=n;}}class A extends B{constructor(){super();this._n=0;}*g({a,...r}){try{var old=super.v++;yield[old,this._n];}catch(e){return e.name+":"+e.message;}}}return new A().g({a:1}).next().value;',
+    'class B{}B.prototype.m=function(){};class A extends B{*g({a,...r}){try{yield super.m(yield 1, ...5);}catch(e){return e.name+":"+e.message;}}}var it=new A().g({a:1});return [it.next().value,it.next().value];',
+    'class B{}B.prototype.m=function(){};class A extends B{*g({a,...r}){try{yield super.m(yield 1, ...null);}catch(e){return e.name+":"+e.message;}}}var it=new A().g({a:1});return [it.next().value,it.next().value];',
+    'class B{}B.prototype.m=function(){};class A extends B{*g({a,...r}){yield super.m(class { [yield 1](){} });}}class C extends A{m(x){return null;}}var it=new A().g({a:1});return [it.next().value,it.next().value];',
+  ];
+  for (const source of staticCases) {
+    let expected;
+    let expectedError = null;
+    let actual;
+    let actualError = null;
+    try { expected = new Function(source)(); } catch (error) { expectedError = error; }
+    try { actual = new Function(combineParseableScripts([source]))(); } catch (error) { actualError = error; }
+    if (expectedError || actualError) {
+      assert.ok(expectedError && actualError, source);
+      assert.equal(actualError.name, expectedError.name, source);
+      assert.equal(actualError.message, expectedError.message, source);
+    } else {
+      assert.deepEqual(actual, expected, source);
+    }
+  }
+  const expectBodyAfter = /^\.body\{\}\.after\{\}$/;
+  const expectAfterOnly = /^\.after\{\}$/;
+  const cases = [
+    ['function* g(a){ return a ? (yield 1) : 0; } function run(){ for (const v of x) { setCssToHead([".",[1],"body{}"]); } } var x = g(0); run(); var x = g(1); run(); setCssToHead([".",[1],"after{}"]);', expectBodyAfter],
+    ['function* g({a}){ return a ? (yield 1) : 0; } var o={a:0}; var x=g(o); o.a=1; for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);', expectAfterOnly],
+    ['function* g({a}){ return a ? (yield 1) : 0; } var o={a:1}; var x=g(o); o.a=0; for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);', expectBodyAfter],
+    ['function* outer(){ return yield* (function*(x){ return x ? (yield 1) : 0; }).call(this, 1); } var it=outer(); for (const v of it) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);', expectBodyAfter],
+    ['function* outer(){ return yield* (function*(x){ return x ? 0 : (yield 1); }).call(this, 1); } var it=outer(); for (const v of it) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);', expectAfterOnly],
+    ['function* g(){ setCssToHead([".",[1],"inside{}"]); yield 1; } var x = g(); for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);', /^\.inside\{\}\.body\{\}\.after\{\}$/],
+    ['function* g(a,b){ return b ? (yield 1) : 0; } var x = g(..."", 0); for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);', expectAfterOnly],
+    ['function* g(a,b){ return b ? (yield 1) : 0; } var x = g(..."x", 0); for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);', expectAfterOnly],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round99-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+  const branchBody = 'if (window.unknownFlag) { var x = g(1); } function* g(a){ return a ? (yield 1) : 0; } for (const v of x) { setCssToHead([".",[1],"body{}"]); } setCssToHead([".",[1],"after{}"]);';
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round99-branch-'));
+  fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+    '<html><head><script>',
+    'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+    branchBody,
+    '</script><script src="app-wxss.js"></script></head></html>',
+  ].join(''));
+  fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await runWxss(directory);
+    const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+      const full = path.join(dir, entry.name);
+      return entry.isDirectory() ? walk(full) : [full];
+    });
+    const css = walk(directory)
+      .filter(file => file.endsWith('.wxss'))
+      .map(file => fs.readFileSync(file, 'utf8'))
+      .join('\n')
+      .replace(/\s+/g, '');
+    assert.doesNotMatch(css, /body\{\}|after\{\}/, branchBody);
+  } finally {
+    console.log = originalLog;
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});

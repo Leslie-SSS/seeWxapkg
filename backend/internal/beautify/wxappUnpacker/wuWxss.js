@@ -5815,7 +5815,67 @@ function scanStaticStyleCalls(code, options = {}) {
         if (analysis.unknown || analysis.returns.length !== 1) return 'other';
         return iteratorDoneTrueObject(analysis.returns[0]) ? 'doneTrue' : 'other';
     };
-    const classifyGeneratorFunction = (fn, context, callArgs) => {
+    const applyGeneratorParameters = (fn, targetContext, callArgs) => {
+        const args = Array.isArray(callArgs) ? callArgs : [];
+        for (let paramIndex = 0; paramIndex < (fn.params || []).length; paramIndex += 1) {
+            const param = (fn.params || [])[paramIndex];
+            if (!param) continue;
+            let argResult = {known: true, value: undefined};
+            if (param.type === 'RestElement') {
+                let known = true;
+                const values = [];
+                for (let index = paramIndex; index < args.length; index += 1) {
+                    const item = args[index];
+                    if (!item || !item.known) {
+                        known = false;
+                        continue;
+                    }
+                    values.push(item.value);
+                }
+                argResult = known ? {known: true, value: values} : {known: false};
+            } else if (paramIndex < args.length && args[paramIndex]) {
+                argResult = args[paramIndex];
+            }
+            if (param.type === 'Identifier') {
+                if (argResult.known) {
+                    targetContext.localValues.set(param.name,
+                        infoFromConstantValue(argResult.value));
+                } else {
+                    targetContext.localValues.delete(param.name);
+                }
+            } else if (param.type === 'RestElement') {
+                const target = param.argument;
+                if (argResult.known) {
+                    if (target && target.type === 'Identifier') {
+                        targetContext.localValues.set(target.name,
+                            infoFromConstantValue(argResult.value));
+                    } else {
+                        const paramState = {yielded: false, throws: false};
+                        processPattern(target, infoFromConstantValue(argResult.value),
+                            targetContext, paramState);
+                        if (paramState.throws) return true;
+                    }
+                } else {
+                    for (const name of collectPatternNames(target, [])) {
+                        targetContext.localValues.delete(name);
+                    }
+                }
+            } else {
+                if (argResult.known) {
+                    const paramState = {yielded: false, throws: false};
+                    processPattern(param, infoFromConstantValue(argResult.value),
+                        targetContext, paramState);
+                    if (paramState.throws) return true;
+                } else {
+                    for (const name of collectPatternNames(param, [])) {
+                        targetContext.localValues.delete(name);
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    const classifyGeneratorFunction = (fn, context, callArgs, preboundParameters = null) => {
         if (!fn.body) return 'custom';
         const generatorContext = {
             ...context,
@@ -5863,62 +5923,19 @@ function scanStaticStyleCalls(code, options = {}) {
                 makeConstantInfo(true, functionValueWithName(generatorOwnName), true, false));
             generatorContext.immutableNames.add(generatorOwnName);
         }
-        const args = Array.isArray(callArgs) ? callArgs : [];
-        for (let paramIndex = 0; paramIndex < (fn.params || []).length; paramIndex += 1) {
-            const param = (fn.params || [])[paramIndex];
-            if (!param) continue;
-            let argResult = {known: true, value: undefined};
-            if (param.type === 'RestElement') {
-                let known = true;
-                const values = [];
-                for (let index = paramIndex; index < args.length; index += 1) {
-                    const item = args[index];
-                    if (!item || !item.known) {
-                        known = false;
-                        continue;
-                    }
-                    values.push(item.value);
-                }
-                argResult = known ? {known: true, value: values} : {known: false};
-            } else if (paramIndex < args.length && args[paramIndex]) {
-                argResult = args[paramIndex];
+        if (preboundParameters) {
+            for (const [name, info] of preboundParameters) {
+                if (info) generatorContext.localValues.set(name, info);
+                else generatorContext.localValues.delete(name);
             }
-            if (param.type === 'Identifier') {
-                if (argResult.known) {
-                    generatorContext.localValues.set(param.name,
-                        infoFromConstantValue(argResult.value));
-                } else {
-                    generatorContext.localValues.delete(param.name);
-                }
-            } else if (param.type === 'RestElement') {
-                const target = param.argument;
-                if (argResult.known) {
-                    if (target && target.type === 'Identifier') {
-                        generatorContext.localValues.set(target.name,
-                            infoFromConstantValue(argResult.value));
-                    } else {
-                        const paramState = {yielded: false, throws: false};
-                        processPattern(target, infoFromConstantValue(argResult.value),
-                            generatorContext, paramState);
-                        if (paramState.throws) return 'incompatible';
-                    }
-                } else {
-                    for (const name of collectPatternNames(target, [])) {
-                        generatorContext.localValues.delete(name);
-                    }
-                }
-            } else {
-                if (argResult.known) {
-                    const paramState = {yielded: false, throws: false};
-                    processPattern(param, infoFromConstantValue(argResult.value),
-                        generatorContext, paramState);
-                    if (paramState.throws) return 'incompatible';
-                } else {
-                    for (const name of collectPatternNames(param, [])) {
-                        generatorContext.localValues.delete(name);
-                    }
+            for (const param of fn.params || []) {
+                if (!param) continue;
+                for (const name of collectPatternNames(param, [])) {
+                    if (!preboundParameters.has(name)) generatorContext.localValues.delete(name);
                 }
             }
+        } else if (applyGeneratorParameters(fn, generatorContext, callArgs)) {
+            return 'incompatible';
         }
         if (fn.body.type !== 'BlockStatement') {
             const state = {yielded: false, throws: false};
@@ -6012,8 +6029,34 @@ function scanStaticStyleCalls(code, options = {}) {
                     ? delegateCall.callee.object : null;
                 if (delegateCallee && delegateCallee.type === 'FunctionExpression' &&
                     delegateCallee.generator && delegateCallee.body) {
+                    const innerArgs = [];
+                    const methodName = delegateCall.callee.property.name;
+                    const argState = {yielded: false, throws: false};
+                    if (methodName === 'call') {
+                        for (const argument of (delegateCall.arguments || []).slice(1)) {
+                            const info = scanGeneratorExpression(argument, generatorContext,
+                                argState);
+                            if (argState.throws) break;
+                            innerArgs.push(info && info.valueKnown
+                                ? {known: true, value: info.value} : {known: false});
+                        }
+                    } else if ((delegateCall.arguments || []).length >= 2) {
+                        const applied = scanGeneratorExpression(delegateCall.arguments[1],
+                            generatorContext, argState);
+                        if (!argState.throws) {
+                            if (applied && applied.valueKnown && Array.isArray(applied.value)) {
+                                for (const item of applied.value) {
+                                    innerArgs.push({known: true, value: item});
+                                }
+                            } else {
+                                innerArgs.push({known: false});
+                            }
+                        }
+                    }
+                    yielded = yielded || argState.yielded;
+                    if (argState.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
                     const innerKind = classifyGeneratorFunction(delegateCallee,
-                        generatorContext, []);
+                        generatorContext, innerArgs);
                     if (innerKind === 'empty') return yielded ? 'custom' : 'empty';
                     if (innerKind === 'custom') return 'custom';
                     if (innerKind === 'yieldThenThrow') return 'yieldThenThrow';
@@ -6029,12 +6072,12 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         return yielded ? 'custom' : 'empty';
     };
-    const classifyIteratorFunction = (fn, inheritedContext, callArgs = null) => {
+    const classifyIteratorFunction = (fn, inheritedContext, callArgs = null, preboundParameters = null) => {
         if (!fn || !['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration']
             .includes(fn.type) || !fn.body) return 'custom';
         if (fn.async && !fn.generator) return 'incompatible';
         const context = functionContext(fn, inheritedContext);
-        if (fn.generator) return classifyGeneratorFunction(fn, context, callArgs);
+        if (fn.generator) return classifyGeneratorFunction(fn, context, callArgs, preboundParameters);
         if (functionParametersCertainlyThrow(fn, context)) return 'incompatible';
         const analysis = collectFunctionReturns(fn, context);
         if (analysis.throws) return 'incompatible';
@@ -6399,6 +6442,8 @@ function scanStaticStyleCalls(code, options = {}) {
                 iteratorKinds: current.iteratorKinds ? new Map(current.iteratorKinds) : null,
                 iteratorMemberValues: current.iteratorMemberValues
                     ? new Map(current.iteratorMemberValues) : null,
+                generatorCallInfo: current.generatorCallInfo
+                    ? new Map(current.generatorCallInfo) : null,
             });
         }
         return {
@@ -6473,6 +6518,11 @@ function scanStaticStyleCalls(code, options = {}) {
                 item.scope.iteratorMemberValues = new Map(item.iteratorMemberValues);
             } else {
                 delete item.scope.iteratorMemberValues;
+            }
+            if (item.generatorCallInfo) {
+                item.scope.generatorCallInfo = new Map(item.generatorCallInfo);
+            } else {
+                delete item.scope.generatorCallInfo;
             }
         }
         while (mutationLog.length > snapshot.mutationCheckpoint) {
@@ -6571,6 +6621,15 @@ function scanStaticStyleCalls(code, options = {}) {
                 const names = [...current.iteratorAugmented].sort().map(name =>
                     `${name}:${(current.iteratorKinds && current.iteratorKinds.get(name)) || 'custom'}`);
                 augmentedPart.push(`#${scopeDepth}:${names.join(',')}`);
+            }
+            if (current.generatorCallInfo && current.generatorCallInfo.size > 0) {
+                const names = [...current.generatorCallInfo.entries()].sort((left, right) =>
+                    left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0).map(([name, info]) => {
+                    const argPart = ((info && info.args) || []).map(entry =>
+                        entry && entry.known ? stableSerialize(entry.value) : '?').join(',');
+                    return `${name}:${scanFunctionId(info && info.fn)}:${info && info.strict ? 's' : 'l'}[${argPart}]`;
+                });
+                augmentedPart.push(`#gen${scopeDepth}:${names.join('|')}`);
             }
         }
         const augPart = augmentedPart.join(';');
@@ -6992,16 +7051,19 @@ function scanStaticStyleCalls(code, options = {}) {
             }
             let generatorCall = null;
             let generatorCallScope = scope;
+            let generatorCallRecord = null;
             let generatorCallArgs = null;
             if (init.type === 'CallExpression' && init.callee) {
                 if (init.callee.type === 'FunctionExpression' && init.callee.generator) {
                     generatorCall = init.callee;
+                    generatorCallRecord = {fn: init.callee, scope};
                 } else if (init.callee.type === 'Identifier') {
                     const calleeRecord = lookupFunction(scope, init.callee.name);
                     if (calleeRecord && calleeRecord.fn && calleeRecord.fn.generator &&
                         bindingScopeFor(scope, init.callee.name) === calleeRecord.scope) {
                         generatorCall = calleeRecord.fn;
                         generatorCallScope = calleeRecord.scope;
+                        generatorCallRecord = calleeRecord;
                     }
                 }
                 if (generatorCall) {
@@ -7026,8 +7088,11 @@ function scanStaticStyleCalls(code, options = {}) {
                                 try {
                                     const evaluated = tryEvaluate(expression, scope);
                                     if (evaluated && evaluated.known &&
-                                        Array.isArray(evaluated.value)) {
-                                        for (const item of evaluated.value) {
+                                        (Array.isArray(evaluated.value) ||
+                                            typeof evaluated.value === 'string')) {
+                                        const items = Array.isArray(evaluated.value)
+                                            ? evaluated.value : Array.from(evaluated.value);
+                                        for (const item of items) {
                                             generatorCallArgs.push({known: true, value: item});
                                         }
                                         handled = true;
@@ -7057,6 +7122,20 @@ function scanStaticStyleCalls(code, options = {}) {
                             generatorCallArgs.push({known: false});
                         }
                     }
+                    const generatorStrict = Boolean((generatorCallScope && generatorCallScope.strict) ||
+                        functionBodyHasUseStrict(generatorCall));
+                    const generatorUndefinedShadowed = Boolean(
+                        bindingScopeFor(scope, 'undefined'));
+                    const bindingContext = {
+                        localValues: new Map(),
+                        localBindingNames: new Set(),
+                        immutableNames: new Set(),
+                        strict: generatorStrict,
+                        undefinedShadowed: generatorUndefinedShadowed,
+                    };
+                    if (applyGeneratorParameters(generatorCall, bindingContext, generatorCallArgs)) {
+                        return 'throw';
+                    }
                     targetScope.vars[id.name] = UNKNOWN;
                     targetScope.functions.delete(id.name);
                     const owner = bindingScopeFor(scope, id.name) || targetScope;
@@ -7064,10 +7143,14 @@ function scanStaticStyleCalls(code, options = {}) {
                     owner.generatorCallInfo.set(id.name, {
                         fn: generatorCall,
                         args: generatorCallArgs,
-                        strict: Boolean((generatorCallScope && generatorCallScope.strict) ||
-                            functionBodyHasUseStrict(generatorCall)),
-                        undefinedShadowed: Boolean(bindingScopeFor(scope, 'undefined')),
+                        bindings: bindingContext.localValues,
+                        strict: generatorStrict,
+                        undefinedShadowed: generatorUndefinedShadowed,
                     });
+                    if (generatorCallRecord) {
+                        const bodyResult = scanFunction(generatorCallRecord, generatorCallArgs, cssFile);
+                        if (bodyResult) return bodyResult;
+                    }
                     return false;
                 }
             }
@@ -8487,7 +8570,7 @@ function scanStaticStyleCalls(code, options = {}) {
                     augmentedIteratorKind = classifyIteratorFunction(pending.fn, {
                         undefinedShadowed: pending.undefinedShadowed,
                         strict: pending.strict,
-                    }, pending.args);
+                    }, pending.args, pending.bindings || null);
                     augmentedIteratorFunction = pending.fn;
                 } else if (right.type === 'Identifier' && lookupFunction(scope, right.name)) {
                     definitelyThrows = true;
