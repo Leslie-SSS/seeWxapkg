@@ -3953,14 +3953,17 @@ function scanStaticStyleCalls(code, options = {}) {
     const collectHoistedNames = fn => {
         const varNames = new Set();
         const functionNames = new Set();
-        const visit = node => {
+        const visit = (node, nested) => {
             if (!node || typeof node !== 'object') return;
             if (Array.isArray(node)) {
-                for (const item of node) visit(item);
+                for (const item of node) visit(item, nested);
                 return;
             }
             if (node.type === 'FunctionDeclaration') {
-                if (node.id && node.id.type === 'Identifier') functionNames.add(node.id.name);
+                if (node.id && node.id.type === 'Identifier') {
+                    if (nested) varNames.add(node.id.name);
+                    else functionNames.add(node.id.name);
+                }
                 return;
             }
             if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' ||
@@ -3974,10 +3977,16 @@ function scanStaticStyleCalls(code, options = {}) {
             for (const key of Object.keys(node)) {
                 if (key === 'loc' || key === 'range' || key === 'start' || key === 'end' ||
                     key === 'type' || key === 'id' || key === 'params') continue;
-                visit(node[key]);
+                visit(node[key], true);
             }
         };
-        if (fn && fn.body) visit(fn.body);
+        if (fn && fn.body) {
+            if (fn.body.type === 'BlockStatement') {
+                for (const statement of fn.body.body || []) visit(statement, false);
+            } else {
+                visit(fn.body, false);
+            }
+        }
         return {varNames, functionNames};
     };
     const functionContext = (fn, inherited) => {
@@ -4717,11 +4726,14 @@ function scanStaticStyleCalls(code, options = {}) {
         if (!expression || expression.type !== 'CallExpression') return null;
         let callee = expression.callee;
         let calleeClosure = null;
+        let calleeClosureShared = null;
         if (!callee) return null;
         if (callee.type === 'Identifier' && context.localValues) {
             const calleeInfo = context.localValues.get(callee.name);
             callee = calleeInfo && calleeInfo.fn ? calleeInfo.fn : null;
             calleeClosure = calleeInfo && calleeInfo.closure ? calleeInfo.closure : null;
+            calleeClosureShared = calleeInfo && calleeInfo.closureShared
+                ? calleeInfo.closureShared : null;
         }
         if (!callee || !['FunctionExpression', 'ArrowFunctionExpression'].includes(callee.type)) {
             return null;
@@ -4733,13 +4745,18 @@ function scanStaticStyleCalls(code, options = {}) {
         activeIifeCalls.add(callee);
         try {
             const outerValues = context && context.localValues ? context.localValues : null;
-            const capturedKeys = calleeClosure ? new Set(calleeClosure.keys()) : null;
+            const capturedKeys = calleeClosure ? new Set(calleeClosureShared || []) : null;
             const fnContext = functionContext(callee, context);
-            fnContext.localValues = new Map(calleeClosure || outerValues || []);
+            const hoistedLocalValues = new Map(fnContext.localValues);
             const localNames = new Set();
             if (callee.body && callee.body.type === 'BlockStatement') {
                 for (const statement of callee.body.body || []) {
-                    if (statement && statement.type === 'VariableDeclaration') {
+                    if (!statement) continue;
+                    if (statement.type === 'FunctionDeclaration' && statement.id &&
+                        statement.id.type === 'Identifier') {
+                        localNames.add(statement.id.name);
+                    }
+                    if (statement.type === 'VariableDeclaration') {
                         for (const declaration of statement.declarations || []) {
                             if (declaration && declaration.id) {
                                 for (const name of collectPatternNames(declaration.id, [])) {
@@ -4750,13 +4767,28 @@ function scanStaticStyleCalls(code, options = {}) {
                     }
                 }
             }
-            for (const name of localNames) {
-                fnContext.localValues.set(name, infoFromConstantValue(undefined));
+            fnContext.localValues = new Map(calleeClosure || outerValues || []);
+            if (calleeClosure && calleeClosureShared && outerValues) {
+                for (const name of calleeClosureShared) {
+                    if (outerValues.has(name)) fnContext.localValues.set(name, outerValues.get(name));
+                    else fnContext.localValues.delete(name);
+                }
             }
+            for (const name of fnContext.hoistedNames || []) {
+                const info = hoistedLocalValues.get(name);
+                if (info) fnContext.localValues.set(name, info);
+            }
+            for (const name of localNames) {
+                if (!fnContext.hoistedNames || !fnContext.hoistedNames.has(name)) {
+                    fnContext.localValues.set(name, infoFromConstantValue(undefined));
+                }
+            }
+            const isLocalName = name => localNames.has(name) ||
+                Boolean(fnContext.hoistedNames && fnContext.hoistedNames.has(name));
             const mergeOuterValues = () => {
                 if (!outerValues) return;
                 for (const name of Array.from(outerValues.keys())) {
-                    if (localNames.has(name)) continue;
+                    if (isLocalName(name)) continue;
                     if (capturedKeys && !capturedKeys.has(name)) continue;
                     const after = fnContext.localValues.get(name);
                     if (after) outerValues.set(name, after);
@@ -4766,6 +4798,15 @@ function scanStaticStyleCalls(code, options = {}) {
             const attachClosure = info => {
                 if (info && info.fn && !info.closure) {
                     info.closure = new Map(fnContext.localValues);
+                    const shared = new Set();
+                    if (outerValues) {
+                        for (const name of outerValues.keys()) {
+                            if (!isLocalName(name) && fnContext.localValues.has(name)) {
+                                shared.add(name);
+                            }
+                        }
+                    }
+                    info.closureShared = shared;
                 }
                 return info;
             };
@@ -5515,6 +5556,23 @@ function scanStaticStyleCalls(code, options = {}) {
                 yielded = yielded || state.yielded;
                 if (state.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
                 continue;
+            }
+            if (statement.type === 'IfStatement') {
+                const testState = {yielded: false, throws: false};
+                const testInfo = scanGeneratorExpression(statement.test, generatorContext, testState);
+                yielded = yielded || testState.yielded;
+                if (testState.throws) return yielded ? 'yieldThenThrow' : 'incompatible';
+                if (testInfo && testInfo.valueKnown) {
+                    const branch = testInfo.truthiness
+                        ? statement.consequent : statement.alternate;
+                    if (!branch || branch.type === 'EmptyStatement') continue;
+                    if (branch.type === 'BlockStatement' &&
+                        (branch.body || []).every(item => !item ||
+                            item.type === 'EmptyStatement' || item.type === 'FunctionDeclaration')) {
+                        continue;
+                    }
+                }
+                return 'custom';
             }
             if (statement.type === 'ReturnStatement') {
                 const state = {yielded: false, throws: false};

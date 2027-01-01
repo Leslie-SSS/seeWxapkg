@@ -5455,3 +5455,52 @@ test('round83: wrapped generator/async bodies, parameter var binding, lexical re
     }
   }
 });
+
+test('round84: parameter var destructuring/for-head bindings, closure locality, and block function hoisting', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    'function f({a,...r}){var before = a; var {a}={a:9}; return before;} return f({a:1,b:2});',
+    'function f({a,...r}){var before = a; var [a]=[9]; return before;} return f({a:1,b:2});',
+    'function f({a,...r}){var before = a; var {x:a}={x:9}; return before;} return f({a:1,b:2});',
+    'function f({a,...r}){for (var a in {}) {} return a;} return f({a:1,b:2});',
+    'function f({a,...r}){for (var a = a + 1; false; ) {} return a;} return f({a:1,b:2});',
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('var v=0;var f=(function(){var v=10;return function(){return v;};})();f();return v&&(yield 1);'), /^\.after\{\}$/],
+    [loop('var v=0;var f=(function(){return function(){return v;};})();v=10;return f()&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var g=0;(function(){g=1;function g(){}})();return g&&(yield 1);'), /^\.after\{\}$/],
+    [loop('var a=String;if(false){function String(){}}return a&&(yield 1);'), /^\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round84-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});
