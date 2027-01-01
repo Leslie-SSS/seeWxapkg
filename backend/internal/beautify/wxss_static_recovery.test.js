@@ -5693,3 +5693,55 @@ test('round89: nested method binding scope, block functions, arguments identity,
     }
   }
 });
+
+test('round90: arguments shadowing in arrows/blocks, template semantics, class super/keys, and frame base sync', async () => {
+  const {combineParseableScripts} = require('./wxappUnpacker/wuStatic.js');
+  const staticCases = [
+    "function* f({x,...r}) { const g = (v = arguments) => v; yield g() === arguments; } return f({x:1}).next().value;",
+    "function* f({x,...r}) { const g = (arguments) => arguments; yield g(42); } return f({x:1}).next().value;",
+    "function* f({x,...r}) { var arguments = 5; yield arguments; } return f({x:1}).next().value;",
+    "function* f({x,...r}) { { let arguments = 7; yield arguments; } } return f({x:1}).next().value;",
+    "function tag(s){ return s[0] === undefined; } return tag`\\unicode${1 ?? 2}`;",
+    "function tag(s){ return s; } function f(){ return tag`x${1 ?? 2}`; } return f() === f();",
+    "class B { constructor(x){ this.x=x; } } class A extends B { constructor({a,...r}) { super(a); } } return new A({a:1}).x;",
+    "class B { m(){ return 7; } } class A extends B { m({a,...r}) { var v = super.m(); return v + a; } } return new A().m({a:1});",
+    'var C = class { [({k:"m"}).k ?? "m"]({a,...r}) { return a; } }; return typeof C;',
+  ];
+  for (const source of staticCases) {
+    assert.deepEqual(new Function(combineParseableScripts([source]))(), new Function(source)(), source);
+  }
+  const loop = body => `var x={};x[Symbol.iterator]=function*(){${body}};for(const v of x){setCssToHead([".",[1],"body{}"]);}setCssToHead([".",[1],"after{}"]);`;
+  const cases = [
+    [loop('var g=0;var r=(function(){(function(){g=1;})();return g;})();return r&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+    [loop('var g=1;var r=(function(){(function(){g=0;})();return g;})();return r&&(yield 1);'), /^\.after\{\}$/],
+    [loop('var g=0;var r=(function(){var set=function(){g=(function(x){return x;})(1);};set();return g;})();return r&&(yield 1);'), /^\.body\{\}\.after\{\}$/],
+  ];
+  for (const [body, expect] of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'seewx-round90-'));
+    fs.writeFileSync(path.join(directory, 'page-frame.html'), [
+      '<html><head><script>',
+      'window.__wcc_version__=4;var _C={};var setCssToHead=function(f){return f;};var __wxAppCode__={};',
+      body,
+      '</script><script src="app-wxss.js"></script></head></html>',
+    ].join(''));
+    fs.writeFileSync(path.join(directory, 'app-wxss.js'), 'setCssToHead([".",[1],"sibling{}"]);');
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await runWxss(directory);
+      const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+      const css = walk(directory)
+        .filter(file => file.endsWith('.wxss'))
+        .map(file => fs.readFileSync(file, 'utf8'))
+        .join('\n')
+        .replace(/\s+/g, '');
+      assert.match(css, expect, body);
+    } finally {
+      console.log = originalLog;
+      fs.rmSync(directory, {recursive: true, force: true});
+    }
+  }
+});

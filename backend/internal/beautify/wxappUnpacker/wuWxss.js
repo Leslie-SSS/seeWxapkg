@@ -4749,8 +4749,7 @@ function scanStaticStyleCalls(code, options = {}) {
         return info;
     };
     const flushFrameInherited = frame => {
-        if (!frame || !frame.isIifeScope || !Array.isArray(frame.iifeScopes) ||
-            frame.iifeScopes.length <= 1) return;
+        if (!frame || !frame.isIifeScope || !Array.isArray(frame.iifeScopes)) return;
         const ownLocals = frame.localBindingNames || new Set();
         const handled = new Set();
         for (let index = 1; index < frame.iifeScopes.length; index += 1) {
@@ -4765,9 +4764,12 @@ function scanStaticStyleCalls(code, options = {}) {
         }
         const base = frame.baseOuterValues;
         if (base) {
-            for (const name of base.keys()) {
+            const baseNames = new Set(frame.baseBindingNames || []);
+            for (const name of base.keys()) baseNames.add(name);
+            for (const name of baseNames) {
                 if (ownLocals.has(name) || handled.has(name)) continue;
                 if (frame.localValues.has(name)) base.set(name, frame.localValues.get(name));
+                else base.delete(name);
             }
         }
     };
@@ -4787,12 +4789,14 @@ function scanStaticStyleCalls(code, options = {}) {
             }
         }
         const base = frame.baseOuterValues;
+        const baseNames = new Set(frame.baseBindingNames || []);
         if (base) {
-            for (const name of base.keys()) {
-                if (ownLocals.has(name) || handled.has(name)) continue;
-                if (base.has(name)) frame.localValues.set(name, base.get(name));
-                else frame.localValues.delete(name);
-            }
+            for (const name of base.keys()) baseNames.add(name);
+        }
+        for (const name of baseNames) {
+            if (ownLocals.has(name) || handled.has(name)) continue;
+            if (base && base.has(name)) frame.localValues.set(name, base.get(name));
+            else frame.localValues.delete(name);
         }
     };
     const evaluateIifeCall = (expression, context) => {
@@ -4914,6 +4918,25 @@ function scanStaticStyleCalls(code, options = {}) {
                 map: fnContext.localValues,
                 locals: fnContext.localBindingNames,
             }, ...inheritedIifeScopes];
+            const inheritedOwnedNames = new Set();
+            for (const layer of inheritedIifeScopes) {
+                if (!layer || !layer.locals) continue;
+                for (const name of layer.locals) inheritedOwnedNames.add(name);
+            }
+            const baseBindingNames = new Set();
+            if (baseOuterValues) {
+                for (const name of baseOuterValues.keys()) {
+                    if (!fnContext.localBindingNames.has(name) &&
+                        !inheritedOwnedNames.has(name)) baseBindingNames.add(name);
+                }
+            }
+            if (capturedKeys) {
+                for (const name of capturedKeys) {
+                    if (!fnContext.localBindingNames.has(name) &&
+                        !inheritedOwnedNames.has(name)) baseBindingNames.add(name);
+                }
+            }
+            fnContext.baseBindingNames = baseBindingNames;
             for (const name of fnContext.hoistedNames || []) {
                 const info = hoistedLocalValues.get(name);
                 if (info) fnContext.localValues.set(name, info);
@@ -4958,6 +4981,7 @@ function scanStaticStyleCalls(code, options = {}) {
             const mergeAll = () => {
                 mergeCapturedLayers();
                 mergeOuterValues();
+                if (!calleeClosure) flushFrameInherited(context);
                 refreshFrameInherited(context);
             };
             const attachClosure = info => {

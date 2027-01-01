@@ -395,11 +395,69 @@ function sanitizeModernScript(code) {
             } catch (error) {
                 return content;
             }
-            const replacements = new Map();
-            const visit = (node, parent, key) => {
+            const wrapper = parsed.program && parsed.program.body && parsed.program.body[0];
+            if (!wrapper || !wrapper.body) return content;
+            let rootShadowed = false;
+            const scanRoot = node => {
                 if (!node || typeof node !== 'object') return;
                 if (Array.isArray(node)) {
-                    for (const item of node) visit(item, parent, key);
+                    for (const item of node) scanRoot(item);
+                    return;
+                }
+                if (node.type === 'FunctionDeclaration') {
+                    if (node.id && node.id.type === 'Identifier' &&
+                        node.id.name === 'arguments') rootShadowed = true;
+                    return;
+                }
+                if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' ||
+                    node.type === 'ObjectMethod' || node.type === 'ClassMethod' ||
+                    node.type === 'ClassPrivateMethod' || node.type === 'ClassDeclaration' ||
+                    node.type === 'ClassExpression') return;
+                if (node.type === 'VariableDeclaration' && node.kind === 'var') {
+                    for (const declaration of node.declarations || []) {
+                        if (!declaration || !declaration.id) continue;
+                        if (collectBoundPatternNames(declaration.id).has('arguments')) {
+                            rootShadowed = true;
+                        }
+                    }
+                }
+                for (const childKey of Object.keys(node)) {
+                    if (childKey === 'loc' || childKey === 'range' || childKey === 'start' ||
+                        childKey === 'end' || childKey === 'type') continue;
+                    scanRoot(node[childKey]);
+                }
+            };
+            scanRoot(wrapper.body);
+            if (rootShadowed) return content;
+            const blockShadowsArguments = block => {
+                for (const statement of block.body || []) {
+                    if (!statement) continue;
+                    if (statement.type === 'VariableDeclaration' && statement.kind !== 'var') {
+                        for (const declaration of statement.declarations || []) {
+                            if (declaration && declaration.id &&
+                                collectBoundPatternNames(declaration.id).has('arguments')) {
+                                return true;
+                            }
+                        }
+                    }
+                    if ((statement.type === 'ClassDeclaration' ||
+                        statement.type === 'FunctionDeclaration') &&
+                        statement.id && statement.id.type === 'Identifier' &&
+                        statement.id.name === 'arguments') return true;
+                }
+                return false;
+            };
+            const arrowBindsArguments = node => {
+                for (const param of node.params || []) {
+                    if (param && collectBoundPatternNames(param).has('arguments')) return true;
+                }
+                return false;
+            };
+            const replacements = new Map();
+            const visit = (node, parent, key, shadowed) => {
+                if (!node || typeof node !== 'object') return;
+                if (Array.isArray(node)) {
+                    for (const item of node) visit(item, parent, key, shadowed);
                     return;
                 }
                 const type = node.type;
@@ -407,7 +465,29 @@ function sanitizeModernScript(code) {
                     type === 'ObjectMethod' || type === 'ClassMethod' ||
                     type === 'ClassPrivateMethod' || type === 'ClassDeclaration' ||
                     type === 'ClassExpression') return;
-                if (type === 'Identifier' && node.name === 'arguments') {
+                if (type === 'ArrowFunctionExpression') {
+                    if (arrowBindsArguments(node)) return;
+                    for (const param of node.params || []) visit(param, node, 'params', shadowed);
+                    if (node.body) visit(node.body, node, 'body', shadowed);
+                    return;
+                }
+                if (type === 'BlockStatement') {
+                    const nextShadowed = shadowed || blockShadowsArguments(node);
+                    for (const statement of node.body || []) {
+                        visit(statement, node, 'body', nextShadowed);
+                    }
+                    return;
+                }
+                if (type === 'CatchClause') {
+                    let nextShadowed = shadowed;
+                    if (node.param && collectBoundPatternNames(node.param).has('arguments')) {
+                        nextShadowed = true;
+                    }
+                    if (node.param) visit(node.param, node, 'param', nextShadowed);
+                    if (node.body) visit(node.body, node, 'body', nextShadowed);
+                    return;
+                }
+                if (type === 'Identifier' && node.name === 'arguments' && !shadowed) {
                     let skip = false;
                     let shorthandValue = false;
                     if (parent) {
@@ -447,13 +527,10 @@ function sanitizeModernScript(code) {
                 for (const childKey of Object.keys(node)) {
                     if (childKey === 'loc' || childKey === 'range' || childKey === 'start' ||
                         childKey === 'end' || childKey === 'type') continue;
-                    if (type === 'ArrowFunctionExpression' && childKey === 'params') continue;
-                    visit(node[childKey], node, childKey);
+                    visit(node[childKey], node, childKey, shadowed);
                 }
             };
-            const wrapper = parsed.program && parsed.program.body && parsed.program.body[0];
-            if (!wrapper || !wrapper.body) return content;
-            visit(wrapper.body, wrapper, 'body');
+            visit(wrapper.body, wrapper, 'body', false);
             if (replacements.size === 0) return content;
             const ordered = Array.from(replacements.values())
                 .sort((left, right) => left.start - right.start);
@@ -714,6 +791,7 @@ function sanitizeModernScript(code) {
                 return wrapExpression('yield' + (node.delegate ? '*' : '') +
                     (argument ? ' ' + argument : ''));
             }
+            if (node.type === 'Super') return 'super';
             if (node.type === 'OptionalMemberExpression' || node.type === 'OptionalCallExpression' ||
                 node.type === 'ChainExpression' || node.type === 'ImportExpression') {
                 return modernPlaceholder;
@@ -951,7 +1029,8 @@ function sanitizeModernScript(code) {
             if (node.type === 'CallExpression') {
                 if (node.optional) return modernPlaceholder;
                 const callee = sanitizeExpression(node.callee);
-                const calleeText = callee === null ? modernPlaceholder : wrapExpression(callee);
+                const calleeText = callee === null ? modernPlaceholder
+                    : (node.callee && node.callee.type === 'Super' ? 'super' : wrapExpression(callee));
                 const args = (node.arguments || []).map(argument => {
                     if (!argument) return '';
                     if (argument.type === 'SpreadElement') {
@@ -974,10 +1053,12 @@ function sanitizeModernScript(code) {
             if (node.type === 'MemberExpression') {
                 if (node.optional) return modernPlaceholder;
                 const object = sanitizeExpression(node.object) || modernPlaceholder;
+                const objectText = node.object && node.object.type === 'Super'
+                    ? 'super' : wrapExpression(object);
                 if (node.computed) {
-                    return wrapExpression(wrapExpression(object) + '[' + wrapExpression(sanitizeExpression(node.property) || modernPlaceholder) + ']');
+                    return wrapExpression(objectText + '[' + wrapExpression(sanitizeExpression(node.property) || modernPlaceholder) + ']');
                 }
-                return wrapExpression(wrapExpression(object) + '.' + code.slice(node.property.start, node.property.end));
+                return wrapExpression(objectText + '.' + code.slice(node.property.start, node.property.end));
             }
             if (node.type === 'UnaryExpression') {
                 const argument = sanitizeExpression(node.argument) || modernPlaceholder;
@@ -1038,14 +1119,20 @@ function sanitizeModernScript(code) {
                 const rawParts = [];
                 for (const quasi of quasis) {
                     const value = quasi && quasi.value ? quasi.value : {};
-                    cookedParts.push(value.cooked === undefined ? 'void 0' : quoteString(String(value.cooked)));
+                    cookedParts.push(value.cooked === undefined || value.cooked === null
+                        ? 'void 0' : quoteString(String(value.cooked)));
                     rawParts.push(quoteString(String(value.raw === undefined ? '' : value.raw)));
                 }
-                const args = [];
-                args.push('(function(){var __c=[' + cookedParts.join(',') +
-                    '],__r=[' + rawParts.join(',') + '];__c.raw=__r;' +
-                    'var __O=({}).constructor;if(__O.freeze){__O.freeze(__r);__O.freeze(__c);}' +
+                const templateTemp = allocateNullishTemp();
+                prefixInitializers.set(templateTemp,
+                    '(function(){var __c=[' + cookedParts.join(',') +
+                    '],__r=[' + rawParts.join(',') + '];' +
+                    'var __O=({}).constructor;' +
+                    'if(__O.defineProperty){__O.defineProperty(__c,"raw",{value:__r});}' +
+                    'else{__c.raw=__r;}' +
+                    'if(__O.freeze){__O.freeze(__r);__O.freeze(__c);}' +
                     'return __c;})()');
+                const args = [templateTemp];
                 for (const expression of node.quasi.expressions || []) {
                     args.push(wrapExpression(sanitizeExpression(expression) || modernPlaceholder));
                 }
@@ -1337,7 +1424,22 @@ function sanitizeModernScript(code) {
                 body += code.slice(cursor, element.start);
                 if (element.type === 'ClassMethod' && element.body &&
                     element.body.type === 'BlockStatement') {
-                    body += sanitizeFunctionBody(element);
+                    let methodText = sanitizeFunctionBody(element);
+                    if (element.computed && element.key &&
+                        typeof element.key.start === 'number' &&
+                        typeof element.key.end === 'number') {
+                        const rawKey = code.slice(element.key.start, element.key.end);
+                        const sanitizedKey = sanitizeExpression(element.key);
+                        if (sanitizedKey !== null && sanitizedKey !== rawKey) {
+                            const relStart = element.key.start - element.start;
+                            const relEnd = element.key.end - element.start;
+                            if (methodText.slice(relStart, relEnd) === rawKey) {
+                                methodText = methodText.slice(0, relStart) + sanitizedKey +
+                                    methodText.slice(relEnd);
+                            }
+                        }
+                    }
+                    body += methodText;
                 } else {
                     return null;
                 }
